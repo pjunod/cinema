@@ -81,6 +81,8 @@ internal class EncoreTvRig(private val compose: AndroidComposeTestRule<ActivityS
 
     @Suppress("UNCHECKED_CAST")
     fun home(vm: AppViewModel, state: HomeState) {
+        // A state given without a layout stands for the standard Home, which is what the app draws when the layout cannot be read.
+        @Suppress("NAME_SHADOWING") val state = if (state.homeRows == null) state.copy(homeRowsFailed = true) else state
         (AppViewModel::class.java.getDeclaredField("_home").apply { isAccessible = true }.get(vm) as MutableStateFlow<HomeState>).value = state
     }
 

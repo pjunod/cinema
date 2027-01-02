@@ -94,5 +94,7 @@ class PosterResolutionBadgeTest {
             assertEquals(label, itemResolutionFact(height)?.label)
         }
         assertEquals("4K", resolutionLabel(3840, 1600))
+        assertEquals(null, resolutionLabel(1920, null))
+        assertEquals(null, resolutionLabel(1920, 0))
     }
 }

@@ -61,11 +61,24 @@ if [ "$(uname -s)" != Darwin ]; then
     export SDKROOT="$work/sdk"
 fi
 
+# Its own target directory, inside the caller's: Cargo locks the host half of a
+# target directory even for another platform's build, so in a shared one this
+# would wait for the Clippy pass the fast gate runs beside it. Inside, so the CI
+# cache keeps, counts and prunes the two as one.
+cross=${CARGO_TARGET_DIR:-target}/macos-cross
+# scripts/ci-source-times reads the fingerprints of <target>/*/ and <target>/*/*/,
+# and this build's are one deeper. The link shows it them at that depth, so a head
+# from before this directory computes the same value as one after it: with a
+# deeper search instead, each would distrust what the other sealed.
+mkdir -p "$cross/$target"
+ln -sfn "macos-cross/$target" "${CARGO_TARGET_DIR:-target}/macos-cross-units"
+
 # The target-suffixed names leave the host's own build scripts and proc macros
 # on the real compiler.
 CC_aarch64_apple_darwin="$work/cc" \
 CXX_aarch64_apple_darwin="$work/cc" \
 AR_aarch64_apple_darwin="$work/ar" \
+CARGO_TARGET_DIR="$cross" \
     "${CARGO:-cargo}" check --locked --target "$target" \
     -p plurxd -p plurx-desktop-control --bins --features plurxd/cluster
 echo "macOS cross-check: plurxd and plurx-desktop-control type-check for $target."

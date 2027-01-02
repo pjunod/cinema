@@ -78,6 +78,9 @@ internal fun liveTvCapacityChoice(
     return liveTvWatchableChoices(current, channels).firstOrNull { it.first == row }?.second
 }
 
+/** The channel that was stopped, and when if it was the viewer who did. [released] once the server has confirmed that its tuner is free. */
+data class LiveTvStopped(val channel: LiveTvChannel, val at: Long?, val released: Boolean = false)
+
 data class LiveTvPlayerState(
     val channels: List<LiveTvChannel> = emptyList(),
     val title: String = "Live TV",
@@ -94,6 +97,7 @@ data class LiveTvPlayerState(
      */
     val guide: LiveTvGuide? = null,
     val watching: LiveTvChannel? = null,
+    val stopped: LiveTvStopped? = null,
     val status: LiveTvStatus? = null,
     /** The session [status] was read for; playback info checks `sent_stream` against it. */
     val statusSession: String? = null,
@@ -213,7 +217,7 @@ class LiveTvPlayer private constructor(context: Context) {
         val mine = ++serial
         detach()
         mutableState.value = mutableState.value.copy(busy = true, playing = false, title = channel.title,
-            watching = channel, status = null, capacityOffer = null, message = "Starting ${channel.title}…")
+            watching = channel, stopped = null, status = null, capacityOffer = null, message = "Starting ${channel.title}…")
         val launched = scope.launch(start = CoroutineStart.LAZY) {
             try {
                 val started = lease.start(channel.id).await() ?: return@launch
@@ -551,7 +555,10 @@ class LiveTvPlayer private constructor(context: Context) {
         output.volume = if (muted) 0f else 1f
         mutableState.value = mutableState.value.copy(muted = muted)
     }
-    fun stop(clearProfile: Boolean = false) {
+    fun stop(clearProfile: Boolean = false, byViewer: Boolean = true) {
+        mutableState.value.watching?.let { channel ->
+            mutableState.value = mutableState.value.copy(stopped = LiveTvStopped(channel, (System.currentTimeMillis() / 1000).takeIf { byViewer }))
+        }
         stopWithMessage("Live TV stopped. Select a channel to resume.", clearProfile)
     }
 
@@ -606,10 +613,12 @@ class LiveTvPlayer private constructor(context: Context) {
             // against: keeping it across a sign-out rendered one account's
             // programme text over the next account's screen.
             guide = if (clearProfile) null else mutableState.value.guide,
+            stopped = if (clearProfile) null else mutableState.value.stopped,
         )
         scope.launch {
             try {
                 lease?.stop()?.await()
+                if (mine == serial) mutableState.value = mutableState.value.copy(stopped = mutableState.value.stopped?.copy(released = true))
                 if (mine == serial && clearProfile) {
                     // The loop captured `api` in a local, so nulling the field
                     // did not stop it: after a sign-out it kept issuing
@@ -672,7 +681,7 @@ class LiveTvPlayer private constructor(context: Context) {
 
     /** Stop, unless something is still showing the picture. */
     fun stopUnlessRetained() {
-        if (mayRelease()) stop()
+        if (mayRelease()) stop(byViewer = false)
     }
 
     /**

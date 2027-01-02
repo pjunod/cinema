@@ -97,6 +97,16 @@ pub struct EndedCustodyDiagnostics {
     pub active_limit: usize,
 }
 
+/// Whether this node found a delegated cgroup root at startup. With one,
+/// supported finite producers run inside bounded cgroups; without one they run
+/// as ordinary children. Availability does not say that any producer used it.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ProducerContainmentDiagnostics {
+    pub available: bool,
+    /// Why startup found no usable root. Set only when `available` is false.
+    pub reason: Option<String>,
+}
+
 /// Nonclone, nonserde, same-live-operation acquisition capability. Only the
 /// retained operation bridge constructs it AFTER exact durable arm commit.
 pub(super) struct DurableArm {
@@ -180,6 +190,9 @@ pub struct NodeResourceRuntime {
     native_factory_support: Mutex<finalization_support::SupportSlot>,
     #[cfg(target_os = "linux")]
     native_root: Option<finite_native::FiniteNativeRoot>,
+    /// Why the startup probe left `native_root` empty.
+    #[cfg(target_os = "linux")]
+    native_root_refusal: Option<String>,
     capacity_observer: tokio::sync::Mutex<capacity_observer::CapacityObserver>,
     #[cfg(target_os = "linux")]
     mount_namespace_inode: Option<u64>,
@@ -335,6 +348,8 @@ impl NodeResourceRuntime {
             native_factory_support: Mutex::new(finalization_support::SupportSlot::new()),
             #[cfg(target_os = "linux")]
             native_root: None,
+            #[cfg(target_os = "linux")]
+            native_root_refusal: None,
             capacity_observer: tokio::sync::Mutex::new(capacity_observer::CapacityObserver::new()),
             #[cfg(target_os = "linux")]
             mount_namespace_inode: {
@@ -450,6 +465,24 @@ impl NodeResourceRuntime {
             #[cfg(not(target_os = "linux"))]
             rebooted_producers: 0,
             active_limit: crate::resource_custody::ACTIVE_OBLIGATION_LIMIT,
+        }
+    }
+
+    /// `None` until startup has probed for a root, and where none is supported.
+    pub fn producer_containment(&self) -> Option<ProducerContainmentDiagnostics> {
+        #[cfg(target_os = "linux")]
+        {
+            let available = self.native_root.is_some();
+            (available || self.native_root_refusal.is_some()).then(|| {
+                ProducerContainmentDiagnostics {
+                    available,
+                    reason: self.native_root_refusal.clone(),
+                }
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
         }
     }
 

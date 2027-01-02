@@ -99,6 +99,7 @@ MSE, mpv/libavformat (version).
 | rolling copy pipe | truehd, dts | muxed | copy on rolling HLS for passthrough receivers (AC-2) | not run |
 | split audio rendition | eac3 with JOC | audio-only | Atmos to the Hisense U7 and Sonos Arc (AC-7) | not run |
 | split audio rendition | flac | audio-only | lossless split (AC-2) | encoded FLAC 7.1 and 5.1(side) at 48 kHz carried only by the native Dolby Vision splice, run in WebKit on macOS 27.3 (receipt below); copied FLAC and other split starts not run |
+| split audio rendition | object render, `pcm_s24le` 7.1.4 (`ipcm`) | audio-only | the native Dolby Vision splice | synthetic PCM at 48 kHz run in WebKit on macOS 27.3 (receipt below); a real render, a seek, other players and other split starts not run |
 | split audio rendition | dts | audio-only | DTS-HD MA copy on split (AC-2) | not run |
 | encoded VOD companion | AAC-LC at 44.1 and 48 kHz, AC-3 and E-AC-3 at 48 kHz | audio-only | brief 3.1, encoded VOD | existing split writer, player receipts pending |
 | encoded VOD companion | other codecs | audio-only | brief 3.1, encoded VOD | needs a qualified writer |
@@ -266,6 +267,19 @@ unchanged, into their own rendition (`copyseg::selected_split_audio`).
 
 `carrier.rs` has no cell for this. The splice alone reads the answer resolved
 for the muxed remux, so no other split start offers FLAC.
+
+### Receipt: 7.1.4 PCM in the native splice's split rendition, WebKit on macOS (2026-12-31)
+
+Effort E-3E6673B4C7. The same splice, with the object render as its own rendition.
+
+- **Player:** a `WKWebView` on macOS 27.3, native HLS.
+- **Source (synthetic, 30 s, 1080p24):** 10-bit HEVC under `hev1`, with 48 kHz
+  24-bit 7.1.4 `ipcm` noise from FFmpeg 9.1. Not the server's own render.
+- **Result:** three plays across a change to a second, different HEVC encode at
+  12 s lost at most 1 ms. The longest gap between pictures was 67 ms, the same as
+  an unchanged stream.
+- **Not run:** a real Atmos title, segments from plurxd, a seek, audible output,
+  and AVPlayer on tvOS or iOS.
 
 ### Receipt: encoded FLAC in Media3 on Android (2026-12-28)
 

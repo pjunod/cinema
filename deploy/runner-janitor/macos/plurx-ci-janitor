@@ -139,19 +139,21 @@ working_directory_for_plist() {
     sed 's|\\/|/|g' | sed -n 's/.*"WorkingDirectory":"\([^"]*\)".*/\1/p'
 }
 
-# Every runner daemon here as `user|label|root`, one per line. The root is the
-# daemon's WorkingDirectory, else its config's directory, else empty -- and a
-# loaded daemon whose root is unknown is never idle.
+# Every runner daemon here as `user|label|root|config`, one per line. The root
+# is the daemon's WorkingDirectory, else its config's directory, else empty --
+# and a loaded daemon whose root is unknown is never idle. A daemon with no
+# UserName owns no simulators; it is listed so its process is a known one.
 sim_users=" "; sim_daemons=
 note_simulator_owner() {
   local label plist config user root
   label=$1; plist=$2; config=$3
   user=$(user_for_plist "$plist")
-  [ -n "$user" ] || return 0
   root=$(working_directory_for_plist "$plist")
   [ -n "$root" ] || { [ -n "$config" ] && root=$(dirname -- "$config"); }
-  case "$sim_users" in *" $user "*) ;; *) sim_users="$sim_users$user " ;; esac
-  sim_daemons="$sim_daemons$user|$label|$root
+  if [ -n "$user" ]; then
+    case "$sim_users" in *" $user "*) ;; *) sim_users="$sim_users$user " ;; esac
+  fi
+  sim_daemons="$sim_daemons$user|$label|$root|$config
 "
 }
 
@@ -159,15 +161,150 @@ note_simulator_owner() {
 # a daemon can pick up a job while this pass resets another runner's cache.
 # Unloaded is idle (nothing runs); loaded and not provably idle is busy.
 user_runners_idle() {
-  local want user label root
+  local want user label root config
   want=$1
-  while IFS='|' read -r user label root; do
+  while IFS='|' read -r user label root config; do
     [ "$user" = "$want" ] || continue
     launchctl print "system/$label" >/dev/null 2>&1 || continue
     [ -n "$root" ] || return 1
     daemon_is_idle "$label" "$root" || return 1
   done <<<"$sim_daemons"
   return 0
+}
+
+# While a job runs, which of its user's simulators could be its own? Only ones
+# no older than the job. forgejo-runner gives each host job a new folder
+# `<workdir_parent>/<random>/{act,hostexecutor,tmp}` before its first step and
+# removes it after its last, so the oldest such folder predates every simulator
+# any running job created, including one a job has created and not used yet.
+# Prints that time, less a minute. Prints why and fails when it cannot be
+# established: every busy daemon must have a process in, or naming, one of the
+# folders found -- else this may be looking in the wrong place -- and there
+# must be no runner process that none of these daemons accounts for. A folder
+# older than any Apple job runs (SIM_AGE) with no process in it is a dead
+# job's and holds nothing back.
+live_job_cutoff() {
+  local want user label root config pid busy rows
+  want=$1; rows=
+  while IFS='|' read -r user label root config; do
+    [ -n "$label" ] || continue
+    launchctl print "system/$label" >/dev/null 2>&1 || continue
+    pid=$(launchctl print "system/$label" 2>/dev/null |
+      sed -n 's/^[[:space:]]*pid = \([0-9]*\).*/\1/p' | head -1)
+    busy=0
+    if [ "$user" = "$want" ]; then
+      [ -n "$root" ] || { echo "$label has no known work root"; return 1; }
+      daemon_is_idle "$label" "$root" || busy=1
+    fi
+    rows="$rows$user|$label|$pid|$busy|$root|$config
+"
+  done <<<"$sim_daemons"
+  printf '%s' "$rows" | python3 -c '
+import os, pwd, subprocess, sys, time
+# Never shorter than any Apple job, whatever age the idle rule was given.
+want, bound = sys.argv[1], max(int(sys.argv[2]), 10800)
+
+def fail(why):
+    print(why)
+    sys.exit(1)
+
+def output(*command):
+    return subprocess.run(command, capture_output=True, text=True, errors="replace").stdout
+
+rows = [line.split("|", 5) for line in sys.stdin.read().splitlines() if line]
+commands, children = {}, {}
+for line in output("ps", "-axww", "-o", "pid=,ppid=,command=").splitlines():
+    fields = line.split(None, 2)
+    if len(fields) == 3:
+        commands[int(fields[0])] = fields[2]
+        children.setdefault(int(fields[1]), []).append(int(fields[0]))
+if not commands:
+    fail("the process list is empty")
+
+def descendants(pid):
+    found, queue = [], list(children.get(pid, []))
+    while queue:
+        child = queue.pop()
+        if child not in found:
+            found.append(child)
+            queue += children.get(child, [])
+    return found
+
+known = set()
+for row in rows:
+    if row[2]:
+        known.add(int(row[2]))
+        known.update(descendants(int(row[2])))
+for pid, command in commands.items():
+    words = command.split()
+    name = os.path.basename(words[0])
+    if (name.startswith(("forgejo-runner", "act_runner"))
+            and ("daemon" in words or "one-job" in words) and pid not in known):
+        fail("runner process %d belongs to no known daemon" % pid)
+
+def workdir_parent(config):
+    inside = False
+    try:
+        with open(config, encoding="utf-8") as source:
+            for line in source:
+                if line[:1] not in (" ", "\t", "#", "\n"):
+                    inside = line.startswith("host:")
+                elif inside and line.strip().startswith("workdir_parent:"):
+                    return line.split(":", 1)[1].split(" #")[0].strip().strip("\x22\x27")
+    except OSError:
+        pass
+    return ""
+
+parents = set()
+for user, label, pid, busy, root, config in rows:
+    if user != want:
+        continue
+    configured = workdir_parent(config) if config else ""
+    if configured:
+        parents.add(os.path.join(root, configured))
+    parents.add(os.path.join(root, "_work"))
+    try:
+        parents.add(os.path.join(pwd.getpwnam(user).pw_dir, ".cache/act"))
+    except KeyError:
+        pass
+
+jobs = {}
+for parent in parents:
+    try:
+        names = os.listdir(parent)
+    except FileNotFoundError:
+        continue
+    for name in names:
+        path = os.path.join(parent, name)
+        if os.path.isdir(os.path.join(path, "act")) and os.path.isdir(os.path.join(path, "hostexecutor")):
+            jobs.setdefault(os.path.realpath(path), set()).update((path, os.path.realpath(path)))
+
+linked = set()
+for user, label, pid, busy, root, config in rows:
+    if user != want or busy != "1":
+        continue
+    tree = descendants(int(pid)) if pid else []
+    texts = [commands[child] for child in tree]
+    if tree:
+        listed = output("lsof", "-a", "-d", "cwd", "-Fn", "-p", ",".join(map(str, tree)))
+        texts += [line[1:] for line in listed.splitlines() if line.startswith("n")]
+    found = {job for job, forms in jobs.items()
+             if any(text == form or form + "/" in text for text in texts for form in forms)}
+    if not found:
+        fail("no job folder is linked to a process of %s" % label)
+    linked |= found
+
+births = []
+for job in jobs:
+    born = output("stat", "-f", "%B", job).strip()
+    if not born.isdigit() or int(born) == 0:
+        fail("the age of %s cannot be read" % job)
+    if job in linked or time.time() - int(born) < bound:
+        births.append(int(born))
+if not births:
+    fail("no live job folder was found")
+print(min(births) - 60)
+' "$want" "$SIM_AGE"
 }
 
 reset_cache() {
@@ -282,30 +419,35 @@ done
 # workflow's own sweep only takes earlier attempts of the *same* run. Nothing
 # else deletes them: five of them held 10G of gha-maca-apple-01's last 11G.
 #
-# They are taken only while every runner daemon of the owning user is idle by
-# the same test the cache reset uses, so no live job can own one; a busy user
-# keeps them until the next pass.
+# While every runner daemon of the owning user is idle by the same test the
+# cache reset uses, no live job can own one. While one is busy -- on a Mac that
+# is nearly always -- only those older than every running job are taken (see
+# `live_job_cutoff`), and none when that cannot be established.
 SIM_NAMES='^(plurx CI (iPhone|iPad|Apple TV) [1-9][0-9]*-[1-9][0-9]*|Plurx navigation isolated)$'
-# And untouched for longer than any Apple job runs (120 minutes, the
-# `timeout-minutes` of every Apple lane), so a device a job created in the
-# moment between the idle check and the delete is never one of them.
+# Idle, they must also be untouched for longer than any Apple job runs (120
+# minutes, the `timeout-minutes` of every Apple lane), so a device a job created
+# in the moment between the idle check and the delete is never one of them.
 SIM_AGE=${PLURX_JANITOR_SIMULATOR_AGE_SECONDS:-10800}
 [[ "$SIM_AGE" =~ ^[0-9]+$ ]] || {
   echo "plurx-ci-janitor: simulator age must be whole seconds" >&2; exit 2
 }
 orphan_simulators=0
 for user in $sim_users; do
+  job_cutoff=
   if ! user_runners_idle "$user"; then
-    say "a runner of $user is running a job; leaving its CI simulators for the next pass"
-    continue
+    if ! job_cutoff=$(live_job_cutoff "$user") || ! [[ "$job_cutoff" =~ ^[0-9]+$ ]]; then
+      say "a runner of $user is running a job; leaving its CI simulators for the next pass (${job_cutoff:-the job evidence could not be read})"
+      continue
+    fi
+    say "a runner of $user is running a job; taking only CI simulators older than every running job"
   fi
   probe=$(printf '%s' "$sim_daemons" | awk -F'|' -v u="$user" '$1 == u && $3 != "" { print $3; exit }')
   [ -d "${probe:-}" ] || probe=/
   before_kb=$(available_kb_for "$probe" 2>/dev/null) || before_kb=0
   ids=$(sudo -n -H -u "$user" xcrun simctl list devices --json 2>/dev/null |
     python3 -c '
-import json, os, re, sys, time
-pattern, cutoff = re.compile(sys.argv[1]), time.time() - int(sys.argv[2])
+import json, os, re, sys
+pattern, cutoff = re.compile(sys.argv[1]), int(sys.argv[2])
 try:
     devices = json.load(sys.stdin).get("devices", {})
 except ValueError:
@@ -322,7 +464,7 @@ for runtime in devices.values():
             continue
         if touched <= cutoff:
             print(udid)
-' "$SIM_NAMES" "$SIM_AGE") || ids=
+' "$SIM_NAMES" "${job_cutoff:-$(($(date +%s) - SIM_AGE))}") || ids=
   deleted_here=0
   for udid in $ids; do
     if [ "$dry_run" = true ]; then
@@ -330,7 +472,9 @@ for runtime in devices.values():
       orphan_simulators=$((orphan_simulators + 1))
       continue
     fi
-    if ! user_runners_idle "$user"; then
+    # A job that starts now cannot own a device listed above as older than
+    # the running ones; only the idle pass has to look again.
+    if [ -z "$job_cutoff" ] && ! user_runners_idle "$user"; then
       say "a runner of $user picked up a job; leaving its remaining CI simulators for the next pass"
       break
     fi

@@ -280,6 +280,7 @@ impl Cluster {
             issue_timeout: None,
             member_reply: None,
             members: Vec::new(),
+            alone: false,
         };
         state
     }
@@ -1444,6 +1445,68 @@ async fn a_departed_servers_recorded_address_goes_whatever_its_name() {
         .expect("a member published");
     purge_departed_addresses(&a).await;
     assert_eq!(manifest().await.endpoints, [mine]);
+}
+
+/// The cluster shrank to one server. An empty roster alone shows nothing; that
+/// Raft lists only this server shows that every other one left.
+#[tokio::test]
+async fn the_last_server_of_a_cluster_purges_all_the_others() {
+    use crate::sharing_handoff::{
+        every_member_records_its_address, prune_departed, purge_departed_addresses, record_address,
+        DEPARTED_GRACE_MS,
+    };
+    let cluster = Cluster::new().await;
+    let a = cluster.node("node-a", true);
+    let b = cluster.node("node-b", true);
+    let c = cluster.node("node-c", true);
+    let template = open_invitation(&a).await.endpoints.remove(0);
+    let endpoint = |name: &str, last: u8| {
+        let mut endpoint = template.clone();
+        endpoint.ts_fqdn = format!("{name}.tail-a.ts.net");
+        endpoint.ipv4 = format!("100.64.1.{last}").parse().expect("address");
+        endpoint.spki_sha256 = format!("{last:x}").repeat(64);
+        endpoint
+    };
+    let (mine, theirs, other) = (
+        endpoint("lab1", 2),
+        endpoint("lab2", 3),
+        endpoint("lab3", 4),
+    );
+    a.store
+        .set_sharing_endpoint_manifest(0, vec![mine.clone(), theirs.clone(), other.clone()])
+        .await
+        .expect("published");
+    let published = || async {
+        let manifest = a.store.sharing_endpoint_manifest().await;
+        manifest.expect("read").expect("manifest").endpoints
+    };
+    for (state, address) in [(&a, &mine), (&b, &theirs), (&c, &other)] {
+        record_address(state, Some(&address.ts_fqdn)).await;
+    }
+    authorize(&b, KEY_A).await.expect("holder");
+
+    let passes = || async {
+        pass(&a).await;
+        prune_departed(&a).await;
+        purge_departed_addresses(&a).await;
+    };
+    passes().await;
+    assert!(a.sharing.departed_since.lock().expect("since").is_empty());
+    assert!(!every_member_records_its_address(&a).await);
+
+    a.sharing.network_fixture.lock().expect("fixture").alone = true;
+    assert!(every_member_records_its_address(&a).await);
+    passes().await;
+    assert_eq!(published().await.len(), 3, "the grace period");
+    assert_eq!(cluster.holder().await.as_deref(), Some("node-b"));
+    grace_passes(&a);
+    for since in a.sharing.departed_since.lock().expect("since").values_mut() {
+        *since -= DEPARTED_GRACE_MS;
+    }
+    passes().await;
+    assert_eq!(published().await, [mine]);
+    // The key's server left too: this one can be given a key again.
+    assert_eq!(cluster.holder().await, None);
 }
 
 #[tokio::test]

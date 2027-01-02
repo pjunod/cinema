@@ -8,6 +8,7 @@ import tv.plurx.app.ui.components.DvInfoRow
 import tv.plurx.app.ui.components.DvInfoRows
 import tv.plurx.app.ui.components.dynamicRangeLabel
 import tv.plurx.app.ui.components.objectAudioMark
+import tv.plurx.app.ui.components.resolutionLabel
 
 /*
  * The playback-info page model (docs/clients/PLAYBACK-INFO-DESIGN.md §2): one
@@ -62,6 +63,8 @@ internal data class SourcePicture(
     /** The file itself is HDR10+ (`hdr_format`), which `range` cannot say: both are `hdr10`. */
     val hdr10plus: Boolean = false,
     val dolbyVisionProfile: Int? = null,
+    /** The file's Dolby Vision level; the sent stream's description carries none. */
+    val dolbyVisionLevel: Int? = null,
     val bitrateBps: Long? = null,
     val container: String? = null,
     val frameRate: Double? = null,
@@ -137,6 +140,12 @@ internal data class PlaybackInfoDetails(
     val dvRows: DvInfoRows = DvInfoRows(),
     val hdr10plusRow: DvInfoRow? = null,
     val decoder: String? = null,
+    /** Whether the open sound track is tunnelled; null while the player has none open. */
+    val tunneled: Boolean? = null,
+    /** The display's current mode ([displayOutputLabel]). */
+    val displayOutput: String? = null,
+    /** The HDR types the display reports ([displayHdrLabel]). */
+    val displayHdr: String? = null,
     /** Total buffering interruptions; null when this player does not count them. */
     val stalls: Int? = null,
     /** Frames keep dropping; null when nothing was found, which is no claim that playback is fine. */
@@ -245,6 +254,9 @@ internal fun playbackInfoRows(details: PlaybackInfoDetails): List<InfoRow> {
         "frames" -> details.frames to null
         "player_state" -> details.phase.word to null
         "decoder" -> details.decoder to null
+        "tunnelling" -> details.tunneled?.let { if (it) "Yes" else "No" } to null
+        "display_output" -> details.displayOutput to null
+        "display_hdr" -> details.displayHdr to null
         "stalls" -> details.stalls?.coerceAtLeast(0)?.toString() to null
         "finding" -> details.finding?.let { "${FrameDropReading.SENTENCE}." } to details.finding?.suggestion
         "subtitles" -> details.subtitles to details.subtitlesShownBy
@@ -419,7 +431,7 @@ internal fun buildPlaybackInfo(details: PlaybackInfoDetails): PlaybackInfo {
         picture?.let { add(it.group) }
         listOfNotNull(
             v("decode_resolution")?.let { InfoLine.Pair("Display size", it, fields = listOf("decode_resolution")) },
-            v("dynamic_range")?.let { InfoLine.Pair("Rendered as", it, n("dynamic_range"), fields = listOf("dynamic_range")) },
+            v("dynamic_range")?.let { InfoLine.Pair("Dynamic range", it, n("dynamic_range"), fields = listOf("dynamic_range")) },
         ).takeIf { it.isNotEmpty() }?.let { add(InfoGroup("Player", it)) }
         val dolby = buildList {
             v("enhancement")?.let { add(InfoLine.Pair("Enhancement", it, n("enhancement"), fields = listOf("enhancement"))) }
@@ -730,8 +742,14 @@ internal fun pictureComparison(details: PlaybackInfoDetails): PictureComparison?
         "Frame rate" to emptyList(),
         "Container" to listOf("container"),
     )
+    // The level is drawn beside the source's profile only, and never compared:
+    // the sent side reports none, so its absence there is not a change.
+    val rangeWithoutLevel = sourceCells["Range"]
+    val shownSourceCells = sourceCells + ("Range" to rangeWithoutLevel?.let {
+        it + dolbyVisionLevelSuffix(sourceRange, source?.dolbyVisionProfile, source?.dolbyVisionLevel)
+    })
     if (details.kind in FileKinds || sent?.sendsFileUnchanged == true) {
-        val lines = sourceCells.mapNotNull { (label, value) -> value?.let { InfoLine.Pair(label, it, fields = fields.getValue(label)) } }
+        val lines = shownSourceCells.mapNotNull { (label, value) -> value?.let { InfoLine.Pair(label, it, fields = fields.getValue(label)) } }
         if (lines.isEmpty()) return null
         val verified = details.kind == SessionKind.DirectPlay && sent?.sendsFileUnchanged == true
         return PictureComparison(
@@ -764,7 +782,7 @@ internal fun pictureComparison(details: PlaybackInfoDetails): PictureComparison?
         val left = sourceCells[label]
         val right = sentCells[label]
         if (left == null && right == null) null
-        else InfoLine.Compare(label, left, right, changed = left != null && right != null && !sameValue(left, right), fields = fields.getValue(label))
+        else InfoLine.Compare(label, shownSourceCells[label], right, changed = left != null && right != null && !sameValue(left, right), fields = fields.getValue(label))
     }
     if (lines.isEmpty()) return null
     val columns = if (sent != null) listOf("Source", sentHeading(sent)) else listOf("Source")
@@ -1004,21 +1022,19 @@ internal fun formatFrameRate(perSecond: Double): String = String.format(Locale.U
 private fun resolution(width: Long?, height: Long?): String? =
     if (width != null && height != null && width > 0 && height > 0) "$width×$height" else null
 
-/** "4K", "1080p": the short size a viewer names a picture by. */
-internal fun shortSize(height: Long?, width: Long?): String? = when {
-    height == null || height <= 0 -> null
-    (width ?: 0) >= 3_800 || height >= 2_100 -> "4K"
-    else -> "${height}p"
-}
-
 private fun shortPicture(height: Long?, width: Long?, range: String?, dvProfile: Int?): String? {
-    val size = shortSize(height, width)
+    // A width alone would be read as the short edge, so a height is needed.
+    val size = height?.let { resolutionLabel(width, it) }
     val rangeText = range?.takeIf { it != "sdr" }?.let { rangeLabel(it, dvProfile) }
     return listOfNotNull(size, rangeText).joinToString(" ").ifEmpty { null }
 }
 
 internal fun rangeLabel(range: String, dolbyVisionProfile: Int?): String =
     dynamicRangeLabel(range) + if (range == "dolby_vision" && dolbyVisionProfile != null) " $dolbyVisionProfile" else ""
+
+/** " · level 6" after a Dolby Vision profile; empty when the file supplies no profile or level. */
+private fun dolbyVisionLevelSuffix(range: String?, profile: Int?, level: Int?): String =
+    if (range == "dolby_vision" && profile != null && level != null && level > 0) " · level $level" else ""
 
 /** ffmpeg and library codec names as a viewer reads them. */
 internal fun codecName(codec: String): String = when (codec.lowercase(Locale.US)) {

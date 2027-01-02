@@ -83,7 +83,7 @@ final class PlaybackInfoModelTests: XCTestCase {
         let document = PlaybackInfoModel.build(snapshot(.transcode, readings: ["decode_resolution", "dynamic_range"]))
         let rows = document.groups(.picture).flatMap(\.rows)
         XCTAssertEqual(rows.first { $0.id == "decode_resolution" }?.label, "Display size")
-        XCTAssertEqual(rows.first { $0.id == "dynamic_range" }?.label, "Rendered as")
+        XCTAssertEqual(rows.first { $0.id == "dynamic_range" }?.label, "Dynamic range")
         XCTAssertEqual(ApplePlaybackInfoField.named("decode_resolution")?.label, "Player display size")
     }
 
@@ -141,11 +141,12 @@ final class PlaybackInfoModelTests: XCTestCase {
 
         // Fields this client cannot measure, whose home is a reading page.
         let unsupported = applePlaybackInfoFields.filter { !$0.measuredHere && $0.home.isTopic && $0.appliesTo.contains(.transcode) }
-        for field in unsupported where field.id != "finding" {
+        for field in unsupported {
             XCTAssertTrue(transcode.availability.contains { $0.id == field.id }, field.id)
         }
         // The finding is a sentence: without one, nothing is missing.
-        XCTAssertFalse(transcode.availability.contains { $0.id == "finding" })
+        let quiet = PlaybackInfoModel.build(snapshot(.transcode, readings: ["stalls"]))
+        XCTAssertFalse(quiet.availability.contains { $0.id == "finding" })
         // What nothing can ever measure is not a missing reading of this session.
         XCTAssertFalse((transcode.availability + live.availability).contains { $0.id == "source_read" || $0.reason == "no measurement exists" })
 
@@ -246,6 +247,21 @@ final class PlaybackInfoModelTests: XCTestCase {
                                                     source: PlaybackSourceFacts(width: 3840, height: 2160), sent: sent)
         XCTAssertEqual(comparison?.row("Resolution")?.changed, true)
         XCTAssertEqual(comparison?.provenance.columnTitle, "Planned")
+    }
+
+    func testTheChangeLineNamesACroppedPictureByBothEdges() {
+        func change(_ from: (Int, Int), _ to: (Int, Int)) -> String? {
+            let sent = SentStream(session: .init(kind: "hls", id: "s"), packaging: V(value: "hls", basis: .planned),
+                                  video: .init(action: V(value: "encode", basis: .planned),
+                                               width: V(value: to.0, basis: .planned), height: V(value: to.1, basis: .planned)))
+            return PlaybackInfoModel.pictureChange(
+                PlaybackComparison.picture(kind: .transcode, source: PlaybackSourceFacts(width: from.0, height: from.1), sent: sent),
+                kind: .transcode)
+        }
+        XCTAssertEqual(change((3840, 1600), (1920, 800)), "4K → 1080p")
+        XCTAssertEqual(change((1920, 800), (1280, 534)), "1080p → 720p")
+        XCTAssertEqual(change((2560, 1072), (854, 356)), "1440p → 480p")
+        XCTAssertNil(change((1920, 1080), (1920, 800)), "two sizes with one name are no change worth a line")
     }
 
     func testSentStreamDecodesLenientlyAndNeverThrows() throws {
@@ -682,6 +698,97 @@ final class PlaybackInfoModelTests: XCTestCase {
         let sent = SentStream(session: .init(kind: "hls", id: "s"), rendition: other, packaging: V(value: "hls", basis: .planned))
         XCTAssertNil(SentStreamKey(kind: "hls", id: "s", rendition: id).accept(sent), "another rendition is discarded")
         XCTAssertNotNil(SentStreamKey(kind: "hls", id: "s", rendition: nil).accept(sent), "unknown rendition: not guessed")
+    }
+
+    func testThePlayersOwnReadingsReachThePanel() {
+        let controller = PlayerController()
+        let source = PlayerPlaybackInfoSource(controller: controller, title: "T", openedAt: Date())
+        func item() -> AVPlayerItem { AVPlayerItem(url: URL(fileURLWithPath: "/dev/null")) }
+        let playing = item()
+        controller.player.replaceCurrentItem(with: playing)
+        XCTAssertNil(source.reading("finding"))
+        controller.pictureLag.attach(playing)
+        for index in 0..<2 {
+            _ = controller.pictureLag.observe(PictureLagSample(lagMs: 900, framesPerSecond: 24), nowMs: index * 2_000)
+        }
+        XCTAssertEqual(source.reading("finding")?.value, PictureLagSentence.sentence)
+        XCTAssertNil(source.reading("finding")?.note, "no quality menu, so nothing to suggest")
+        controller.player.replaceCurrentItem(with: item())
+        XCTAssertNil(source.reading("finding"), "gone with the item, before the next reading")
+        controller.stop()
+    }
+
+    private func behind(_ kind: PlaybackSessionKind, state: PlaybackInfoState = .playing,
+                        rungs: [Int] = [1080]) -> PlaybackInfoDocument {
+        var value = snapshot(kind, state: state, readings: ["client_loaded", "stalls"])
+        value.readings["client_loaded"] = PlaybackInfoReading(value: "28.4 s")
+        value.readings["stalls"] = PlaybackInfoReading(value: "0")
+        value.readings["finding"] = PictureLagSentence.reading(fallingBehind: true, rungs: rungs, pictureHeight: 2160)
+        return PlaybackInfoModel.build(value)
+    }
+
+    /// PLAYBACK-INFO-FINDING-AMENDMENT.md §1: a second line on Overview's
+    /// health row, and the sentence with its suggestion opening the page.
+    func testAPictureThatKeepsFallingBehindIsSaidOnOverviewAndOpensPlaybackHealth() throws {
+        for kind in [PlaybackSessionKind.directPlay, .directStream, .transcode, .cachedTranscode] {
+            let document = behind(kind)
+            let topic = try XCTUnwrap(document.topics.first { $0.page == .health })
+            XCTAssertEqual(topic.line, "28.4 s buffered · 0 interruptions")
+            XCTAssertEqual(topic.finding, "The picture keeps falling behind during playback")
+            XCTAssertNil(topic.symbol, "the first line's glyph still means buffering")
+            XCTAssertTrue(topic.spokenPhrase.hasSuffix("0 interruptions, warning, the picture keeps falling behind during playback"),
+                          topic.spokenPhrase)
+            let first = try XCTUnwrap(document.groups(.health).first)
+            XCTAssertEqual(first.lead, PlaybackInfoStatement(text: "The picture keeps falling behind during playback.",
+                                                             suggestion: "Try a lower quality."))
+            XCTAssertFalse(drawnRows(document).contains { $0.id == "finding" }, "a sentence, not a label and a value")
+            XCTAssertTrue(PlaybackInfoModel.report(document).contains(
+                "Playback finding: The picture keeps falling behind during playback. (Try a lower quality.)"))
+        }
+        XCTAssertNil(behind(.transcode, rungs: []).groups(.health).first?.lead?.suggestion)
+        for kind in [PlaybackSessionKind.liveTv, .offline] {
+            let document = behind(kind)
+            XCTAssertNil(document.topics.compactMap(\.finding).first, "\(kind)")
+            XCTAssertNil(document.topics.compactMap(\.findingSpace).first, "\(kind)")
+            XCTAssertFalse(PlaybackInfoModel.report(document).contains("falling behind"), "\(kind)")
+        }
+        let buffering = try XCTUnwrap(behind(.transcode, state: .buffering).topics.first { $0.page == .health })
+        XCTAssertTrue(buffering.spokenPhrase.hasPrefix("Playback health, warning, buffering, 28.4"), buffering.spokenPhrase)
+        XCTAssertTrue(buffering.spokenPhrase.hasSuffix("warning, the picture keeps falling behind during playback"))
+    }
+
+    /// The sentence comes and goes while the panel is open. It may not add a
+    /// focus stop, and on a television it may not move a row.
+    func testTheSentenceAddsNoFocusStopAndTheTelevisionKeepsItsLine() throws {
+        var quiet = snapshot(.transcode, readings: ["client_loaded", "stalls"])
+        let without = PlaybackInfoModel.build(quiet)
+        quiet.readings["finding"] = PictureLagSentence.reading(fallingBehind: true, rungs: [1080], pictureHeight: 2160)
+        let with = PlaybackInfoModel.build(quiet)
+        XCTAssertEqual(without.topics.map(\.id), with.topics.map(\.id))
+        XCTAssertEqual(without.groups(.health).map(\.id), with.groups(.health).map(\.id))
+        let topic = try XCTUnwrap(without.topics.first { $0.page == .health })
+        XCTAssertNil(topic.finding)
+        XCTAssertEqual(topic.findingSpace, "The picture keeps falling behind during playback")
+
+        // A page that is full without the sentence keeps its screens with it.
+        for height in stride(from: CGFloat(300), through: 1_000, by: 20) {
+            func screens(_ document: PlaybackInfoDocument) -> [[String]] {
+                PlaybackInfoPager.screens(document.groups(.health), height: height).map { $0.map(\.id) }
+            }
+            var full = snapshot(.transcode)
+            full.readings["finding"] = nil
+            let before = screens(PlaybackInfoModel.build(full))
+            full.readings["finding"] = PictureLagSentence.reading(fallingBehind: true, rungs: [1080], pictureHeight: 2160)
+            XCTAssertEqual(before, screens(PlaybackInfoModel.build(full)), "\(height)")
+        }
+
+        let rows = (0..<8).map { PlaybackInfoRow(id: "r\($0)", label: "R", value: "v") }
+        let lead = PlaybackInfoStatement(text: "Sentence.", suggestion: "Suggestion.")
+        let group = PlaybackInfoGroup(id: "g", title: "G", lead: lead, rows: rows)
+        XCTAssertGreaterThan(PlaybackInfoPager.height(group), PlaybackInfoPager.height(PlaybackInfoGroup(id: "g", title: "G", rows: rows)))
+        let split = PlaybackInfoPager.screens([group], height: 400).flatMap { $0 }
+        XCTAssertGreaterThan(split.count, 1)
+        XCTAssertEqual(split.compactMap(\.lead), [lead], "drawn once, on the first part")
     }
 
     func testTheTelevisionPagerCountsEveryNoteLine() {

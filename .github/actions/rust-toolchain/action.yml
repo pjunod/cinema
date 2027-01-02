@@ -1,0 +1,24 @@
+name: Pinned Rust toolchain
+description: >-
+  Select the toolchain rust-toolchain.toml names. A runner or image that
+  already has it, with every component and target asked for, needs no network.
+
+inputs:
+  components:
+    description: Comma-separated components needed besides the ones rust-toolchain.toml names
+    required: false
+    default: ""
+  targets:
+    description: Comma-separated target triples needed besides the host's
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Select the pinned Rust toolchain, installing what is missing
+      shell: bash
+      env:
+        RUST_COMPONENTS: ${{ inputs.components }}
+        RUST_TARGETS: ${{ inputs.targets }}
+      run: bash "$GITHUB_WORKSPACE/.github/actions/rust-toolchain/setup.sh"

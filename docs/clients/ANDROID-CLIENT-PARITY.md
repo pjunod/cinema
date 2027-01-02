@@ -523,15 +523,14 @@ card, pointing at the *neighbour's* container.
 detached its requester and the next press towards it threw
 `IllegalStateException: FocusRequester is not initialized`. Spatial focus search
 composes beyond-bounds lazy items to avoid exactly that, but a custom `up`/`down`
-destination bypasses spatial search, so the rescue never runs. Three hub shelves,
-the picker and one shelf per library (or per kind) is a small enough list to
-compose eagerly; each shelf is still a `LazyRow`.
+destination bypasses spatial search, so the rescue never runs. The hub shelves,
+the Shortcuts row and a shelf for each library placed as a row are a small enough
+list to compose eagerly; each shelf is still a `LazyRow`.
 
-Poster cards and pickers carry one focus target apiece (`clickable` is already
-focusable — hygiene, not a behaviour fix), and the "Group by" picker is a stop on
-the vertical chain rather than a touch-only control: right-aligned, it is outside
-the beam of a card on the left of the shelf above, so spatial search alone steps
-straight past it.
+Poster cards and shortcut tiles carry one focus target apiece (`clickable` is
+already focusable — hygiene, not a behaviour fix). The Shortcuts row and the
+`Customize Home` button that ends the television page are stops on the vertical
+chain like any shelf.
 
 **Run it on a TV profile.** It cannot run in CI or in a cloud sandbox — there
 is no device — so it is written, compiled, and unproven until someone runs it

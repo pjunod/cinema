@@ -40,8 +40,16 @@ private sealed interface SharedBrowseRoute {
 }
 
 @Composable
-fun SharedLibrariesScreen(onBack: () -> Unit) {
-    var stack by rememberEntryPresentation("shared:stack") { mutableStateOf<List<SharedBrowseRoute>>(listOf(SharedBrowseRoute.Sources)) }
+fun SharedLibrariesScreen(onBack: () -> Unit) = SharedLibrariesPages(SharedBrowseRoute.Sources, onBack)
+
+/** The same screen opened at one library, as Home's shared rows and shortcuts open it; Back leaves it. */
+@Composable
+internal fun SharedLibrariesScreen(onBack: () -> Unit, initial: SharedLibraryRow) =
+    SharedLibrariesPages(SharedBrowseRoute.Library(initial), onBack)
+
+@Composable
+private fun SharedLibrariesPages(first: SharedBrowseRoute, onBack: () -> Unit) {
+    var stack by rememberEntryPresentation("shared:stack") { mutableStateOf(listOf(first)) }
     val navigation = LocalRemoteNavigation.current
     val route = stack.last()
     val scopes = rememberEntryPresentation("shared:scopes") { mutableMapOf<SharedBrowseRoute, String>() }

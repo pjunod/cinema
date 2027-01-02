@@ -1471,19 +1471,18 @@ impl TranscodeManager {
         if !requested || !hdr10_rung_fits(file, target_height, encoder) {
             return Ok(OutputGrade::Sdr);
         }
-        // A burn tone-maps. libass has no notion of a transfer function: it
-        // draws nominal white at the CODE value, which on a BT.709 output is
-        // diffuse white near 100 nits and on a PQ output is the top of the
-        // curve — nominally 10,000. Subtitles that bright over an HDR picture
-        // are not a styling complaint, they are painful to look at. Tone-map
-        // instead and burn into the SDR frame, which is exactly what a burn on
-        // an HDR title did before this rung existed.
-        if subtitle_burn {
+        // libass and `overlay` draw nominal white at the CODE value, which on
+        // a PQ output is the top of the curve — nominally 10,000 nits. An
+        // HDR10 burn therefore converts the subtitle's colours first
+        // (`plurx_core::transcode::burn_color`). A node that cannot tone-maps
+        // and burns into the SDR frame.
+        if subtitle_burn
+            && (encoder == Encoder::VideoToolbox || !crate::pipeprobe::burn_filters().await.hdr10)
+        {
             tracing::info!(
                 target: "plurxd::transcode",
                 file = file.id,
-                "a burned subtitle track tone-maps: subtitle white is a code value, and on a PQ \
-                 output it lands at the top of the curve"
+                "this node cannot draw a subtitle into an HDR10 encode; tone-mapping instead"
             );
             return Ok(OutputGrade::Sdr);
         }
@@ -1654,8 +1653,8 @@ impl TranscodeManager {
     ///
     /// `subtitle_burn: None` asks the question the HDR subtitle guard needs —
     /// *what would this session deliver with no burn?* — which is the only
-    /// grade a burn may be judged against. Passing the burn here instead
-    /// always answers `Sdr`, because a burn tone-maps by design.
+    /// grade a burn may be judged against. Passing the burn answers what is
+    /// left once it is drawn: `Sdr` on a node that cannot draw into HDR10.
     ///
     /// An encoder the node cannot resolve degrades to `Sdr`, the same way
     /// every refusal inside `hdr10_grade_for` does: a grade nobody can prove
@@ -1763,7 +1762,6 @@ impl TranscodeManager {
         preference: &str,
     ) -> Result<(Encoder, OutputGrade), String> {
         let hdr_candidate = if requested
-            && !subtitle_burn
             && plurx_core::playback::hdr_route(file).is_some()
             && matches!(target_height, HDR10_HEIGHT | HDR10_4K_HEIGHT)
         {
@@ -1945,7 +1943,7 @@ impl TranscodeManager {
         tone_map: ToneMap,
         grade: OutputGrade,
     ) -> TranscodeOptions {
-        let subtitle_file = self.subtitle_file(file, subtitle_burn.as_ref());
+        let subtitle_file = self.subtitle_file(file, subtitle_burn.as_ref(), grade);
         let dovi_reshape = Self::needs_dovi_reshape(file).unwrap_or(false);
         let hdr10 = grade == OutputGrade::Hdr10;
         TranscodeOptions {
@@ -2166,8 +2164,13 @@ impl TranscodeManager {
         &self,
         file: &plurx_core::domain::MediaFile,
         burn: Option<&plurx_core::transcode::SubtitleBurn>,
+        grade: OutputGrade,
     ) -> Option<PathBuf> {
         let burn = burn.filter(|burn| !burn.bitmap)?;
+        // Every text track is converted for HDR10, so none is read in place.
+        if grade == OutputGrade::Hdr10 {
+            return Some(PathBuf::from("/dev/fd/5"));
+        }
         let codec = file
             .subtitle_streams
             .get(burn.subtitle_index as usize)?
@@ -2186,15 +2189,46 @@ impl TranscodeManager {
         &self,
         file: &plurx_core::domain::MediaFile,
         burn: Option<&plurx_core::transcode::SubtitleBurn>,
+        grade: OutputGrade,
         work: crate::process_control::ChildWork,
     ) -> Result<Option<std::fs::File>, String> {
         let Some(burn) = burn else {
             return Ok(None);
         };
-        if self.subtitle_file(file, Some(burn)).is_none() {
+        if self.subtitle_file(file, Some(burn), grade).is_none() {
             return Ok(None);
         }
         let stored = self.subtitle_source_access();
+        if grade == OutputGrade::Hdr10 {
+            return match crate::subtitles::ensure_burn_source(
+                &self.subtitle_cache,
+                file,
+                burn.subtitle_index,
+                None,
+                crate::subtitles::SIDECAR_JOIN_BUDGET,
+                &stored,
+                work.class,
+            )
+            .await?
+            {
+                crate::subtitles::BurnSource::File(sidecar) => crate::subtitles::hdr10_text_burn(
+                    &self.subtitle_cache,
+                    file,
+                    burn.subtitle_index,
+                    &sidecar,
+                    work.class,
+                )
+                .await
+                .map(Some),
+                // The options already name the file, so an empty one stands in.
+                crate::subtitles::BurnSource::Nothing => {
+                    tokio::task::spawn_blocking(crate::subtitles::empty_hdr10_text_burn)
+                        .await
+                        .map_err(|error| error.to_string())?
+                        .map(Some)
+                }
+            };
+        }
         crate::subtitles::ensure_vtt_file_with_store(
             &self.subtitle_cache,
             file,

@@ -84,7 +84,7 @@ test("Marquee shell switches sidebar, icon rail and bottom bar at 1200 and 840 p
    assert.equal(await fits(page),true,"Home fits "+width);
    assert.equal(await page.evaluate(()=>document.querySelector(".mq-home .section")?.textContent.trim().toLowerCase().startsWith("continue watching")),true,"Continue watching leads Home");
    const order=await page.evaluate(()=>Array.from(document.querySelectorAll("#marquee-nav [data-marquee-destination],#marquee-nav [data-marquee-search]")).map(e=>e.textContent.trim()));
-   assert.deepEqual(order,["Home","Movies","Shows","Shared libraries","Live TV","Recordings","Library channels","Search"]);
+   assert.deepEqual(order,["Home","Movies","Shows","Libraries","Live TV","Recordings","Library channels","Search"]);
    if([1440,1024,390].includes(width))await capture(page,`home-dark-${width}`,{layout:"marquee",theme:"marquee",appearance:"dark",rendering:"Main (TV home composition on web) / web-library shell"});
    assertClean(errors);await page.close();
   }

@@ -317,9 +317,24 @@ interface PlurxApi {
     @GET("hubs")
     suspend fun hubs(): Hubs
 
-    /** The reader's Home order and custom rows; 404 on a server without custom tags. */
+    /** The reader's Home order, shortcuts and custom rows; 404 on a server without custom tags. */
     @GET("home/rows")
     suspend fun homeRows(): HomeRows
+
+    /** Every library's newest titles, for Home's library rows and the Libraries page. */
+    @GET("home/previews")
+    suspend fun homePreviews(): HomePreviews
+
+    /** The whole layout, hidden entries included, for Customize Home. */
+    @GET("home/layout")
+    suspend fun homeLayout(): HomeLayout
+
+    @PUT("home/layout")
+    suspend fun setHomeLayout(@Body body: HomeLayoutBody): Response<Unit>
+
+    /** Back to the household default. */
+    @DELETE("home/layout")
+    suspend fun resetHomeLayout(): Response<Unit>
 
     @GET("items/{id}/tags")
     suspend fun itemTags(@Path("id") id: Long): ItemTags

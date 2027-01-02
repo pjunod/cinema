@@ -230,6 +230,12 @@ final class PlayerController: ObservableObject {
         deviceCaptions.$notice.removeDuplicates().compactMap { $0 }.sink { [weak self] notice in
             self?.showPlaybackNotice(notice)
         }.store(in: &deviceCaptionObservations)
+        // Every write of the position, once the change that made it is complete:
+        // a seek writes it halfway through, and ending a replay is itself a
+        // subtitle selection.
+        subtitleReplayPosition = $currentMs.receive(on: DispatchQueue.main).sink { [weak self] _ in
+            self?.observeSubtitleReplayPosition()
+        }
         progressiveCaptionObservation = progressiveCaptions.objectWillChange.sink { [weak self] in
             self?.objectWillChange.send()
         }
@@ -625,6 +631,19 @@ final class PlayerController: ObservableObject {
     @Published private(set) var selectedSubtitle: Int? {
         didSet { if oldValue != selectedSubtitle { handedOffSubtitleID = nil } }
     }
+    /// The "What was that?" replay in progress, if any. Every subtitle change
+    /// goes through `selectSubtitle(_:owner:)` or
+    /// `prepareProgressiveCaptionSelection`, and those two tell it which
+    /// changes are the viewer's.
+    @Published private(set) var subtitleReplay = SubtitleReplaySession()
+    /// What the replay's own track replaced: a forced track, or nothing.
+    /// Read only while the replay's subtitles are temporary.
+    private var subtitleReplayReplaced: Int?
+    /// Cue timings by track, for the replay's start, and the one attempt each
+    /// track gets per title; see `requestSubtitleReplayCues`.
+    private var subtitleReplayCues: [Int: [SubtitleReplayCue]] = [:]
+    private var subtitleReplayCueTasks: [Int: Task<Void, Never>] = [:]
+    private var subtitleReplayPosition: AnyCancellable?
     @Published private(set) var selectedAudio: Int?
     private var pendingSplitAudio: Int?
     @Published private var confirmedSplitAudio: (item: ObjectIdentifier, index: Int)?
@@ -1477,7 +1496,8 @@ final class PlayerController: ObservableObject {
     private var ttffReason = "cold-start"
     private var diagnosticProbesEnabled = false
     private var stallObservation = PlaybackStallObservationState()
-    private var pictureLag = PictureLagMonitor()
+    /// Internal so that a test can feed it readings without a decoder.
+    var pictureLag = PictureLagMonitor()
     private var pictureLagContext: PictureLagContext?
     /// An item that ends before its expected boundary gets one reopen. A
     /// second end at the same position finishes an otherwise uncorroborated
@@ -2037,6 +2057,7 @@ final class PlayerController: ObservableObject {
             capabilities: initialCapabilities
         )
         selectedAudio = selection.audioIndex
+        retireSubtitleReplay()
         selectedSubtitle = selection.subtitleIndex.flatMap { $0 >= 0 ? $0 : nil }
         selectedHeight = initialHeight.flatMap { $0 > 0 ? $0 : nil }
         selectedQualityIsOriginal = initialHeight == nil && startingQuality == .original
@@ -2688,10 +2709,9 @@ final class PlayerController: ObservableObject {
     /// cannot keep up shows every frame late instead of dropping any, so the
     /// access log's dropped count does not show it.
     private func samplePictureLag(item: AVPlayerItem, playing: Bool) {
-        let attachment = ObjectIdentifier(item)
-        if !pictureLag.follows(attachment) {
+        if !pictureLag.follows(item) {
             finishPictureLag()
-            pictureLag.attach(attachment)
+            pictureLag.attach(item)
         }
         #if os(iOS)
         if offlineId != nil { return }
@@ -2719,8 +2739,16 @@ final class PlayerController: ObservableObject {
             framesPerSecond: track.map { Double($0.currentVideoFrameRate) },
             expectedFramesPerSecond: sent?.video?.frameRate?.value.framesPerSecond,
             droppedFrames: dropped.flatMap { $0 >= 0 ? $0 : nil },
-            rate: Double(player.rate)), nowMs: nowMs)
+            rate: Double(player.rate)), nowMs: nowMs, alone: preparedPlayer == nil)
         postPictureLag(report)
+    }
+
+    /// Whether Playback info says that the picture keeps falling behind. A new
+    /// item answers no before its first reading, and so does a picture that
+    /// another device or picture in picture draws.
+    var pictureKeepsFallingBehind: Bool {
+        pictureLag.showsSentence(for: player.currentItem,
+                                 held: isChangingStream || player.isExternalPlaybackActive || pictureInPictureIsActive)
     }
 
     private func finishPictureLag() {
@@ -3200,25 +3228,43 @@ final class PlayerController: ObservableObject {
         }
     }
 
+    /// Who asked for a subtitle change. A replay's own change is temporary:
+    /// it is not the viewer's choice, so it does not end the replay's claim.
+    private enum SubtitleSelectionOwner { case viewer, replay }
+
+    /// The viewer's choice, from any menu, dialog or paired remote.
     func selectSubtitle(_ index: Int?) {
+        selectSubtitle(index, owner: .viewer)
+    }
+
+    private func selectSubtitle(_ index: Int?, owner: SubtitleSelectionOwner) {
         let cold = started && decision == nil
         let requestedIndex = index ?? PrePlaySelection.subtitleOff
         guard progressiveCaptionOutputSelected || index != selectedSubtitle
                 || (cold && initialDecisionRequest.selection.subtitleIndex != requestedIndex)
-        else { return }
+        else {
+            // Choosing the track a replay has on makes it the viewer's.
+            if owner == .viewer { subtitleReplay.userChangedSubtitles() }
+            return
+        }
         if Self.subtitleUsesOverlay(index, in: subtitles), player.isExternalPlaybackActive {
             showPlaybackNotice(Self.pgsOverlayExternalPlaybackNotice)
             return
         }
-        if Self.subtitleBurnWouldDiscardHDR(
+        // A replay never picks a burn. It only puts back one that was already
+        // being drawn, over a picture its own track may have returned to HDR.
+        if owner == .viewer, Self.subtitleBurnWouldDiscardHDR(
             index,
             tracks: subtitles,
-            deliveredRange: deliveredRange
+            deliveredRange: deliveredRange,
+            burnKeepsHDR10: attachedBurnKeepsHDR10
         ) {
             showPlaybackNotice(Self.hdrSubtitleNotice)
             return
         }
-        if let viewer = progressiveCaptions.aiPlaybackId, let index,
+        // A refused choice changed nothing; from here on it is admitted.
+        if owner == .viewer { subtitleReplay.userChangedSubtitles() }
+        if owner == .viewer, let viewer = progressiveCaptions.aiPlaybackId, let index,
            let track = subtitles.first(where: { $0.index == index }), track.isNativeHLS,
            let id = track.downloadedSubtitleId {
             let request = UUID(), action = viewerActionEpoch
@@ -3287,6 +3333,149 @@ final class PlayerController: ObservableObject {
                 expectedActionEpoch: actionEpoch
             )
         }
+    }
+
+    // MARK: - Subtitle replay ("What was that?")
+
+    /// Go back about 30 seconds and show subtitles until playback is back
+    /// where it was. False when there is nothing to replay.
+    ///
+    /// The order is what makes it one move. `seek` publishes the target and
+    /// waits out the coalescing delay; Play and the subtitle choice each start
+    /// a new viewer action, which retires that wait and carries the target
+    /// forward. Only the last of them moves the player, once: a selection that
+    /// needs a new stream opens it at the target, and an in-place one is
+    /// followed by the single seek to it.
+    func startSubtitleReplay() -> Bool {
+        guard started, decision != nil, !finished, !isPlaybackBlocked else { return false }
+        let begin = subtitleReplay.begin(
+            positionMs: positionForPlaybackIntent(),
+            captionsOn: subtitleReplayDialogueTrack != nil || progressiveCaptionOutputSelected,
+            candidate: subtitleReplayCandidate,
+            cues: subtitleReplayTimingTrack.flatMap { subtitleReplayCues[$0] }
+        )
+        guard let start = begin.seekToMs else { return false }
+        seek(toMs: start)
+        setPlaybackRequested(true)
+        if let track = begin.enableTrack {
+            subtitleReplayReplaced = selectedSubtitle
+            selectSubtitle(track, owner: .replay)
+            if selectedSubtitle != track { subtitleReplay.enableFailed() }
+        }
+        requestSubtitleReplayCues()
+        return true
+    }
+
+    /// The position moved. While the title plays, that alone ends a replay.
+    private func observeSubtitleReplayPosition() {
+        guard started, !finished, subtitleReplay.isActive else { return }
+        var session = subtitleReplay
+        let result = session.position(positionForPlaybackIntent())
+        if session != subtitleReplay { subtitleReplay = session }
+        if result.disableSubtitles { restoreSubtitlesReplacedByReplay() }
+    }
+
+    /// The title ended, perhaps short of where the viewer had been.
+    private func finishSubtitleReplay() {
+        guard let replay = subtitleReplay.state else { return }
+        subtitleReplay.reset()
+        guard replay.subtitles == .temporary else { return }
+        let route = Self.subtitleSelectionRoute(
+            for: subtitleReplayReplaced, tracks: subtitles, activeBurn: activeBurnedSubtitle,
+            isDirectPlayback: isDirectPlayback, activeOverlay: pgsOverlayTrackIndex
+        )
+        guard route == .reopen else { return restoreSubtitlesReplacedByReplay() }
+        // A new stream would start an ended title again. The choice is put
+        // back, and a seek into the title opens the stream it needs.
+        selectedSubtitle = subtitleReplayReplaced
+        subtitleReplayReplaced = nil
+        recipeRevision.change()
+    }
+
+    private func restoreSubtitlesReplacedByReplay() {
+        let temporary = selectedSubtitle, replaced = subtitleReplayReplaced
+        subtitleReplayReplaced = nil
+        selectSubtitle(replaced, owner: .replay)
+        // Refused, as an overlay is on an external output. The replay's own
+        // track still has to go.
+        if replaced != nil, selectedSubtitle == temporary { selectSubtitle(nil, owner: .replay) }
+    }
+
+    /// The title is over or another is starting. A track the replay turned on
+    /// goes with it, and what it replaced is the selection again.
+    private func retireSubtitleReplay() {
+        if subtitleReplay.state?.subtitles == .temporary { selectedSubtitle = subtitleReplayReplaced }
+        subtitleReplayReplaced = nil
+        if subtitleReplay.isActive { subtitleReplay.reset() }
+        subtitleReplayCueTasks.values.forEach { $0.cancel() }
+        subtitleReplayCueTasks = [:]
+        subtitleReplayCues = [:]
+    }
+
+    /// The tracks a replay may choose from, by what turning each one on would
+    /// do. A track the player would refuse right now is left out.
+    static func subtitleReplayTracks(
+        _ tracks: [SubtitleTrack],
+        deliveredRange: String?,
+        externalPlayback: Bool
+    ) -> [SubtitleReplayTrack] {
+        tracks.compactMap { track in
+            let overlay = subtitleUsesOverlay(track.index, in: tracks)
+            if overlay && externalPlayback { return nil }
+            if subtitleBurnWouldDiscardHDR(track.index, tracks: tracks, deliveredRange: deliveredRange) { return nil }
+            return SubtitleReplayTrack(
+                index: track.index,
+                language: languageCode(track.language),
+                forced: isForcedSubtitle(track),
+                kind: overlay ? .overlay : subtitleRequiresBurn(track.index, in: tracks) ? .burn : .text
+            )
+        }
+    }
+
+    private var subtitleReplayCandidate: Int? {
+        let audio = audioTracks.first { $0.index == selectedAudio } ?? audioTracks.first(where: \.default)
+        return SubtitleReplayRules.pick(
+            tracks: Self.subtitleReplayTracks(subtitles, deliveredRange: deliveredRange,
+                                              externalPlayback: player.isExternalPlaybackActive),
+            preferred: Self.languageCode(model?.subLang),
+            audio: Self.languageCode(audio?.language)
+        )
+    }
+
+    /// The selected track, unless it is a forced one: that translates signs
+    /// and foreign lines, so what was missed is not in it.
+    private var subtitleReplayDialogueTrack: Int? {
+        subtitles.first { $0.index == selectedSubtitle && !Self.isForcedSubtitle($0) }?.index
+    }
+
+    /// The text track whose cue timings a replay asked for now would use.
+    private var subtitleReplayTimingTrack: Int? {
+        guard let index = subtitleReplayDialogueTrack ?? subtitleReplayCandidate,
+              subtitles.first(where: { $0.index == index })?.isNativeHLS == true else { return nil }
+        return index
+    }
+
+    /// Asks for the timings of the text track a replay is showing. Only a
+    /// replay asks, because the server may have to extract the whole track;
+    /// so a title's first replay is not moved to the beginning of a line, and
+    /// later ones use what has arrived. One attempt per track and title, and
+    /// only for this server's own file.
+    private func requestSubtitleReplayCues() {
+        guard let track = subtitleReplayDialogueTrack, track == subtitleReplayTimingTrack,
+              subtitleReplayCueTasks[track] == nil,
+              (try? fileContext?.localID(expected: fileId)) != nil else { return }
+        #if os(iOS)
+        if offlineId != nil { return }
+        #endif
+        subtitleReplayCueTasks[track] = Task { [weak self] in await self?.loadSubtitleReplayCues(track: track) }
+    }
+
+    private func loadSubtitleReplayCues(track: Int) async {
+        guard let model, let context = fileContext else { return }
+        let lifecycle = lifecycleGeneration
+        let text = try? await model.requireAPI().subtitleText(context: context, trackIndex: track)
+        guard !Task.isCancelled, isCurrentLifecycle(lifecycle) else { return }
+        subtitleReplayCues[track] = text.map(SubtitleReplayRules.cueTimes(fromWebVTT:))
     }
 
     /// Nonfatal playback feedback shares the red player banner with recovery
@@ -4131,7 +4320,8 @@ final class PlayerController: ObservableObject {
         guard fresh.caps.display.hdr, Self.isHDRDelivery(fresh.decision.deliveredDynamicRange),
               !Self.subtitleBurnWouldDiscardHDR(
                   selectedSubtitle, tracks: fresh.decision.subtitles ?? [],
-                  deliveredRange: fresh.decision.deliveredDynamicRange
+                  deliveredRange: fresh.decision.deliveredDynamicRange,
+                  burnKeepsHDR10: fresh.decision.burnKeepsHDR10
               ) else {
             displayHDRUpgrade.answered = .init(
                 request: asked,
@@ -4236,6 +4426,7 @@ final class PlayerController: ObservableObject {
     }
 
     func stop(deactivateAudioSession: Bool = true) {
+        retireSubtitleReplay()
         handedOffSubtitleID = nil
         progressiveCaptionTask?.cancel(); progressiveCaptionTask = nil
         progressiveCaptions.retire()
@@ -4525,7 +4716,8 @@ final class PlayerController: ObservableObject {
         )
         let blocked = startingSubtitleBlockedByHDR(
             prePlaySubtitle: selection.subtitleIndex, wanted: wanted,
-            serverSelection: decision.selection, tracks: tracks, deliveredRange: decision.deliveredDynamicRange
+            serverSelection: decision.selection, tracks: tracks, deliveredRange: decision.deliveredDynamicRange,
+            burnKeepsHDR10: decision.burnKeepsHDR10
         )
         let index = blocked ? nil : wanted
         let wantsRenditions = selection.subtitleIndex != nil
@@ -4587,7 +4779,8 @@ final class PlayerController: ObservableObject {
             aac: route.copy ? needsAAC(audioIndex: chosenAudio, decision: decision) : nil,
             preserveDolbyVision: route.copy ? preserveDolbyVision : nil,
             hdr10: sessionHDR10Request(copy: route.copy, deliveredRange: decision.deliveredDynamicRange,
-                                       forcesSDR: forceCompatibilityTranscode || route.burn != nil),
+                                       forcesSDR: forceCompatibilityTranscode
+                                           || (route.burn != nil && !decision.burnKeepsHDR10)),
             caps: caps
         )
     }
@@ -5580,7 +5773,8 @@ final class PlayerController: ObservableObject {
         guard deviceCaptions.source != nil, !progressiveCaptions.selected,
               progressiveCaptions.aiOptions?.existingIndex == nil else { return false }
         let usable = subtitles.filter {
-            !Self.subtitleBurnWouldDiscardHDR($0.index, tracks: subtitles, deliveredRange: deliveredRange)
+            !Self.subtitleBurnWouldDiscardHDR($0.index, tracks: subtitles, deliveredRange: deliveredRange,
+                                              burnKeepsHDR10: attachedBurnKeepsHDR10)
         }
         return !DeviceCaptionLanguage.storedTrackFits(usable, spoken: deviceCaptions.language,
                                                       preferred: model?.subLang)
@@ -5636,6 +5830,7 @@ final class PlayerController: ObservableObject {
 
     private func prepareProgressiveCaptionSelection(replacingAI: Bool = false, _ select: @escaping () -> Bool) {
         guard progressiveCaptionsCanPlayHere() else { return }
+        subtitleReplay.userChangedSubtitles()
         retireProgressiveCaptionSelection()
         if replacingAI { progressiveCaptions.deselect() }
         deviceCaptions.deselect()
@@ -6903,9 +7098,10 @@ final class PlayerController: ObservableObject {
     /// The document says whether HDR10 output is allowed; this echo says the
     /// session create actually requests an HDR10 transcode. Manual quality
     /// selection can turn a direct/remux decision into a non-copy create
-    /// without re-running `/decision`, while a compatibility rescue and a
-    /// subtitle burn are explicitly SDR even when the decision they replace
-    /// described HDR10 source bytes.
+    /// without re-running `/decision`, while a compatibility rescue is
+    /// explicitly SDR even when the decision it replaces described HDR10
+    /// source bytes. So is a subtitle burn, unless it draws into an HDR10
+    /// encode the server keeps HDR10 (`Decision.burnKeepsHDR10`).
     nonisolated static func sessionHDR10Request(
         copy: Bool,
         deliveredRange: String?,
@@ -8344,6 +8540,7 @@ final class PlayerController: ObservableObject {
         currentMs = max(0, durationMs)
         report(currentMs)
         updateNowPlaying()
+        finishSubtitleReplay()
         finished = true
     }
 
@@ -9431,15 +9628,31 @@ final class PlayerController: ObservableObject {
         return ["dolby_vision", "hdr10", "hlg"].contains(range)
     }
 
-    /// Burn-only bitmap and styled subtitles can only be drawn by the server's
-    /// H.264 SDR pipeline. A recognized PGS application overlay is not a burn;
-    /// refuse only the selections that would actually replace HDR video.
+    /// Whether the picture now playing is an HDR10 encode that keeps its grade
+    /// when a subtitle is drawn into it. The decision describes the first
+    /// session; Original, or a prepared switch, can have put a copy in its place.
+    private var attachedBurnKeepsHDR10: Bool {
+        let sent = sessionStatus.flatMap { $0.id == sessionId ? $0.sentStream : nil }
+        return Self.burnKeepsHDR10(planKeeps: decision?.burnKeepsHDR10 == true,
+                                   original: selectedQualityIsOriginal, videoAction: sent?.video?.action?.value)
+    }
+
+    nonisolated static func burnKeepsHDR10(planKeeps: Bool, original: Bool, videoAction: String?) -> Bool {
+        planKeeps && !original && videoAction != "copy"
+    }
+
+    /// Burn-only bitmap and styled subtitles are drawn by the server. That
+    /// costs HDR unless the picture is an HDR10 encode the server can draw
+    /// into (`burnKeepsHDR10`). A recognized PGS application overlay is not a
+    /// burn; refuse only the selections that would actually replace HDR video.
     static func subtitleBurnWouldDiscardHDR(
         _ index: Int?,
         tracks: [SubtitleTrack],
-        deliveredRange: String?
+        deliveredRange: String?,
+        burnKeepsHDR10: Bool = false
     ) -> Bool {
         guard let index, isHDRDelivery(deliveredRange) else { return false }
+        if burnKeepsHDR10, deliveredRange?.lowercased() == "hdr10" { return false }
         return subtitleRequiresBurn(index, in: tracks)
     }
 
@@ -9467,12 +9680,14 @@ final class PlayerController: ObservableObject {
         wanted: Int?,
         serverSelection: DecisionSelection?,
         tracks: [SubtitleTrack],
-        deliveredRange: String?
+        deliveredRange: String?,
+        burnKeepsHDR10: Bool = false
     ) -> Bool {
         let serverRefused = prePlaySubtitle != nil
             && serverSelection?.subtitleBurnInBlockedByHdr == true
         return serverRefused
-            || subtitleBurnWouldDiscardHDR(wanted, tracks: tracks, deliveredRange: deliveredRange)
+            || subtitleBurnWouldDiscardHDR(wanted, tracks: tracks, deliveredRange: deliveredRange,
+                                           burnKeepsHDR10: burnKeepsHDR10)
     }
 
     static func shouldPreserveEstablishedHDRDelivery(
@@ -10190,6 +10405,13 @@ final class PlayerController: ObservableObject {
         // the viewer is told so.
         _ = hasSubtitleOptions
         selectedSubtitle = nil
+        if subtitleReplay.state?.subtitles == .temporary {
+            subtitleReplay.enableFailed()
+            if let replaced = subtitleReplayReplaced {
+                subtitleReplayReplaced = nil
+                selectSubtitle(replaced, owner: .replay)
+            }
+        }
         showPlaybackNotice("That subtitle track could not be turned on.")
         // The selection resolved to Off without changing the item. The
         // caller still owes any pending media destination to the viewer.
@@ -10622,7 +10844,7 @@ final class PlayerController: ObservableObject {
     /// Collapse the spellings used by settings, ffprobe, and AVFoundation's
     /// `extendedLanguageTag` into the same comparison key. Region subtags are
     /// dropped ("en-US" is English) before the alias lookup.
-    private static func languageCode(_ raw: String?) -> String? {
+    static func languageCode(_ raw: String?) -> String? {
         guard let raw else { return nil }
         let code = raw
             .lowercased()
@@ -10673,14 +10895,20 @@ final class PlayerController: ObservableObject {
     /// control centre are inputs like any other: without this they were a
     /// second answer to "what does skip do", and they answered it during a
     /// pending scrub, where the touch table says `ignore`.
+    /// The second argument is the distance a skip command asked for, in
+    /// seconds: the table decides whether a skip happens, the command how far.
     #if os(iOS)
-    var remoteInput: (@MainActor (PlayerContractInput) -> Bool)?
+    var remoteInput: (@MainActor (PlayerContractInput, Double?) -> Bool)?
     #endif
 
-    private func routeRemote(_ input: PlayerContractInput, otherwise fallback: () -> Void) {
+    private func routeRemote(
+        _ input: PlayerContractInput,
+        skipSeconds: Double? = nil,
+        otherwise fallback: () -> Void
+    ) {
         #if os(iOS)
         if let remoteInput {
-            _ = remoteInput(input)
+            _ = remoteInput(input, skipSeconds)
         } else {
             fallback()
         }
@@ -10702,8 +10930,8 @@ final class PlayerController: ObservableObject {
         commands.skipBackwardCommand.isEnabled = true
         commands.skipForwardCommand.isEnabled = true
         commands.changePlaybackPositionCommand.isEnabled = true
-        commands.skipBackwardCommand.preferredIntervals = [10]
-        commands.skipForwardCommand.preferredIntervals = [10]
+        commands.skipBackwardCommand.preferredIntervals = [NSNumber(value: RemoteSkipInterval.buttonSeconds)]
+        commands.skipForwardCommand.preferredIntervals = [NSNumber(value: RemoteSkipInterval.buttonSeconds)]
 
         remoteTargets.append((commands.playCommand, commands.playCommand.addTarget { [weak self] _ in
             guard let self, RemoteCommandOwner.shared.isCurrent(self.remoteOwnerToken) else {
@@ -10734,22 +10962,26 @@ final class PlayerController: ObservableObject {
             return .success
         }))
         remoteTargets.append((commands.skipBackwardCommand,
-                              commands.skipBackwardCommand.addTarget { [weak self] _ in
+                              commands.skipBackwardCommand.addTarget { [weak self] event in
             guard let self, RemoteCommandOwner.shared.isCurrent(self.remoteOwnerToken) else {
                 return .commandFailed
             }
+            // "Rewind 30 seconds" arrives as this command with its own
+            // interval; the preferred interval is only what a button sends.
+            let seconds = RemoteSkipInterval.seconds(requested: (event as? MPSkipIntervalCommandEvent)?.interval)
             Task { @MainActor in
-                self.routeRemote(.skipBack) { self.skip(seconds: -10) }
+                self.routeRemote(.skipBack, skipSeconds: seconds) { self.skip(seconds: -seconds) }
             }
             return .success
         }))
         remoteTargets.append((commands.skipForwardCommand,
-                              commands.skipForwardCommand.addTarget { [weak self] _ in
+                              commands.skipForwardCommand.addTarget { [weak self] event in
             guard let self, RemoteCommandOwner.shared.isCurrent(self.remoteOwnerToken) else {
                 return .commandFailed
             }
+            let seconds = RemoteSkipInterval.seconds(requested: (event as? MPSkipIntervalCommandEvent)?.interval)
             Task { @MainActor in
-                self.routeRemote(.skipForward) { self.skip(seconds: 10) }
+                self.routeRemote(.skipForward, skipSeconds: seconds) { self.skip(seconds: seconds) }
             }
             return .success
         }))

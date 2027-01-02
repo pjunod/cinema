@@ -447,6 +447,9 @@ pub struct BurnFilters {
     pub scale: bool,
     /// `subtitles` — libass, which renders text and styled ASS/SSA.
     pub subtitles: bool,
+    /// `zscale`, `alphaextract` and `alphamerge` — with the above, what an
+    /// HDR10 picture needs to carry a subtitle at its own brightness.
+    pub hdr10: bool,
     /// Whether the listing was read at all. A build that could not be asked
     /// is *not* treated as a build that answered "no": refusing a session on
     /// no evidence would be a new outage, so an unreadable listing lets the
@@ -479,6 +482,20 @@ pub fn burn_filters_from_listing(listing: &str) -> BurnFilters {
         overlay: declares_filters(listing, &["overlay"]),
         scale: declares_filters(listing, &["scale"]),
         subtitles: declares_filters(listing, &["subtitles"]),
+        // The converted text track is an unlinked file, which Windows cannot
+        // hand to FFmpeg by path.
+        hdr10: cfg!(unix)
+            && declares_filters(
+                listing,
+                &[
+                    "overlay",
+                    "scale",
+                    "subtitles",
+                    "zscale",
+                    "alphaextract",
+                    "alphamerge",
+                ],
+            ),
         probed: true,
     };
     if !caps.overlay && !caps.scale && !caps.subtitles {
@@ -526,6 +543,11 @@ pub async fn burn_filters() -> BurnFilters {
     *BURN_FILTERS
         .get_or_init(|| async { burn_filters_with(&Spawn::default()).await })
         .await
+}
+
+/// [`burn_filters`] once it has answered in this process.
+pub fn burn_filters_if_probed() -> Option<BurnFilters> {
+    BURN_FILTERS.get().copied()
 }
 
 async fn burn_filters_with<T: Tools>(tools: &T) -> BurnFilters {

@@ -63,8 +63,8 @@ pub fn is_plex_visible(kind: LibraryKind) -> bool {
     section_type(kind).is_some()
 }
 
-fn resolution(height: Option<i64>) -> Option<&'static str> {
-    height.map(|h| match h {
+fn resolution(width: Option<i64>, height: Option<i64>) -> Option<&'static str> {
+    plurx_core::mediafacts::standard_height(width, height).map(|h| match h {
         h if h >= 2160 => "4k",
         h if h >= 1080 => "1080",
         h if h >= 720 => "720",
@@ -153,7 +153,7 @@ pub fn media_element(file: &MediaFile) -> Element {
         .attr_i_opt("bitrate", file.bitrate.map(|b| b / 1000))
         .attr_i_opt("width", file.width)
         .attr_i_opt("height", file.height)
-        .attr_opt("videoResolution", resolution(file.height))
+        .attr_opt("videoResolution", resolution(file.width, file.height))
         .attr_opt("container", file.container.clone())
         .attr_opt("videoCodec", file.video_codec.clone())
         .attr_opt("audioCodec", audio_codec)
@@ -289,6 +289,14 @@ mod tests {
         assert!(doc.contains("audioCodec=\"aac\""));
         assert!(doc.contains("<Part id=\"7\""));
         assert!(doc.contains("key=\"/library/parts/7/12345/file.mkv\""));
+    }
+
+    #[test]
+    fn a_wide_4k_film_is_4k() {
+        assert_eq!(resolution(Some(3840), Some(1600)), Some("4k"));
+        assert_eq!(resolution(Some(1920), Some(800)), Some("1080"));
+        assert_eq!(resolution(None, Some(720)), Some("720"));
+        assert_eq!(resolution(Some(1920), None), None);
     }
 
     #[test]

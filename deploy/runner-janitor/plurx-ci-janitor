@@ -530,6 +530,67 @@ if command -v "$DOCKER" >/dev/null 2>&1 && docker_bounded info >/dev/null 2>&1; 
   fi
 fi
 
+# Untagged images, while a job holds the Docker pass back. That pass is skipped
+# whenever a job container exists, which on a busy runner is nearly every hour,
+# so the images each retag leaves behind piled up: 5.5G in the Air's packaging
+# VM on 2026-12-31.
+#
+# Age is counted from when this janitor first saw the image untagged, not from
+# its `Created` time: a reproducible build stamps that with SOURCE_DATE_EPOCH,
+# so an image a running job produced or pulled seconds ago can read as days
+# old. Four hours is longer than a job may run (3h, `runner.timeout`), so
+# nothing a running job's build made or first brought here is old enough.
+# `rmi` without `-f` is Docker's own refusal for an image a container uses or
+# another is built on; the tag test beside it is for one tagged since the list.
+DANGLING_IMAGE_AGE=14400
+dangling_images=0
+prune_old_dangling_images() {
+  local mode ledger now listed id seen kept root before_kb after_kb removed
+  mode=$1
+  ledger="$STATE_DIR/dangling-images"
+  listed=$(docker_bounded images --no-trunc --quiet --filter dangling=true 2>/dev/null) || return 0
+  now=$(date +%s)
+  root=$(docker_bounded info --format '{{.DockerRootDir}}' 2>/dev/null || true)
+  before_kb=0
+  [ -d "${root:-}" ] && before_kb=$(available_kb_for "$root")
+  kept=
+  removed=0
+  for id in $(printf '%s\n' "$listed" | sort -u); do
+    [[ "$id" =~ ^sha256:[0-9a-f]+$ ]] || continue
+    seen=
+    [ -f "$ledger" ] && seen=$(awk -v id="$id" '$1 == id { print $2; exit }' "$ledger")
+    [[ "$seen" =~ ^[0-9]+$ ]] || seen=$now
+    if [ "$mode" = remove ] && [ "$((now - seen))" -ge "$DANGLING_IMAGE_AGE" ] &&
+      [ "$(docker_bounded image inspect --format '{{len .RepoTags}}' "$id" 2>/dev/null)" = 0 ]; then
+      if [ "$dry_run" = true ]; then
+        say "would remove untagged image $id"
+        dangling_images=$((dangling_images + 1))
+      elif if command -v timeout >/dev/null 2>&1; then
+          timeout "$ORPHAN_VOLUME_RM_TIMEOUT" "$DOCKER" rmi "$id"
+        else
+          "$DOCKER" rmi "$id"
+        fi >/dev/null 2>&1; then
+        removed=$((removed + 1))
+        continue
+      fi
+    fi
+    kept="$kept$id $seen
+"
+  done
+  [ "$dry_run" != true ] || return 0
+  # A full disk must not stop the pass before the prune that empties it; a lost
+  # ledger only makes every image young again.
+  { mkdir -p "$STATE_DIR" && printf '%s' "$kept" >"$ledger"; } 2>/dev/null ||
+    say "could not record the untagged images in $ledger" >&2
+  [ "$removed" -gt 0 ] || return 0
+  dangling_images=$removed
+  if [ -d "${root:-}" ]; then
+    after_kb=$(available_kb_for "$root")
+    [ "$after_kb" -gt "$before_kb" ] && reclaimed_kb=$((reclaimed_kb + after_kb - before_kb))
+  fi
+  say "removed $removed images untagged for over $((DANGLING_IMAGE_AGE / 3600))h"
+}
+
 # Idle named BuildKit state, the last thing the Docker pass may take.
 #
 # A packaging job's `plurx-<runner>` builder is a `docker-container` buildx
@@ -590,9 +651,14 @@ docker_pruned=false
 # and `docker ps` without `-a` cannot see it. Skipping the prune while any
 # job is in flight costs one hourly pass; not skipping it costs someone's job.
 if containerised_job_running; then
-  say 'a containerised job is running on this host; leaving Docker for the next pass'
+  say 'a containerised job is running on this host; leaving Docker for the next pass, except long-untagged images'
+  if command -v "$DOCKER" >/dev/null 2>&1 && docker_bounded info >/dev/null 2>&1; then
+    prune_old_dangling_images remove
+  fi
 elif command -v "$DOCKER" >/dev/null 2>&1 && "$DOCKER" info >/dev/null 2>&1; then
   root=$("$DOCKER" info --format '{{.DockerRootDir}}')
+  # An idle pass only notes what is untagged, so a later busy one knows its age.
+  prune_old_dangling_images note
   if [ -d "$root" ]; then
     floor_kb=$(floor_kb_for "$root")
     # Docker is usually on its own filesystem, and a demand dropped there was
@@ -678,11 +744,11 @@ done
 # at, what it decided, and what that cost.
 if [ "$dry_run" != true ]; then
   mkdir -p "$STATE_DIR"
-  printf '{"finished":"%s","host":"%s","instances":%d,"over_budget":%d,"reset":%d,"short_after":%d,"demand_dropped":%d,"orphan_volumes":%d,"builder_states":%d,"reclaimed_gb":%d,"docker_pruned":%s,"budget_gb":%d,"required_gb":%d}\n' \
+  printf '{"finished":"%s","host":"%s","instances":%d,"over_budget":%d,"reset":%d,"short_after":%d,"demand_dropped":%d,"orphan_volumes":%d,"dangling_images":%d,"builder_states":%d,"reclaimed_gb":%d,"docker_pruned":%s,"budget_gb":%d,"required_gb":%d}\n' \
     "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(hostname -s)" \
     "$instances" "$over_budget" "$reset_count" "$short_after" "$demand_dropped" \
-    "$orphan_volumes" "$builder_states" "$((reclaimed_kb / 1024 / 1024))" \
+    "$orphan_volumes" "$dangling_images" "$builder_states" "$((reclaimed_kb / 1024 / 1024))" \
     "$docker_pruned" "$BUDGET_GB" "$REQUIRED_GB" \
     > "$STATE_DIR/last-run.json"
 fi
-say "done: $instances runner cache servers, $over_budget over budget, $reset_count reset, $short_after still short, $demand_dropped on the percentage rule, $orphan_volumes orphaned job volumes, $builder_states idle BuildKit states, $((reclaimed_kb / 1024 / 1024))G reclaimed"
+say "done: $instances runner cache servers, $over_budget over budget, $reset_count reset, $short_after still short, $demand_dropped on the percentage rule, $orphan_volumes orphaned job volumes, $dangling_images old untagged images, $builder_states idle BuildKit states, $((reclaimed_kb / 1024 / 1024))G reclaimed"

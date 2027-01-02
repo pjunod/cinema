@@ -1006,7 +1006,7 @@ fn the_metrics_layer_is_outside_the_capacity_gate_and_the_id_layer_is_outermost(
         .find("http_store_attribution,")
         .expect("attribution layer");
     let metrics = router
-        .find("from_fn(http_request_metrics)")
+        .find("            http_request_metrics,\n")
         .expect("metrics layer");
     let id = router.find("from_fn(http_request_id)").expect("id layer");
     assert!(gate < attribution, "gate then attribution");
@@ -4334,6 +4334,55 @@ async fn encoder_capacity_is_settable_and_the_admission_path_reads_what_was_save
     }
     assert_eq!(state.transcode.max_hw_sessions().await, 0);
     assert_eq!(state.transcode.software_budget().await, 0);
+
+    // Automatic leaves the saved numbers in the store for older releases.
+    // Admission must not go on using them.
+    let (_, saved) = call(&app, get("/api/v1/settings", Some(&admin))).await;
+    let (status, automatic) = call(
+        &app,
+        put(
+            "/api/v1/settings/transcode-capacity",
+            Some(&admin),
+            json!({ "expected_revision": saved["transcode_capacity_revision"],
+                    "hardware_sessions": { "mode": "automatic" },
+                    "software_pool_threads": { "mode": "automatic" } }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{automatic}");
+    assert_eq!(
+        state.transcode.max_hw_sessions().await,
+        crate::admission::DEFAULT_MAX_HW_SESSIONS
+    );
+    assert_eq!(
+        state.transcode.software_budget().await,
+        crate::admission::software_budget()
+    );
+    let (status, _) = call(
+        &app,
+        put(
+            "/api/v1/settings",
+            Some(&admin),
+            json!({ "transcode_max_hw_sessions": 1 }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        state.transcode.max_hw_sessions().await,
+        1,
+        "a new limit binds"
+    );
+    let (status, _) = call(
+        &app,
+        put(
+            "/api/v1/settings",
+            Some(&admin),
+            json!({ "transcode_max_hw_sessions": 0 }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
 
     for (field, value) in [
         ("transcode_max_hw_sessions", -1),
@@ -21646,6 +21695,79 @@ async fn item_detail_carries_the_title_logo_when_there_is_one() {
     }
 }
 
+/// An episode has no backdrop of its own, so Home sends its show's beside it
+/// and leaves `backdrop`, which clients prefer on ordinary cards, alone.
+#[tokio::test]
+async fn home_and_search_send_an_episode_its_shows_backdrop() {
+    use plurx_core::domain::MetadataPatch;
+
+    let (app, state) = test_state();
+    let admin = setup_admin(&app).await;
+    let seeded = seed_content(&state).await;
+    let (status, _) = call(
+        &app,
+        post(
+            &format!("/api/v1/items/{}/progress", seeded.ep),
+            Some(&admin),
+            json!({ "position_ms": 600_000, "duration_ms": 6_000_000 }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let card = |body: &Value, row: &str, id: i64| {
+        body[row]
+            .as_array()
+            .expect("row")
+            .iter()
+            .find(|card| card["id"] == id)
+            .unwrap_or_else(|| panic!("item {id} is in {row}: {body}"))
+            .clone()
+    };
+    let (_, hubs) = call(&app, get("/api/v1/hubs", Some(&admin))).await;
+    let episode = card(&hubs, "continue_watching", seeded.ep);
+    assert!(episode.get("show_backdrop").is_none(), "{episode}");
+
+    for (id, file) in [
+        (seeded.show, "show-wide.jpg"),
+        (seeded.movie, "movie-wide.jpg"),
+    ] {
+        state
+            .store
+            .apply_metadata(
+                id,
+                &MetadataPatch {
+                    backdrop_path: Some(file.into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("backdrop");
+    }
+    let (_, hubs) = call(&app, get("/api/v1/hubs", Some(&admin))).await;
+    for row in ["continue_watching", "recently_added"] {
+        let episode = card(&hubs, row, seeded.ep);
+        assert_eq!(
+            episode["show_backdrop"],
+            format!("/api/v1/images/show-wide.jpg?v={}", episode["updated_at"]),
+            "{row}"
+        );
+        assert!(episode["backdrop"].is_null(), "{row}: {episode}");
+    }
+    let movie = card(&hubs, "recently_added", seeded.movie);
+    assert!(movie.get("show_backdrop").is_none(), "{movie}");
+
+    let (status, found) = call(&app, get("/api/v1/search?q=target", Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK, "{found}");
+    let episode = card(&found, "results", seeded.ep);
+    assert_eq!(
+        episode["show_backdrop"],
+        format!("/api/v1/images/show-wide.jpg?v={}", episode["updated_at"]),
+        "search"
+    );
+    assert!(episode["backdrop"].is_null(), "{episode}");
+}
+
 #[tokio::test]
 async fn item_detail_reports_policy_defaults_and_language_match_states() {
     use plurx_core::domain::{AudioStream, ProbeResult, SubtitleStream};
@@ -23887,6 +24009,209 @@ async fn the_shipped_default_answers_an_index_refusal_with_the_retained_engine()
         .await;
 }
 
+/// The first play of an unindexed HEVC film: neither the decision nor the
+/// create opens it for the parameter-set census, the rolling copy serves it,
+/// and the census is recorded once that session has published.
+#[tokio::test]
+async fn a_first_hevc_play_starts_before_its_census_and_records_it_after() {
+    use plurx_core::domain::ProbeResult;
+    use plurx_core::transcode::hevc_census;
+
+    crate::transcode::require_ffmpeg();
+    let (app, state) = test_state();
+    let admin = setup_admin(&app).await;
+    let s = seed_content(&state).await;
+    let file = state
+        .store
+        .get_file(s.file)
+        .await
+        .expect("file read")
+        .expect("file");
+    let made = std::process::Command::new(crate::ffmpeg::ffmpeg_bin())
+        .args(["-hide_banner", "-loglevel", "error", "-y"])
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x180:rate=24:duration=20",
+        ])
+        .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=20"])
+        .args([
+            "-c:v",
+            "libx265",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+        ])
+        .args(["-x265-params", "keyint=24:min-keyint=24:log-level=error"])
+        .args(["-c:a", "aac", "-shortest", "-f", "matroska"])
+        .arg(&file.path)
+        .status()
+        .expect("ffmpeg");
+    assert!(made.success(), "the HEVC fixture encodes");
+    let held = std::fs::File::open(&file.path).expect("held fixture source");
+    let raw_json = crate::ffmpeg::held_source_probe_json(
+        &held,
+        crate::process_control::ChildWork::background("test fixture probe"),
+    )
+    .await
+    .expect("fixture probe");
+    let metadata = std::fs::metadata(&file.path).expect("fixture metadata");
+    let mtime = metadata
+        .modified()
+        .expect("fixture mtime")
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("fixture after Unix epoch")
+        .as_secs() as i64;
+    state
+        .store
+        .upsert_file(
+            file.item_id,
+            &file.path.to_string_lossy(),
+            metadata.len() as i64,
+            mtime,
+            &ProbeResult {
+                duration_ms: Some(20_000),
+                container: Some("mkv".into()),
+                video_codec: Some("hevc".into()),
+                width: Some(320),
+                height: Some(180),
+                audio_streams: file.audio_streams.clone(),
+                raw_json: Some(raw_json),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("refresh fixture probe");
+    let file = state
+        .store
+        .get_file(s.file)
+        .await
+        .expect("file read")
+        .expect("file");
+    let recorded = || async {
+        let probe = state
+            .store
+            .get_file_probe_json(s.file)
+            .await
+            .expect("probe read");
+        hevc_census::stored(&file, probe.as_deref())
+    };
+
+    let (status, decision) = call(
+        &app,
+        get(
+            &format!(
+                "/api/v1/files/{}/decision?vcodec=h264,hevc&acodec=aac&container=mp4",
+                s.file
+            ),
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{decision}");
+    assert_eq!(decision["method"], "remux", "{decision}");
+    assert!(
+        recorded().await.is_none(),
+        "the decision must not wait for a census"
+    );
+
+    let (status, body) = start_recovery_copy(&app, &admin, s.file, "pb-first-hevc").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["vod"], false, "{body}");
+    assert!(
+        recorded().await.is_none(),
+        "the create must not wait for a census"
+    );
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let census = loop {
+        // The player asks for its playlist, which is what publication serves.
+        let playlist = body["playlist_url"].as_str().expect("playlist url");
+        let _ = app.clone().oneshot(get(playlist, Some(&admin))).await;
+        if let Some(census) = recorded().await {
+            break census;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the session that published must record the census"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    };
+    assert_eq!(census.verdict, hevc_census::Verdict::Constant);
+
+    // The fixture's keyframes are bare, so sets in the first segment are the
+    // ones an unmeasured copy writes as for a title that varies.
+    let read = |url: String| {
+        let (app, admin) = (app.clone(), admin.clone());
+        async move {
+            let response = app
+                .oneshot(get(&url, Some(&admin)))
+                .await
+                .expect("media response");
+            assert_eq!(response.status(), StatusCode::OK, "{url}");
+            axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("media body")
+        }
+    };
+    let playlist_url = body["playlist_url"].as_str().expect("playlist url");
+    let base = playlist_url
+        .split('?')
+        .next()
+        .and_then(|path| path.rsplit_once('/'))
+        .expect("playlist path")
+        .0;
+    let resolve = |uri: &str| {
+        if uri.starts_with('/') {
+            uri.to_owned()
+        } else {
+            format!("{base}/{uri}")
+        }
+    };
+    let playlist = String::from_utf8(read(playlist_url.to_owned()).await.to_vec()).expect("utf-8");
+    let init_uri = playlist
+        .lines()
+        .find_map(|line| line.strip_prefix("#EXT-X-MAP:URI=\""))
+        .and_then(|rest| rest.split('"').next())
+        .unwrap_or_else(|| panic!("no init segment in {playlist}"));
+    let segment_uri = playlist
+        .lines()
+        .find(|line| !line.is_empty() && !line.starts_with('#'))
+        .unwrap_or_else(|| panic!("no segment in {playlist}"));
+    let mut reader = plurx_core::fmp4::FragmentReader::new();
+    reader.push(&read(resolve(init_uri)).await);
+    reader.push(&read(resolve(segment_uri)).await);
+    let mut init = None;
+    let mut first = None;
+    while let Some(unit) = reader.next_unit().expect("served fragments parse") {
+        match unit {
+            plurx_core::fmp4::Unit::Init(read) => init = Some(read),
+            plurx_core::fmp4::Unit::Fragment(read) => {
+                first = Some(read);
+                break;
+            }
+            plurx_core::fmp4::Unit::Trailer => break,
+        }
+    }
+    assert!(
+        plurx_core::fmp4::carries_in_band_parameter_sets(
+            &init.expect("init"),
+            &first.expect("first fragment")
+        ),
+        "an unmeasured copy writes its sets into a bare keyframe"
+    );
+
+    state
+        .transcode
+        .stop_session(
+            body["session_id"].as_str().expect("session id"),
+            "test cleanup",
+        )
+        .await;
+}
+
 /// S-05: with VOD switched off (`playback.vod_presentation=0`) the
 /// rolling engine is the only presentation left, so an ordinary create
 /// is served by it and attributed to `vod_disabled`. The surface
@@ -25372,6 +25697,35 @@ async fn hls_create_refuses_hdr_downgrades_and_preserves_an_existing_sdr_plan() 
         "selection preflight must preserve the established HDR refusal: {preflight}"
     );
     assert_eq!(preflight["reasons"], json!([]), "{preflight}");
+
+    // mpv draws the same track from the original file, so nothing burns. With
+    // another delivery there is no image track left for it to draw.
+    for (force, method, burns) in [
+        ("auto", "direct_play", false),
+        ("transcode", "transcode", true),
+    ] {
+        let (status, mpv) = call(
+            &app,
+            get(
+                &format!(
+                    "/api/v1/files/{file}/decision?vcodec=h264&acodec=aac&container=mp4&hdr=1&subtitle=2&transport=mpv&force={force}"
+                ),
+                Some(&admin),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{mpv}");
+        assert_eq!(mpv["method"], method, "{mpv}");
+        assert_eq!(
+            mpv["selection"]["subtitle_requires_burn_in"], burns,
+            "{mpv}"
+        );
+        assert_eq!(
+            mpv["selection"]["subtitle_route"],
+            if burns { "burn" } else { "native" },
+            "{mpv}"
+        );
+    }
 
     // The HDR delivery: a copy of the source, which is what the preflight
     // above says this client is getting. There is no encode to burn into,
@@ -29117,7 +29471,9 @@ async fn source_readers_per_root_setting_round_trips_and_rejects_only_bad_input(
                     source_generation: "source:1".into(),
                     source_size: 100,
                     source_mtime: 1,
-                    source_sha256: "d".repeat(64),
+                    // Different bytes each: one process at a time builds
+                    // the indexes of the same bytes.
+                    source_sha256: format!("{index:064}"),
                     cache_key: format!("{index:064}"),
                     pipeline_digest: "a".repeat(64),
                 },
@@ -29457,6 +29813,156 @@ async fn curation_permissions_follow_scope_and_the_manage_tags_grant() {
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
+/// A library is a row, a shortcut or nothing on Home, and the layout
+/// remembers which.
+#[tokio::test]
+async fn home_places_each_library_as_a_row_a_shortcut_or_nothing() {
+    let state = test_state_without_router();
+    let app = router(state.clone());
+    let seed = seed_content(&state).await;
+    let admin = setup_admin(&app).await;
+    let library = format!("library:{}", seed.lib);
+    let layout_keys = |home: &Value| -> Vec<String> {
+        home["layout"]
+            .as_array()
+            .expect("layout")
+            .iter()
+            .map(|e| e["key"].as_str().expect("key").to_owned())
+            .collect()
+    };
+
+    // Standard Home: the library is a row, and an app that predates
+    // per-library rows still finds `libraries` where the first one stands.
+    let (status, home) = call(&app, get("/api/v1/home/rows", Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK, "{home}");
+    let keys = layout_keys(&home);
+    let at = keys
+        .iter()
+        .position(|k| *k == library)
+        .expect("library row");
+    assert_eq!(keys[at - 1], "libraries", "{home}");
+    assert_eq!(home["layout"][at]["kind"], "library", "{home}");
+    assert_eq!(home["layout"][at]["library_id"], seed.lib, "{home}");
+    assert!(
+        !keys.contains(&"shortcuts".to_owned()),
+        "an empty row: {home}"
+    );
+    assert_eq!(home["shortcuts"], json!([]), "{home}");
+
+    // A shortcut: the library leaves the rows and becomes a tile, beside a
+    // destination.
+    let (status, body) = call(
+        &app,
+        put(
+            "/api/v1/home/layout",
+            Some(&admin),
+            json!({"entries": [{"key": "shortcuts"}, {"key": library, "hidden": true}], "shortcuts": [library, "dest:live_tv"]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (_, home) = call(&app, get("/api/v1/home/rows", Some(&admin))).await;
+    let keys = layout_keys(&home);
+    assert_eq!(keys[0], "shortcuts", "{home}");
+    assert_eq!(home["layout"][0]["kind"], "shortcuts", "{home}");
+    assert!(!keys.contains(&library), "{home}");
+    assert!(
+        !keys.contains(&"libraries".to_owned()),
+        "no library is a row: {home}"
+    );
+    assert_eq!(home["shortcuts"][0]["kind"], "library", "{home}");
+    assert_eq!(home["shortcuts"][0]["library_id"], seed.lib, "{home}");
+    assert!(home["shortcuts"][0]["title"].is_string(), "{home}");
+    assert_eq!(
+        home["shortcuts"][1],
+        json!({"key": "dest:live_tv", "kind": "destination", "row_id": null}),
+        "{home}"
+    );
+    let (_, layout) = call(&app, get("/api/v1/home/layout", Some(&admin))).await;
+    assert_eq!(layout["source"], "user", "{layout}");
+    assert_eq!(layout["libraries"][0]["place"], "shortcut", "{layout}");
+    assert_eq!(layout["shortcuts"], json!([library, "dest:live_tv"]));
+
+    // A client that predates shortcuts saves entries alone and keeps them.
+    let (status, _) = call(
+        &app,
+        put(
+            "/api/v1/home/layout",
+            Some(&admin),
+            json!({"entries": [{"key": "next_up", "hidden": true}]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, layout) = call(&app, get("/api/v1/home/layout", Some(&admin))).await;
+    assert_eq!(layout["shortcuts"], json!([library, "dest:live_tv"]));
+    assert_eq!(layout["libraries"][0]["place"], "shortcut", "{layout}");
+
+    // The same client showing that library as a row moves it: the kept
+    // shortcuts are the ones still true, not a reason to refuse the save.
+    let (status, answer) = call(
+        &app,
+        put(
+            "/api/v1/home/layout",
+            Some(&admin),
+            json!({"entries": [{"key": library}]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{answer}");
+    let (_, layout) = call(&app, get("/api/v1/home/layout", Some(&admin))).await;
+    assert_eq!(layout["shortcuts"], json!(["dest:live_tv"]), "{layout}");
+    assert_eq!(layout["libraries"][0]["place"], "row", "{layout}");
+
+    // Off: hidden and no tile.
+    let (status, _) = call(
+        &app,
+        put(
+            "/api/v1/home/layout",
+            Some(&admin),
+            json!({"entries": [{"key": library, "hidden": true}], "shortcuts": []}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, layout) = call(&app, get("/api/v1/home/layout", Some(&admin))).await;
+    assert_eq!(layout["libraries"][0]["place"], "off", "{layout}");
+    let (_, home) = call(&app, get("/api/v1/home/rows", Some(&admin))).await;
+    assert!(!layout_keys(&home).contains(&library), "{home}");
+
+    // What the caller does not have, or places twice, is refused.
+    for body in [
+        json!({"entries": [{"key": "library:999999"}]}),
+        json!({"entries": [], "shortcuts": ["library:999999"]}),
+        json!({"entries": [], "shortcuts": ["row:999999"]}),
+        json!({"entries": [{"key": "shared:00000000-0000-0000-0000-000000000007:9"}]}),
+        json!({"entries": [{"key": library}], "shortcuts": [library]}),
+        json!({"entries": [{"key": "dest:live_tv"}]}),
+    ] {
+        let (status, answer) =
+            call(&app, put("/api/v1/home/layout", Some(&admin), body.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body} {answer}");
+    }
+
+    // The household default places libraries the same way.
+    let (status, _) = call(&app, delete("/api/v1/home/layout", Some(&admin))).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = call(
+        &app,
+        put(
+            "/api/v1/home/default-layout",
+            Some(&admin),
+            json!({"entries": [{"key": "libraries", "hidden": true}], "shortcuts": ["dest:recordings"]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, layout) = call(&app, get("/api/v1/home/layout", Some(&admin))).await;
+    assert_eq!(layout["source"], "household", "{layout}");
+    assert_eq!(layout["libraries"][0]["place"], "off", "{layout}");
+    assert_eq!(layout["shortcuts"], json!(["dest:recordings"]), "{layout}");
+}
+
 /// §4: the grid filter, `tag:` search, saved rows, Home rows, and a delete
 /// that is refused while a row uses the tag.
 #[tokio::test]
@@ -29549,9 +30055,20 @@ async fn tags_filter_the_grid_drive_search_and_fill_home_rows() {
         .iter()
         .map(|e| e["key"].as_str().expect("key"))
         .collect();
+    // The standard Home: the built-ins, then a row per library.
+    let mut standard: Vec<String> = plurx_core::curation::BUILTIN_HOME
+        .iter()
+        .map(|k| (*k).to_owned())
+        .collect();
+    standard.push(format!("library:{}", seed.lib));
+    assert_eq!(keys, standard, "{layout}");
+    assert_eq!(layout["shortcuts"], json!([]), "{layout}");
+    assert_eq!(layout["libraries"][0]["key"], standard[8], "{layout}");
+    assert_eq!(layout["libraries"][0]["scope"], "local", "{layout}");
+    assert_eq!(layout["libraries"][0]["place"], "row", "{layout}");
     assert_eq!(
-        keys,
-        plurx_core::curation::BUILTIN_HOME.to_vec(),
+        layout["destinations"],
+        json!(["dest:live_tv", "dest:recordings", "dest:channels"]),
         "{layout}"
     );
 
@@ -29573,6 +30090,54 @@ async fn tags_filter_the_grid_drive_search_and_fill_home_rows() {
         format!("row:{row_id}"),
         "{home}"
     );
+
+    // A row that is only a Shortcuts tile still sends its first page: the
+    // tile is drawn from its newest titles.
+    let row_key = format!("row:{row_id}");
+    let (status, _) = call(
+        &app,
+        put(
+            "/api/v1/home/layout",
+            Some(&admin),
+            json!({"entries": [{"key": "shortcuts"}, {"key": row_key, "hidden": true}], "shortcuts": [row_key]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, home) = call(&app, get("/api/v1/home/rows", Some(&admin))).await;
+    assert_eq!(home["shortcuts"][0]["key"], row_key, "{home}");
+    assert_eq!(home["rows"][row_id.to_string()]["total"], 1, "{home}");
+    assert_eq!(
+        home["rows"][row_id.to_string()]["items"]
+            .as_array()
+            .expect("items")
+            .len(),
+        1,
+        "{home}"
+    );
+    assert!(
+        home["layout"]
+            .as_array()
+            .expect("layout")
+            .iter()
+            .all(|e| e["key"] != row_key),
+        "{home}"
+    );
+    // With the Shortcuts row hidden no tile is drawn, so the row is not read.
+    let (status, _) = call(
+        &app,
+        put(
+            "/api/v1/home/layout",
+            Some(&admin),
+            json!({"entries": [{"key": "shortcuts", "hidden": true}, {"key": row_key, "hidden": true}], "shortcuts": [row_key]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, home) = call(&app, get("/api/v1/home/rows", Some(&admin))).await;
+    assert!(home["rows"].get(row_id.to_string()).is_none(), "{home}");
+    let (status, _) = call(&app, delete("/api/v1/home/layout", Some(&admin))).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
 
     // Customize Home says which listed rows are empty and why; Home leaves
     // them out. A row on a tag nobody has applied names that tag.

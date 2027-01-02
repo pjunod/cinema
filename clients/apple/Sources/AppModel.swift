@@ -26,8 +26,11 @@ final class AppModel: ObservableObject {
     @Published var authError: String?
 
     @Published var hubs = Hubs()
-    /// The reader's Home order and custom rows; nil leaves Home as it was.
+    /// The reader's Home order and custom rows; nil is the standard Home.
     @Published var homeRows: HomeRows?
+    /// The last read of them failed. With none held, every local library is a
+    /// row; a read still in flight draws none, so an Off library never flashes.
+    @Published var homeRowsFailed = false
     private var homeRowsTask: Task<Void, Never>?
     /// The reader's lists, newest first; empty hides their Home rows.
     @Published var watchlist: [Item] = []
@@ -55,6 +58,8 @@ final class AppModel: ObservableObject {
     @Published var sharedServers: [SharedServer] = []
     @Published var sharedContinue: [Item] = []
     var sharedBook = SharedShelvesBook()
+    /// The other servers' libraries Home shows, by layout key. See `loadHomeShared`.
+    @Published var homeShared: [String: HomeSharedLibrary] = [:]
     @Published var homeLoading = true
     @Published var homeError: String?
     @Published var libraryGrouping: LibraryGrouping
@@ -697,6 +702,13 @@ final class AppModel: ObservableObject {
         return authenticationGeneration
     }
 
+    /// Read Home again after its layout changed. A load already running may
+    /// have read the old one, and `loadHome` would only join it.
+    func reloadHome() async {
+        await homeLoadTask?.value
+        await loadHome()
+    }
+
     private func ownsHomeLoadIgnoringCancel(_ owner: HomeLoadOwner) -> Bool {
         authenticationGeneration == owner.generation
             && Session.shared.playbackAuthorization.generation == owner.authorization
@@ -720,14 +732,19 @@ final class AppModel: ObservableObject {
             // started with the other two rather than after them: it is never
             // required for first paint, and waiting for it delayed the shelves.
             // home/rows runs beside them and applies when it lands; it never
-            // gates the first paint, and any failure leaves Home as it was.
+            // gates the first paint, and a failure keeps the rows already shown,
+            // or falls back to the standard Home.
             homeRowsTask?.cancel()
             homeRowsTask = Task { [weak self] in
                 let rows = try? await api.homeRows()
                 guard let self, !Task.isCancelled, self.ownsHomeLoadIgnoringCancel(owner) else { return }
                 // A failed refresh keeps the order already shown; only a
                 // Home that never loaded one stays on the default.
-                if let rows { self.homeRows = rows }
+                self.homeRowsFailed = rows == nil
+                if let rows {
+                    self.homeRows = rows
+                    await self.loadHomeShared(rows)
+                }
             }
             async let h = api.hubs()
             async let l = api.libraries()
@@ -766,28 +783,15 @@ final class AppModel: ObservableObject {
             // Returns at once: another server never holds up this one.
             loadShared()
 
-            // Prime the category/library shelves after the useful first paint,
-            // publishing each page the moment it lands so shelves fill in
-            // rather than appearing all at once at the end. A failed preview
-            // must not hide hubs or make the whole home screen look offline.
-            var removed = Set(libraryPreviews.keys)
-            for library in loadedLibraries {
-                removed.remove(library.id)
-                let page = try? await api.libraryItems(
-                    library.id,
-                    sort: .added,
-                    limit: 24
-                )
-                guard ownsHomeLoad(owner) else { return }
-                if let page {
-                    libraryPreviews[library.id] = page.items ?? []
-                    libraryTotals[library.id] = page.total
-                }
+            // Prime the library shelves after the useful first paint. A failed
+            // preview must not hide hubs or make the whole home screen look
+            // offline; the shelves already held stay.
+            let previews = try? await api.homePreviews()
+            guard ownsHomeLoad(owner) else { return }
+            if let previews {
+                libraryPreviews = Dictionary(uniqueKeysWithValues: previews.libraries.map { ($0.library.id, $0.items) })
+                libraryTotals = Dictionary(uniqueKeysWithValues: previews.libraries.map { ($0.library.id, $0.total) })
             }
-            // Shelves are published incrementally, so a library that has since
-            // been deleted server-side has to be dropped explicitly; the old
-            // whole-dictionary replacement did it implicitly.
-            for id in removed { libraryPreviews.removeValue(forKey: id) }
         } catch {
             guard ownsHomeLoad(owner) else { return }
             if noteAuthFailure(error) { return }
@@ -900,6 +904,8 @@ final class AppModel: ObservableObject {
         hubs = Hubs()
         homeRowsTask?.cancel(); homeRowsTask = nil
         homeRows = nil
+        homeRowsFailed = false
+        homeShared = [:]
         // A person's lists are theirs: never shown to whoever signs in next.
         showWatchlist([])
         favorites = []

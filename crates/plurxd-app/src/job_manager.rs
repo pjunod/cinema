@@ -4,6 +4,8 @@
 mod cache_preparation;
 #[path = "dv_visits.rs"]
 mod dv_visits;
+#[path = "fragment_delivery.rs"]
+mod fragment_delivery;
 #[path = "state/identity_repair.rs"]
 pub mod identity_repair;
 #[path = "library_work.rs"]
@@ -177,40 +179,41 @@ const HDR10PLUS_AUTHORED_BACK_OFF: Duration = Duration::from_secs(3600);
 /// size and mtime it was read at, so a replaced file is read again at once.
 type AuthoredVersion = (i64, i64, i64);
 
-fn hdr10plus_authored_back_offs() -> &'static std::sync::Mutex<HashMap<AuthoredVersion, Instant>> {
-    static BACK_OFFS: OnceLock<std::sync::Mutex<HashMap<AuthoredVersion, Instant>>> =
-        OnceLock::new();
-    BACK_OFFS.get_or_init(Default::default)
+/// What the authored-HDR10+ walk remembers between ticks. Node-local and
+/// advisory: the store's candidate query is the truth. It belongs to the job
+/// manager whose catalogue the ids come from, never to the process.
+#[derive(Default)]
+struct Hdr10PlusAuthoredWalk {
+    /// Where the next tick resumes listing candidates. A tick that reaches
+    /// the end starts over from the first id.
+    cursor: AtomicI64,
+    /// Titles held back after a read that gave no answer, and until when.
+    held: std::sync::Mutex<HashMap<AuthoredVersion, Instant>>,
+}
+
+impl Hdr10PlusAuthoredWalk {
+    /// Hold a title back from the check on this node.
+    fn back_off(&self, version: AuthoredVersion) {
+        let mut held = self
+            .held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = Instant::now();
+        held.retain(|_, until| *until > now);
+        held.insert(version, now + HDR10PLUS_AUTHORED_BACK_OFF);
+    }
+
+    fn backing_off(&self, version: AuthoredVersion) -> bool {
+        self.held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&version)
+            .is_some_and(|until| *until > Instant::now())
+    }
 }
 
 fn authored_version(candidate: &plurx_core::store::MissingVideoCodecTag) -> AuthoredVersion {
     (candidate.id, candidate.size, candidate.mtime)
-}
-
-/// Hold a title back from the authored-HDR10+ check on this node.
-fn hdr10plus_authored_back_off(version: AuthoredVersion) {
-    let mut held = hdr10plus_authored_back_offs()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let now = Instant::now();
-    held.retain(|_, until| *until > now);
-    held.insert(version, now + HDR10PLUS_AUTHORED_BACK_OFF);
-}
-
-fn hdr10plus_authored_backing_off(version: AuthoredVersion) -> bool {
-    hdr10plus_authored_back_offs()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&version)
-        .is_some_and(|until| *until > Instant::now())
-}
-
-/// Where this node's next authored-HDR10+ tick resumes listing candidates.
-/// Node-local and advisory: the store's candidate query is the truth, and a
-/// tick that reaches the end starts over from the first id.
-pub(crate) fn hdr10plus_authored_cursor() -> &'static std::sync::atomic::AtomicI64 {
-    static CURSOR: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
-    &CURSOR
 }
 
 /// The Activity purpose of the Dolby Vision packet-sample walk's reads.
@@ -501,6 +504,7 @@ pub struct JobManager {
     /// The filesystems, as this node mounts them, that refused an exclusive
     /// rename, and when. Losing this costs one new check for each.
     dv_disk_refusing: std::sync::Mutex<HashMap<u64, Instant>>,
+    hdr10plus_authored: Hdr10PlusAuthoredWalk,
     /// By file, the folder and its filesystem in which an empty file made the
     /// moves of a film that is still waiting.
     dv_disk_moving: std::sync::Mutex<HashMap<i64, (PathBuf, u64)>>,
@@ -1185,29 +1189,25 @@ fn planned_index_read_rate_from(measured: u64) -> u64 {
 /// may reach. The 30-minute ceiling is a guess about time; these budgets are
 /// derived from what the file and this node actually are, and both local and
 /// queued passes yield to viewers, so a long one costs playback nothing.
-const INDEX_MEASURED_BUDGET_CEILING_SECS: u64 = 6 * 60 * 60;
+const INDEX_MEASURED_BUDGET_CEILING_SECS: u64 = crate::fragindex::INDEX_PASS_LONGEST.as_secs();
 
-/// The wall-clock budget for one whole-file index read.
+/// The active-time budget for one whole-file index read: when the pass is first
+/// asked whether it is still indexing. One that is keeps going, up to
+/// [`crate::fragindex::INDEX_PASS_LONGEST`]; one that has stopped is ended.
 ///
-/// Three bounds, the largest wins: the film's length read at eight times real
-/// time (capped at 30 minutes, as before); the file's size read at the slowest
-/// rate a network mount is expected to sustain, or this node's measured rate
-/// when that is slower (`planned_index_read_rate`); and, after an attempt that ran
-/// out of budget, what that attempt measured. The last two are capped
-/// separately and higher, because they are derived from this file and this
-/// node rather than guessed.
-fn index_file_budget(
-    duration_ms: Option<i64>,
-    size_bytes: i64,
-    previous: Option<&plurx_core::segplan::FragmentIndexOutcome>,
-) -> Duration {
-    index_file_budget_at(duration_ms, size_bytes, previous, planned_index_read_rate())
+/// Two bounds, the larger wins: the film's length read at eight times real
+/// time (capped at 30 minutes), and the file's size read at the slowest rate a
+/// network mount is expected to sustain, or this node's measured rate when that
+/// is slower (`planned_index_read_rate`). A failed attempt does not lengthen
+/// the next one's budget: a slow read is extended while it runs, so the one
+/// that ran out had stalled, and a retry should find that out as soon.
+fn index_file_budget(duration_ms: Option<i64>, size_bytes: i64) -> Duration {
+    index_file_budget_at(duration_ms, size_bytes, planned_index_read_rate())
 }
 
 fn index_file_budget_at(
     duration_ms: Option<i64>,
     size_bytes: i64,
-    previous: Option<&plurx_core::segplan::FragmentIndexOutcome>,
     read_bytes_per_sec: u64,
 ) -> Duration {
     let film_secs = duration_ms
@@ -1222,42 +1222,7 @@ fn index_file_budget_at(
         .div_ceil(read_bytes_per_sec.max(1))
         .saturating_add(INDEX_FILE_HEADROOM_SECS)
         .min(INDEX_MEASURED_BUDGET_CEILING_SECS);
-    let measured = previous
-        .filter(|outcome| {
-            outcome.typed_code
-                == Some(plurx_core::content_analysis::IndexFailureCode::IndexBudgetExceeded)
-        })
-        .and_then(|outcome| outcome.diagnostic.as_ref())
-        .and_then(|diagnostic| measured_index_budget_secs(duration_ms, diagnostic))
-        .unwrap_or(0);
-    Duration::from_secs(estimated.max(by_size).max(measured))
-}
-
-/// What an attempt that ran out of budget measured: the time it would have
-/// needed for the whole film at the rate it actually read, plus a quarter.
-///
-/// Budget failures report their elapsed time and the coverage they reached.
-fn measured_index_budget_secs(
-    duration_ms: Option<i64>,
-    diagnostic: &plurx_core::content_analysis::IndexDiagnostic,
-) -> Option<u64> {
-    let elapsed = u128::from(diagnostic.elapsed_ms.filter(|value| *value > 0)?);
-    let covered = u128::try_from(diagnostic.covered_ms.filter(|value| *value > 0)?).ok()?;
-    let expected = diagnostic
-        .expected_ms
-        .or(duration_ms)
-        .filter(|value| *value > 0)
-        .and_then(|value| u128::try_from(value).ok())?;
-    let needed_ms = elapsed
-        .saturating_mul(expected.max(covered))
-        .checked_div(covered)?
-        .saturating_mul(5)
-        / 4;
-    let secs = u64::try_from(needed_ms.div_ceil(1_000)).unwrap_or(u64::MAX);
-    Some(
-        secs.saturating_add(INDEX_FILE_HEADROOM_SECS)
-            .min(INDEX_MEASURED_BUDGET_CEILING_SECS),
-    )
+    Duration::from_secs(estimated.max(by_size))
 }
 
 /// One file's discovery: what [`JobManager::discover_file_index_work`] did.
@@ -1453,6 +1418,30 @@ struct AnalysisRetryPolicy {
     backoff_base_ms: i64,
     backoff_max_ms: i64,
     max_attempts: u32,
+}
+
+/// What a shared read's pass has still to publish for the lead's siblings.
+struct SiblingPublication<'a> {
+    lead: &'a plurx_core::store::ClusterFragmentIndexJob,
+    worker: &'a ClusterFragmentIndexWorker,
+    admission: &'a crate::fragment_admission::FragmentAdmission,
+    file: &'a MediaFile,
+    attested: &'a crate::fragment_index_cluster::AttestedSource,
+    node_id: &'a str,
+    excluded: Vec<String>,
+    built: std::collections::VecDeque<(
+        String,
+        plurx_core::transcode::CopyVideoOptions,
+        crate::fragindex::IndexOutcome,
+    )>,
+}
+
+/// A sibling claimed under a fence of its own, and the index built for it.
+struct ClaimedSibling {
+    job: plurx_core::store::ClusterFragmentIndexJob,
+    active: crate::background_jobs::ActiveBackgroundJob,
+    video: plurx_core::transcode::CopyVideoOptions,
+    outcome: crate::fragindex::IndexOutcome,
 }
 
 #[derive(Clone)]
@@ -2533,6 +2522,7 @@ impl JobManager {
             background_upkeep_running: std::sync::atomic::AtomicBool::new(false),
             dv_disk_working: std::sync::atomic::AtomicBool::new(false),
             dv_disk_refusing: std::sync::Mutex::default(),
+            hdr10plus_authored: Hdr10PlusAuthoredWalk::default(),
             dv_disk_moving: std::sync::Mutex::default(),
             dv_disk_visits: dv_visits::DvVisits::default(),
             #[cfg(test)]
@@ -8723,7 +8713,7 @@ impl JobManager {
     /// and is paged past, held back on this node for
     /// [`HDR10PLUS_AUTHORED_BACK_OFF`] when the read itself gave no answer.
     /// Each tick resumes where the last one stopped
-    /// ([`hdr10plus_authored_cursor`]) and wraps at the end, so any number
+    /// ([`Hdr10PlusAuthoredWalk`]) and wraps at the end, so any number
     /// of unreadable titles only slows the titles behind them.
     async fn observe_hdr10plus_authored_with<F, Fut>(&self, read_frame: F)
     where
@@ -8743,7 +8733,7 @@ impl JobManager {
             }
         };
         let lost = lease.loss_token();
-        let cursor = hdr10plus_authored_cursor();
+        let cursor = &self.hdr10plus_authored.cursor;
         let start = cursor.load(std::sync::atomic::Ordering::Relaxed);
         let mut after = start;
         let mut wrapped = start == 0;
@@ -8776,7 +8766,10 @@ impl JobManager {
                     break 'pages;
                 }
                 after = candidate.id;
-                if hdr10plus_authored_backing_off(authored_version(&candidate)) {
+                if self
+                    .hdr10plus_authored
+                    .backing_off(authored_version(&candidate))
+                {
                     skipped += 1;
                     continue;
                 }
@@ -8801,7 +8794,8 @@ impl JobManager {
                                 file_id = candidate.id,
                                 "authored HDR10+ check: no frame was decoded; holding the title back"
                             );
-                                hdr10plus_authored_back_off(authored_version(&candidate));
+                                self.hdr10plus_authored
+                                    .back_off(authored_version(&candidate));
                                 skipped += 1;
                                 continue;
                             }
@@ -8814,7 +8808,8 @@ impl JobManager {
                             verdict = error.is_file_verdict(),
                             "authored HDR10+ check: the first frame could not be read; holding the title back"
                         );
-                        hdr10plus_authored_back_off(authored_version(&candidate));
+                        self.hdr10plus_authored
+                            .back_off(authored_version(&candidate));
                         skipped += 1;
                         continue;
                     }
@@ -12273,6 +12268,26 @@ impl JobManager {
         }
     }
 
+    async fn settle_fragment_delivery(
+        &self,
+        fence: &crate::background_jobs::JobFence,
+        job: &plurx_core::store::ClusterFragmentIndexJob,
+        waiting_code: &str,
+        next: fragment_delivery::AfterRepair,
+        retry_at_ms: i64,
+    ) -> bool {
+        match next {
+            fragment_delivery::AfterRepair::Wait { until_ms } => {
+                self.yield_fragment_index_job(fence, job, waiting_code, until_ms)
+                    .await
+            }
+            fragment_delivery::AfterRepair::Charge { code } => {
+                self.fail_fragment_index_job(fence, job, code, true, retry_at_ms)
+                    .await
+            }
+        }
+    }
+
     async fn run_cluster_fragment_index_job(
         self: Arc<Self>,
         transcode: Arc<TranscodeManager>,
@@ -12319,7 +12334,22 @@ impl JobManager {
         if let Some(artifact) = &published {
             let hydrated = tokio::select! {
                 result = crate::fragment_index_cluster::hydrate_for_job(self.store.as_ref(), self.peer_calls.as_ref(), self.directory.as_ref(),
-                    &node_id, &worker.cache_root, artifact) => matches!(result, Ok(Some(_))),
+                    &node_id, &worker.cache_root, artifact) => match result {
+                        Ok(index) => index.is_some(),
+                        Err(error) => {
+                            tracing::warn!(cache_key = job.cache_key, %error, "fragment-index copy failed on this node");
+                            // A build goes on to read the source instead.
+                            if !job.target_node_id.is_empty() {
+                                let now = clock_ms();
+                                self.settle_fragment_delivery(&fence, &job, "artifact_delivery_failed",
+                                    fragment_delivery::after_own_failure(job.fence, job.created_at_ms, now),
+                                    // A node back after days away still gets over an hour.
+                                    now.saturating_add(fragment_delivery::OWN_FAILURE_POLL_MS)).await;
+                                return false;
+                            }
+                            false
+                        }
+                    },
                 () = lost.cancelled() => false,
             };
             if hydrated {
@@ -12358,42 +12388,32 @@ impl JobManager {
                         now_ms: now,
                     })
                     .await;
-                let waiting = match repair {
-                    Ok(
-                        EnqueueOutcome::Accepted { .. }
-                        | EnqueueOutcome::QueueFull
-                        | EnqueueOutcome::JobCancelling { .. },
-                    ) => true,
-                    Ok(EnqueueOutcome::Existing {
-                        job_id,
-                        cancelled: false,
-                        ..
-                    }) => self
-                        .store
-                        .background_job(&job_id)
-                        .await
-                        .map(|row| {
-                            row.is_some_and(|job| {
-                                matches!(job.state, JobState::Queued | JobState::Running)
-                            })
-                        })
-                        .unwrap_or(true),
+                let repair = match repair {
+                    Ok(outcome) => outcome,
                     Err(error) => {
                         tracing::debug!(%error, "fragment repair admission unavailable");
-                        true
+                        EnqueueOutcome::QueueFull
                     }
-                    _ => false,
                 };
-                if waiting {
-                    self.yield_fragment_index_job(
-                        &fence,
-                        &job,
-                        "awaiting_artifact_repair",
-                        now.saturating_add(30_000),
-                    )
-                    .await;
-                    return false;
-                }
+                let prior = match &repair {
+                    EnqueueOutcome::Existing { job_id, .. } => self
+                        .store
+                        .background_job(job_id)
+                        .await
+                        .map(|row| row.map(|job| job.state))
+                        // An unreadable repair is taken as still running.
+                        .unwrap_or(Some(JobState::Running)),
+                    _ => None,
+                };
+                self.settle_fragment_delivery(
+                    &fence,
+                    &job,
+                    "awaiting_artifact_repair",
+                    fragment_delivery::after_repair(&repair, prior, job.created_at_ms, now),
+                    now.saturating_add(retry_ms),
+                )
+                .await;
+                return false;
             }
             self.fail_fragment_index_job(
                 &fence,
@@ -12652,10 +12672,9 @@ impl JobManager {
         // Shared read (§5.5, co-claim): the file's other identities whose
         // builds are queued for this same attested source are built by this
         // pass, from this one read, under the lead's claim and its single
-        // source reservation. Each is claimed and published under a fence of
-        // its own only once the lead has settled — a sibling claim beside a
-        // running lead would need a second source reservation, which the
-        // store keeps for live demand.
+        // source reservation. While the lead runs, the store lets no other
+        // process claim them. Each is claimed and published under a fence of
+        // its own once the read is over.
         let siblings = self
             .queued_sibling_builds(&job, &file, &videos, &worker, &node_id)
             .await;
@@ -12674,19 +12693,6 @@ impl JobManager {
         )
         .await;
         let cancel = lost.child_token();
-        // The lead's last attempt on this node, if it ran out of budget, says
-        // how long this node needs for this file (`index_file_budget`).
-        let previous = match self
-            .store
-            .fragment_index_outcome(file.id, &crate::fragindex::identity_for(&file, video))
-            .await
-        {
-            Ok(previous) => previous,
-            Err(error) => {
-                tracing::debug!(file_id = file.id, %error, "reading the last index outcome");
-                None
-            }
-        };
         let build = crate::source_probe::run_source_admitted_probe(
             transcode.as_ref(),
             admission,
@@ -12710,7 +12716,7 @@ impl JobManager {
                         &attested.observation.object_version,
                         &pass_videos,
                         transcode.runtime_cache_dir(),
-                        index_file_budget(file.duration_ms, file.size, previous.as_ref()),
+                        index_file_budget(file.duration_ms, file.size),
                         report_progress,
                         ride_along.as_ref(),
                         &cancel,
@@ -12826,6 +12832,26 @@ impl JobManager {
                     .await;
             }
         }
+        // The first sibling is claimed before the lead settles, and each next
+        // one before the one before it does: a build of this file is always
+        // running until the last is published, so no other node is let in to
+        // read the file again for an index already built here.
+        let mut siblings = SiblingPublication {
+            lead: &job,
+            worker: &worker,
+            admission,
+            file: &file,
+            attested: &attested,
+            node_id: &node_id,
+            excluded: self.excluded_fragment_keys().await,
+            built: built_siblings
+                .into_iter()
+                .filter(|(_, _, outcome)| !failed_as_a_pass(outcome))
+                .collect(),
+        };
+        let first = self
+            .claim_next_sibling(transcode.as_ref(), &mut siblings, &fence)
+            .await;
         let completed = self
             .settle_cluster_fragment_index_outcome(
                 transcode.as_ref(),
@@ -12841,17 +12867,8 @@ impl JobManager {
                 lead.outcome,
             )
             .await;
-        self.publish_sibling_builds(
-            transcode.as_ref(),
-            &job,
-            &worker,
-            admission,
-            &file,
-            &attested,
-            &node_id,
-            built_siblings,
-        )
-        .await;
+        self.publish_sibling_builds(transcode.as_ref(), siblings, first)
+            .await;
         completed
     }
 
@@ -12911,65 +12928,89 @@ impl JobManager {
         }
     }
 
-    /// Publish the indexes a lead's pass built for its siblings: each sibling
-    /// job is claimed now — the lead has settled and released its source
-    /// reservation — under a fence of its own, and settled with what the pass
-    /// built for it, exactly as a pass of its own would have settled it. A
-    /// sibling another worker has taken meanwhile is left to it; one whose
-    /// pass failed for reasons of the pass (a process failure or anything
-    /// transient) is left queued and uncharged, to build on its own turn.
-    #[allow(clippy::too_many_arguments)]
-    async fn publish_sibling_builds(
+    /// Claim the next sibling the pass built an index for, under a fence of
+    /// its own. One that is no longer queued is left to whoever settled it.
+    ///
+    /// `running` is the build this pass still has to settle. Its read is over,
+    /// so once the next one is claimed it gives its source reader back: the
+    /// two never keep the reader a viewer's work is owed while they publish.
+    async fn claim_next_sibling(
         &self,
         transcode: &TranscodeManager,
-        lead: &plurx_core::store::ClusterFragmentIndexJob,
-        worker: &ClusterFragmentIndexWorker,
-        admission: &crate::fragment_admission::FragmentAdmission,
-        file: &MediaFile,
-        attested: &crate::fragment_index_cluster::AttestedSource,
-        node_id: &str,
-        built: Vec<(
-            String,
-            plurx_core::transcode::CopyVideoOptions,
-            crate::fragindex::IndexOutcome,
-        )>,
-    ) {
-        // A foreground viewer arrived: the siblings keep their own turn.
-        if !transcode.fragment_worker_idle(admission) {
-            return;
-        }
-        let built = built
-            .into_iter()
-            .filter(|(_, _, outcome)| !failed_as_a_pass(outcome))
-            .collect::<Vec<_>>();
-        let excluded = self.excluded_fragment_keys().await;
-        let mut published = 0_usize;
-        // One at a time: each claim takes the background source slot and its
-        // settlement gives it back, so a second claim beside an unsettled
-        // first would be refused and its prebuilt index wasted.
-        for (pipeline, video, outcome) in built {
-            let claimed = match crate::background_jobs::fragment_siblings(
+        siblings: &mut SiblingPublication<'_>,
+        running: &crate::background_jobs::JobFence,
+    ) -> Option<ClaimedSibling> {
+        while let Some((pipeline, video, outcome)) = siblings.built.pop_front() {
+            // A foreground viewer arrived: the rest keep their own turn.
+            if !transcode.fragment_worker_idle(siblings.admission) {
+                siblings.built.clear();
+                return None;
+            }
+            match crate::background_jobs::fragment_siblings(
                 Arc::clone(&self.store),
                 Arc::clone(&self.job_authority),
-                node_id,
-                lead,
+                siblings.node_id,
+                siblings.lead,
                 std::slice::from_ref(&pipeline),
-                &excluded,
-                &worker.pipeline(),
+                &siblings.excluded,
+                &siblings.worker.pipeline(),
                 true,
             )
             .await
             {
-                Ok(claimed) => claimed,
+                Ok(claimed) => {
+                    if let Some((job, Some(active))) = claimed.into_iter().next() {
+                        // Unacknowledged, the reader goes back when `running`
+                        // settles.
+                        if let Err(error) = running.pause_source().await {
+                            tracing::debug!(%error, "giving back a finished read's source reader");
+                        }
+                        return Some(ClaimedSibling {
+                            job,
+                            active,
+                            video,
+                            outcome,
+                        });
+                    }
+                }
                 Err(error) => {
                     tracing::debug!(%error, "claiming a sibling fragment build for publication");
-                    continue;
                 }
-            };
-            let Some((job, Some(active))) = claimed.into_iter().next() else {
-                continue;
-            };
+            }
+        }
+        None
+    }
+
+    /// Publish the indexes a lead's pass built for its siblings, settling each
+    /// exactly as a pass of its own would have. One whose pass failed for
+    /// reasons of the pass (a process failure or anything transient) was never
+    /// claimed: it stays queued and uncharged, to build on its own turn.
+    async fn publish_sibling_builds(
+        &self,
+        transcode: &TranscodeManager,
+        mut siblings: SiblingPublication<'_>,
+        first: Option<ClaimedSibling>,
+    ) {
+        let mut published = 0_usize;
+        let mut next = first;
+        while let Some(ClaimedSibling {
+            job,
+            active,
+            video,
+            outcome,
+        }) = next
+        {
             let fence = active.fence();
+            next = self
+                .claim_next_sibling(transcode, &mut siblings, &fence)
+                .await;
+            let SiblingPublication {
+                worker,
+                admission,
+                file,
+                attested,
+                ..
+            } = siblings;
             let retry_ms = worker.retry_policy.backoff_ms(
                 &format!("{}:{}", job.cache_key, job.target_node_id),
                 job.attempts.max(1),
@@ -13016,7 +13057,7 @@ impl JobManager {
         }
         if published > 0 {
             tracing::info!(
-                file_id = file.id,
+                file_id = siblings.file.id,
                 identities = published,
                 "published sibling fragment indexes built from the lead's read"
             );

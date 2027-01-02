@@ -149,9 +149,13 @@ class EncoreHomeTest {
 
     @Test fun withNothingToFeatureTheFirstShelfHasFocus() {
         home(Hubs())
-        rig.press(Key.DirectionDown)
         assertTrue(rig.focused, rig.focused.contains("Added 10"))
         assertTrue(rig.shows("MOVIES"))
+        // The page ends with its own editor's button, one Down below the last shelf.
+        rig.press(Key.DirectionDown)
+        assertTrue(rig.focused, rig.focused.contains("Customize Home"))
+        rig.press(Key.DirectionUp)
+        assertTrue(rig.focused, rig.focused.contains("Added 10"))
     }
 
     @Test fun theOnlyTitleInProgressIsNotAlsoARowOfOne() {

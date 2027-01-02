@@ -132,6 +132,23 @@ if [ "$1" = ps ]; then
   exit 0
 fi
 [ -n "$FIXTURE_DOCKER_ROOT" ] || exit 1
+# FIXTURE_IMAGES: one `id tags users` per line, all untagged when listed.
+# `tags` is what `inspect` says now, which may be later than the list.
+case "$1 $2" in
+  "images --no-trunc")
+    printf '%s\\n' "${FIXTURE_IMAGES:-}" | awk 'NF == 3 { print $1 }'
+    exit 0 ;;
+  "image inspect")
+    for id do :; done
+    printf '%s\\n' "${FIXTURE_IMAGES:-}" | awk -v i="$id" '$1 == i { print $2 }'
+    exit 0 ;;
+esac
+if [ "$1" = rmi ]; then
+  printf '%s\\n' "$*" >> "$FIXTURE_DOCKER_LOG"
+  # Docker's own refusal, without -f, for an image a container uses.
+  printf '%s\\n' "${FIXTURE_IMAGES:-}" | awk -v i="$2" '$1 == i && $3 > 0 { bad = 1 } END { exit bad }'
+  exit $?
+fi
 case "$1 $2" in
   "info --format") printf '%s\\n' "$FIXTURE_DOCKER_ROOT"; exit 0 ;;
   # FIXTURE_VOLUMES: one `name created-at users` per line. `dangling=true`
@@ -554,6 +571,97 @@ class JanitorContractCase(unittest.TestCase):
                 f"{'d' * 32} EMPTY 0",
             )
         )
+
+    OLD_IMAGE = "sha256:" + "a" * 64
+    NEW_IMAGE = "sha256:" + "b" * 64
+    USED_IMAGE = "sha256:" + "c" * 64
+    TAGGED_SINCE = "sha256:" + "d" * 64
+
+    def _dangling_image_host(self, busy=True):
+        """Four untagged images; all but the new one first seen 5 hours ago."""
+        self.environment["FIXTURE_DOCKER_ROOT"] = str(self.runner_root)
+        if busy:
+            self.environment["FIXTURE_DOCKER_PS"] = (
+                "FORGEJO-ACTIONS-TASK-41039_WORKFLOW-ci_JOB-package"
+            )
+        self.environment["FIXTURE_IMAGES"] = "\n".join(
+            (
+                f"{self.OLD_IMAGE} 0 0",
+                f"{self.NEW_IMAGE} 0 0",
+                f"{self.USED_IMAGE} 0 1",
+                f"{self.TAGGED_SINCE} 1 0",
+            )
+        )
+        self.state.mkdir(parents=True, exist_ok=True)
+        seen = int(time.time()) - 5 * 3600
+        ledger = self.state / "dangling-images"
+        ledger.write_text(
+            "".join(
+                f"{image} {seen}\n"
+                for image in (self.OLD_IMAGE, self.USED_IMAGE, self.TAGGED_SINCE)
+            )
+            + f"sha256:{'e' * 64} {seen}\n"
+        )
+        return ledger
+
+    def _docker_commands(self):
+        log = Path(self.environment["FIXTURE_DOCKER_LOG"])
+        return log.read_text().splitlines() if log.exists() else []
+
+    def _ledger_ids(self, ledger):
+        return [line.split()[0] for line in ledger.read_text().splitlines()]
+
+    def test_a_busy_host_removes_only_long_untagged_images_no_container_uses(self):
+        ledger = self._dangling_image_host()
+
+        result = self.run_janitor()
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # Never the young one, never the one tagged since, nothing but `rmi`
+        # without -f: no prune of containers, images, build cache or volumes.
+        self.assertEqual(
+            self._docker_commands(),
+            [f"rmi {self.OLD_IMAGE}", f"rmi {self.USED_IMAGE}"],
+        )
+        self.assertEqual(self.last_run()["dangling_images"], 1)
+        self.assertFalse(self.last_run()["docker_pruned"])
+        # The refused one is tried again; the removed and vanished are forgotten.
+        self.assertEqual(
+            self._ledger_ids(ledger),
+            [self.NEW_IMAGE, self.USED_IMAGE, self.TAGGED_SINCE],
+        )
+
+    def test_an_image_first_seen_now_is_noted_and_kept(self):
+        ledger = self._dangling_image_host()
+        ledger.unlink()
+
+        result = self.run_janitor()
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self._docker_commands(), [])
+        self.assertEqual(len(self._ledger_ids(ledger)), 4)
+        self.assertEqual(self.last_run()["dangling_images"], 0)
+
+    def test_dry_run_names_old_untagged_images_and_changes_nothing(self):
+        ledger = self._dangling_image_host()
+        before = ledger.read_text()
+
+        result = self.run_janitor("--dry-run")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"would remove untagged image {self.OLD_IMAGE}", result.stdout)
+        self.assertNotIn(self.NEW_IMAGE, result.stdout)
+        self.assertEqual(self._docker_commands(), [])
+        self.assertEqual(ledger.read_text(), before)
+
+    def test_an_idle_host_only_notes_untagged_images(self):
+        ledger = self._dangling_image_host(busy=False)
+
+        result = self.run_janitor()
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self._docker_commands(), [])
+        self.assertIn(self.NEW_IMAGE, self._ledger_ids(ledger))
 
     def test_orphaned_job_volumes_are_reclaimed_while_another_job_runs(self):
         """A dead job's workspace volumes are garbage under a name no job will
@@ -1564,6 +1672,8 @@ class MacosJanitorContractCase(unittest.TestCase):
                 'fi\n'
             ),
             "pgrep": "#!/bin/sh\nexit $FIXTURE_PGREP_STATUS\n",
+            "ps": "#!/bin/sh\nprintf '%s\\n' \"$FIXTURE_PS\"\n",
+            "lsof": "#!/bin/sh\nprintf '%s\\n' \"${FIXTURE_LSOF:-}\"\n",
             "df": (
                 "#!/bin/sh\n"
                 "printf '%s\\n' "
@@ -1584,6 +1694,8 @@ class MacosJanitorContractCase(unittest.TestCase):
             # FIXTURE_BUSY_MARK exists, was touched just now: a job is running.
             "stat": (
                 "#!/bin/sh\nfor path do :; done\n"
+                # A folder's birth time, as the fixture recorded it.
+                'if [ "$2" = "%B" ]; then cat "$path/.born" 2>/dev/null || echo 0; exit 0; fi\n'
                 'if [ -n "${FIXTURE_BUSY_MARK:-}" ] && [ -f "$FIXTURE_BUSY_MARK" ]; then date +%s; exit 0; fi\n'
                 'case "$path" in *"${FIXTURE_BUSY_WORK:-/nonexistent/}"*) date +%s; exit 0 ;; esac\n'
                 "printf '%s\\n' \"$FIXTURE_WORK_MTIME\"\n"
@@ -1611,6 +1723,8 @@ class MacosJanitorContractCase(unittest.TestCase):
                 "PLURX_JANITOR_RETRY_SECONDS": "0",
                 "FIXTURE_PID": "4242",
                 "FIXTURE_PGREP_STATUS": "1",
+                # The daemon alone. Real `ps` would show this host's processes.
+                "FIXTURE_PS": "4242 1 /usr/local/bin/forgejo-runner-13.1.0 daemon -c x",
                 "FIXTURE_FS_KB": str(460 * 1024 * 1024),
                 "FIXTURE_AVAIL_KB": str(119 * 1024 * 1024),
                 "FIXTURE_USED_KB": str(4 * 1024 * 1024),
@@ -1950,6 +2064,197 @@ class MacosJanitorContractCase(unittest.TestCase):
         deleted = [c for c in self.simctl_calls() if c.startswith("delete ")]
         self.assertEqual(len(deleted), 1)
         self.assertIn("picked up a job", result.stdout)
+
+    # A busy runner: the 2026-12-31 shape. Run 23578 was cancelled and left
+    # three devices; run 23614 is running, with three of its own.
+    OWN = {
+        "plurx CI iPhone 23614-1": "B0000000-0000-0000-0000-000000000001",
+        "plurx CI iPad 23614-1": "B0000000-0000-0000-0000-000000000002",
+        # Created by the running job and not used yet.
+        "plurx CI Apple TV 23614-1": "B0000000-0000-0000-0000-000000000003",
+    }
+
+    def add_sim(self, name, udid, minutes_ago):
+        device = Path(self._directory.name) / "Devices" / udid
+        (device / "data").mkdir(parents=True, exist_ok=True)
+        then = time.time() - minutes_ago * 60
+        os.utime(device, (then, then))
+        listed = json.loads(self.environment["FIXTURE_SIMCTL_JSON"])
+        next(iter(listed["devices"].values())).append(
+            {"name": name, "udid": udid, "dataPath": str(device / "data")}
+        )
+        self.environment["FIXTURE_SIMCTL_JSON"] = json.dumps(listed)
+
+    def add_job(self, name, minutes_ago, parent=None):
+        job = (parent or self.runner_root / "_work") / name
+        (job / "act").mkdir(parents=True)
+        (job / "hostexecutor").mkdir()
+        (job / ".born").write_text(str(int(time.time()) - minutes_ago * 60))
+        return job
+
+    def run_step(self, job, pid=5000, parent=4242):
+        self.environment["FIXTURE_PGREP_STATUS"] = "0"
+        self.environment["FIXTURE_PS"] += (
+            f"\n{pid} {parent} /bin/bash -e {job}/act/workflow/3.sh"
+        )
+
+    def busy_host(self):
+        self.with_simulators()
+        self.environment["FIXTURE_SIMCTL_JSON"] = json.dumps({"devices": {"iOS": []}})
+        dead = {
+            "plurx CI iPhone 23578-1": "A0000000-0000-0000-0000-000000000001",
+            "plurx CI iPad 23578-1": "A0000000-0000-0000-0000-000000000002",
+            "plurx CI Apple TV 23578-1": "A0000000-0000-0000-0000-000000000003",
+        }
+        for name, udid in dead.items():
+            self.add_sim(name, udid, 60)
+        for name, udid in self.OWN.items():
+            self.add_sim(name, udid, 20)
+        return sorted(dead.values())
+
+    def deleted(self):
+        return sorted(c.split()[1] for c in self.simctl_calls() if c.startswith("delete "))
+
+    def assert_nothing_deleted(self, result, reason):
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([c for c in self.simctl_calls() if not c.startswith("as ")], [])
+        self.assertIn("leaving its CI simulators for the next pass", result.stdout)
+        self.assertIn(reason, result.stdout)
+
+    def test_a_busy_runner_loses_only_simulators_older_than_its_job(self):
+        dead = self.busy_host()
+        self.run_step(self.add_job("1111111111111111", 30))
+
+        result = self.run_janitor()
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.deleted(), dead, result.stdout)
+        self.assertEqual(self.last_run()["orphan_simulators"], 3)
+
+    def test_the_navigation_simulator_is_kept_while_its_job_can_be_using_it(self):
+        dead = self.busy_host()
+        self.add_sim("Plurx navigation isolated", "C0000000-0000-0000-0000-000000000001", 5)
+        self.run_step(self.add_job("1111111111111111", 30))
+
+        self.run_janitor()
+
+        self.assertEqual(self.deleted(), dead)
+
+    def test_a_job_folder_is_linked_by_a_working_directory_too(self):
+        dead = self.busy_host()
+        job = self.add_job("1111111111111111", 30)
+        self.environment["FIXTURE_PGREP_STATUS"] = "0"
+        self.environment["FIXTURE_PS"] += "\n5000 4242 xcodebuild test"
+        self.environment["FIXTURE_LSOF"] = f"p5000\nn{job}/hostexecutor/clients/apple"
+
+        self.run_janitor()
+
+        self.assertEqual(self.deleted(), dead)
+
+    def test_another_jobs_folder_holds_its_simulators_between_its_steps(self):
+        """Capacity two: the older job has no process just now."""
+        self.busy_host()
+        self.add_job("2222222222222222", 90)
+        self.run_step(self.add_job("1111111111111111", 30))
+
+        result = self.run_janitor()
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.deleted(), [])
+
+    def test_a_dead_jobs_old_folder_holds_nothing_back(self):
+        dead = self.busy_host()
+        self.add_job("2222222222222222", 300)
+        self.run_step(self.add_job("1111111111111111", 30))
+
+        self.run_janitor()
+
+        self.assertEqual(self.deleted(), dead)
+
+    def test_an_old_folder_with_a_process_in_it_is_a_live_job(self):
+        self.busy_host()
+        self.run_step(self.add_job("2222222222222222", 300))
+        self.run_step(self.add_job("1111111111111111", 30), pid=5001)
+
+        self.run_janitor()
+
+        self.assertEqual(self.deleted(), [])
+
+    def test_a_job_folder_is_found_under_the_configured_workdir_parent(self):
+        dead = self.busy_host()
+        parent = Path(self._directory.name) / "elsewhere"
+        self.config.write_text(
+            self.config.read_text() + f"host:\n  workdir_parent: {parent}  # jobs\n"
+        )
+        self.run_step(self.add_job("1111111111111111", 30, parent))
+
+        self.run_janitor()
+
+        self.assertEqual(self.deleted(), dead)
+
+    def test_an_unlinked_job_deletes_nothing(self):
+        self.busy_host()
+        self.add_job("1111111111111111", 30)
+        self.environment["FIXTURE_PGREP_STATUS"] = "0"
+        self.environment["FIXTURE_PS"] += "\n5000 4242 sleep 5"
+
+        self.assert_nothing_deleted(self.run_janitor(), "no job folder is linked")
+
+    def test_a_second_busy_runner_with_no_linked_folder_deletes_nothing(self):
+        self.busy_host()
+        self.run_step(self.add_job("1111111111111111", 30))
+        other = Path(self._directory.name) / "Users/githubrunner/forgejo-runner-mobile"
+        (other / "_work").mkdir(parents=True)
+        (self.daemons / "org.forgejo.actions.runner.plurx.gha-maca-mobile-01.plist").write_text(
+            json.dumps(
+                {
+                    "Label": "org.forgejo.actions.runner.plurx.gha-maca-mobile-01",
+                    "UserName": "githubrunner",
+                    "WorkingDirectory": str(other),
+                },
+                separators=(",", ":"),
+            )
+        )
+        # Both daemons answer with pid 4242 here, so it is the folder under the
+        # second one's own root that says which job it is running: none does.
+        self.environment["FIXTURE_BUSY_WORK"] = str(other)
+        self.environment["FIXTURE_PS"] = (
+            "4242 1 /usr/local/bin/forgejo-runner-13.1.0 daemon"
+        )
+
+        self.assert_nothing_deleted(self.run_janitor(), "no job folder is linked")
+
+    def test_a_runner_process_no_daemon_accounts_for_deletes_nothing(self):
+        self.busy_host()
+        self.run_step(self.add_job("1111111111111111", 30))
+        self.environment["FIXTURE_PS"] += (
+            "\n6000 1 /opt/homebrew/bin/forgejo-runner daemon -c other.yml"
+        )
+
+        self.assert_nothing_deleted(self.run_janitor(), "belongs to no known daemon")
+
+    def test_an_unreadable_job_folder_age_deletes_nothing(self):
+        self.busy_host()
+        job = self.add_job("1111111111111111", 30)
+        self.run_step(job)
+        (job / ".born").unlink()
+
+        self.assert_nothing_deleted(self.run_janitor(), "cannot be read")
+
+    def test_dry_run_while_busy_names_only_the_dead_jobs_simulators(self):
+        dead = self.busy_host()
+        self.run_step(self.add_job("1111111111111111", 30))
+
+        result = self.run_janitor("--dry-run")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        named = sorted(
+            line.split()[-1]
+            for line in result.stdout.splitlines()
+            if "would delete" in line
+        )
+        self.assertEqual(named, dead)
+        self.assertEqual(self.deleted(), [])
 
     def test_dry_run_names_orphaned_simulators_and_deletes_none(self):
         self.with_simulators()

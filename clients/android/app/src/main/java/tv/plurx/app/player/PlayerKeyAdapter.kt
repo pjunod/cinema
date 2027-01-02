@@ -50,9 +50,26 @@ internal fun Modifier.playerInputAdapter(
 ): Modifier = composed {
     var repeatedInput by remember { mutableStateOf<PlayerContractInput?>(null) }
     var repeatCount by remember { mutableIntStateOf(0) }
+    val selectPress = remember { SelectPress() }
     this.onPreviewKeyEvent { event ->
         val native = event.nativeKeyEvent
         val input = PlayerKeyAdapter.contractInput(native) ?: return@onPreviewKeyEvent false
+        fun route(routed: PlayerContractInput) = PlayerInputPolicy.route(surface, state(routed), routed)
+        if (input == PlayerContractInput.Select) {
+            repeatedInput = null
+            repeatCount = 0
+            val phase = when {
+                native.action == KeyEvent.ACTION_UP && native.isCanceled -> SelectPhase.Canceled
+                native.action == KeyEvent.ACTION_UP -> SelectPhase.Up
+                native.action != KeyEvent.ACTION_DOWN -> return@onPreviewKeyEvent false
+                native.repeatCount > 0 -> SelectPhase.Repeat
+                else -> SelectPhase.Down
+            }
+            return@onPreviewKeyEvent selectPress.handle(
+                phase, native.downTime, native.eventTime,
+                select = route(PlayerContractInput.Select), hold = route(PlayerContractInput.SelectHold),
+            ) { apply(route(it), it, 0) }
+        }
         if (native.action == KeyEvent.ACTION_UP) {
             repeatedInput = null
             repeatCount = 0
@@ -65,7 +82,7 @@ internal fun Modifier.playerInputAdapter(
         } else {
             repeatCount = native.repeatCount
         }
-        apply(PlayerInputPolicy.route(surface, state(input), input), input, repeatCount)
+        apply(route(input), input, repeatCount)
     }
 }
 

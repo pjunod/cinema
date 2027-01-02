@@ -17,6 +17,9 @@ const stats = fs.readFileSync(path.join(web, "player/stats.js"), "utf8");
 // The object-audio classification the player pages share.
 const dynamicRange = fs.readFileSync(path.join(web, "detail/dynamic-range.js"), "utf8");
 const objectAudio = dynamicRange.slice(dynamicRange.indexOf("function objectAudioName("), dynamicRange.indexOf("function premiumAudio("));
+// The one resolution label, shared with the cards and the title page.
+const helpers = fs.readFileSync(path.join(web, "detail/helpers.js"), "utf8");
+const resLabel = helpers.slice(helpers.indexOf("function resLabel("), helpers.indexOf("function codecLabel("));
 const liveTvPage = fs.readFileSync(path.join(web, "pages/live-tv.js"), "utf8");
 const PlurxLiveTv = require(path.join(web, "live-tv.js"));
 
@@ -32,7 +35,7 @@ function playbackInfo(extra = {}) {
     localStorage: { getItem: (k) => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, String(v)) },
     console, ...extra,
   });
-  vm.runInContext(`${objectAudio}${stats.slice(0, end)}
+  vm.runInContext(`${objectAudio}${resLabel}${stats.slice(0, end)}
     this.api={STATS_ROWS,PLAYBACK_INFO_PAGES,playbackInfoModel,playbackInfoSentStream,playbackInfoComparison,
       playbackInfoPanelHtml,playbackInfoStripHtml,playbackInfoReport,playbackInfoStoredMode,playbackInfoOpeningPage,
       playbackInfoModeFor,playbackInfoRemember,playbackInfoForm,playbackInfoMethod,playbackInfoState,playbackInfoJob,
@@ -311,6 +314,22 @@ test("without a description the Sent column is absent: a player value never stan
   deepEqual(plannedTable.columns, ["Source", "Planned"]);
 });
 
+test("the change line names a cropped picture by both edges, as its card does", () => {
+  const change = (resolution, width, height) => {
+    const leaf = (value) => ({ value, basis: "planned" });
+    const sent = pi.playbackInfoSentStream({ session: { kind: "hls", id: "s-1" }, packaging: leaf("hls"),
+      video: { action: leaf("encode"), width: leaf(width), height: leaf(height) } }, { kind: "hls", id: "s-1" });
+    const out = pi.playbackInfoComparison("T", { resolution }, sent).pictureChange;
+    return out && `${out.from} → ${out.to}`;
+  };
+  assert.equal(change("3840×1600", 1920, 800), "4K → 1080p");
+  assert.equal(change("1920×800", 1280, 534), "1080p → 720p");
+  assert.equal(change("2560×1072", 854, 356), "1440p → 480p");
+  assert.equal(change("7680×3200", 3840, 1600), "8K → 4K");
+  // The size rows still differ, but both sides have one name.
+  assert.equal(change("1920×1080", 1920, 800), null);
+});
+
 test("direct play and copies draw one column; the badge's words name the method", () => {
   const source = { resolution: "1920×1080", codec: "H.264 High", audio: { codec: "AAC", channels: "2.0" } };
   const direct = pi.playbackInfoComparison("D", source, null);
@@ -534,7 +553,7 @@ function playerReadings(p, video, { telemetry = {}, now = 10000 } = {}) {
     PlaybackPolicy: { surfaceEntersFailedRouting: () => false }, performance: { now: () => now },
     hdrLabel: (h) => h, langName: (code) => code,
   });
-  vm.runInContext(`${objectAudio}${stats.slice(0, top)}\n${stats.slice(from, to)}\nthis.read=playbackInfoPlayerReadings;`, ctx);
+  vm.runInContext(`${objectAudio}${resLabel}${stats.slice(0, top)}\n${stats.slice(from, to)}\nthis.read=playbackInfoPlayerReadings;`, ctx);
   return ctx.read();
 }
 const availability = (readings) => pi.playbackInfoModel(readings).pages.find((page) => page.id === "diagnostics")

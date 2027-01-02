@@ -2180,6 +2180,17 @@ printf '%s' '{"streams":[{"codec_type":"video","codec_name":"mpeg2video","width"
         })
         .await
         .expect("serve segment");
+    let listed_ms = std::str::from_utf8(&playlist)
+        .expect("playlist text")
+        .lines()
+        .find_map(|line| line.strip_prefix("#EXTINF:"))
+        .and_then(|value| value.trim_end_matches(',').parse::<f64>().ok())
+        .expect("the first listed duration")
+        * 1_000.0;
+    assert_eq!(
+        segment.headers()[crate::media_sessions::PLAYING_TIME_HEADER],
+        (listed_ms.round() as u64).to_string()
+    );
     let segment = axum::body::to_bytes(segment.into_body(), MAX_SEGMENT_BYTES as usize)
         .await
         .expect("segment bytes");

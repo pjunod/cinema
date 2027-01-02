@@ -933,7 +933,7 @@ async fn disabling_live_tv_drains_the_session_and_refuses_the_next_one() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn moving_the_owner_hands_the_tuner_to_the_new_node_exactly_once() {
+async fn an_old_clients_owner_change_moves_nothing_and_a_re_enabled_tuner_opens_once() {
     let (device, _serial) = exclusive_device().await;
     let mut cluster = Cluster::start().await;
     let node_a_id = cluster.node_a_id.clone();
@@ -948,7 +948,7 @@ async fn moving_the_owner_hands_the_tuner_to_the_new_node_exactly_once() {
     assert_eq!(
         started.status(),
         StatusCode::OK,
-        "start refused on the first owner"
+        "start refused before the change"
     );
     let capability = started.json::<Value>().await.expect("start JSON")["session_id"]
         .as_str()
@@ -959,9 +959,8 @@ async fn moving_the_owner_hands_the_tuner_to_the_new_node_exactly_once() {
         .await;
     assert_eq!(device.opens.load(Ordering::Acquire), 1);
 
-    // The documented order: disable, move the owner, re-enable. The previous
-    // owner is alive here, so it can confirm its own cleanup — which is the
-    // only thing that should let the new owner take the device.
+    // Shipped clients still send an owner with every tuner save. No node owns
+    // the tuner any more, so the save must be accepted and move nothing.
     let (status, body) = cluster.set_enabled(false).await;
     assert_eq!(status, StatusCode::OK, "disable refused: {body}");
     cluster
@@ -974,24 +973,21 @@ async fn moving_the_owner_hands_the_tuner_to_the_new_node_exactly_once() {
     cluster.configure(&device.address, &node_b_id).await;
     cluster.enable().await;
 
-    let after = settings(
-        &cluster.client,
-        &cluster.a_base.clone(),
-        &cluster.token.clone(),
-    )
-    .await;
-    assert_eq!(
-        after["live_tv_owner_node_id"].as_str(),
-        Some(node_b_id.as_str()),
-        "the owner did not move: {after}"
-    );
-    assert_eq!(
-        after["live_tv_transition_from_owner_node_id"].as_str(),
-        Some(""),
-        "a confirmed drain must clear the transition, not leave it pending: {after}"
-    );
+    for (base, node_id) in [(&cluster.a_base, &node_a_id), (&cluster.b_base, &node_b_id)] {
+        let after = settings(&cluster.client, base, &cluster.token).await;
+        assert_eq!(
+            after["live_tv_owner_node_id"].as_str(),
+            Some(node_id.as_str()),
+            "the legacy owner field names the node that answers: {after}"
+        );
+        assert_eq!(
+            after["live_tv_transition_from_owner_node_id"].as_str(),
+            Some(""),
+            "an owner change must never start a handoff: {after}"
+        );
+    }
 
-    // Node A is now the ingress. The stream must come from the new owner.
+    // The first session let the tuner go, so the next one opens it once.
     let channel = cluster.channel_id(&cluster.a_base.clone()).await;
     let moved = cluster
         .start_session(&cluster.a_base.clone(), &channel)
@@ -999,7 +995,7 @@ async fn moving_the_owner_hands_the_tuner_to_the_new_node_exactly_once() {
     assert_eq!(
         moved.status(),
         StatusCode::OK,
-        "the new owner could not open the device: {} / node B: {}",
+        "the re-enabled tuner could not be opened: {} / node B: {}",
         moved.text().await.unwrap_or_default(),
         cluster.node_b.diagnostics()
     );
@@ -1010,12 +1006,12 @@ async fn moving_the_owner_hands_the_tuner_to_the_new_node_exactly_once() {
     let read = cluster
         .read_until_rolled(&cluster.a_base.clone(), &capability)
         .await;
-    assert!(read >= 3, "the moved owner served {read} segments");
+    assert!(read >= 3, "the re-enabled tuner served {read} segments");
     assert_eq!(
         device.opens.load(Ordering::Acquire),
         2,
-        "the device was opened {} times across one owner move; the old owner must release it \
-         and the new one must open it exactly once",
+        "the device was opened {} times across one disable and enable; the first session must \
+         release it and the next one must open it exactly once",
         device.opens.load(Ordering::Acquire)
     );
 }

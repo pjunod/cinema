@@ -22,8 +22,10 @@ struct PictureLagSample: Equatable {
     }
 }
 
-/// Follows the lag of one attached item and decides which readings are worth a
-/// log line. Nothing here changes playback or draws anything.
+/// Follows the lag of one attached item, decides which readings are worth a log
+/// line, and whether Playback info says that the picture keeps falling behind
+/// (docs/clients/PLAYBACK-INFO-FINDING-AMENDMENT.md §8). Nothing here changes
+/// playback.
 ///
 /// An overloaded AVPlayer does not drop frames: it shows every frame, later and
 /// later, and its dropped-frame count stays at 0. The lag is the evidence.
@@ -40,6 +42,13 @@ struct PictureLagMonitor {
     /// A picture that keeps crossing the threshold is one finding. Later spells
     /// inside this time are counted in the summary and not logged.
     static let betweenSpellsMs = 60_000
+    /// Playback without two late readings in a row that retires the sentence.
+    static let clearMs = 30_000
+    /// The most one interval between readings adds to that time.
+    static let maxIntervalMs = 5_000
+    /// A frame that is held on screen looks late although nothing is late. The
+    /// sentence says nothing about a picture that changes less often than this.
+    static let sentenceMinFramesPerSecond = 10.0
 
     enum Phase: String { case behind, still_behind, caught_up, summary }
 
@@ -67,7 +76,7 @@ struct PictureLagMonitor {
         }
     }
 
-    private var attachment: ObjectIdentifier?
+    private weak var attachment: AnyObject?
     private var eligibleSinceMs: Int?
     private var lastSampleMs: Int?
     private var last: PictureLagSample?
@@ -81,6 +90,13 @@ struct PictureLagMonitor {
     private var spellLoggedMs: Int?
     private var spellIsLogged = false
     private(set) var isBehind = false
+    /// Whether Playback info draws the sentence. It outlasts `isBehind`, so a
+    /// picture that keeps crossing the threshold does not make it flicker.
+    private(set) var keepsFallingBehind = false
+    private var lateForSentence = 0
+    private var calmMs = 0
+    /// The last reading of undisturbed playback, which the next one counts from.
+    private var calmFromMs: Int?
 
     /// Whether a reading is due now. `eligible` is false while paused, seeking,
     /// resuming or changing stream.
@@ -89,6 +105,7 @@ struct PictureLagMonitor {
             eligibleSinceMs = nil
             overThreshold = 0
             underThreshold = 0
+            pauseSentence()
             return false
         }
         guard let since = eligibleSinceMs, nowMs >= since else {
@@ -101,14 +118,24 @@ struct PictureLagMonitor {
 
     /// Starts over for another item. The caller takes the old item's summary
     /// with `finish()` first.
-    func follows(_ item: ObjectIdentifier) -> Bool { attachment == item }
+    func follows(_ item: AnyObject) -> Bool { attachment === item }
 
-    mutating func attach(_ item: ObjectIdentifier) {
+    /// Whether the panel draws the sentence for `item`. `held` is true while
+    /// this device does not draw the picture alone, or is changing it.
+    func showsSentence(for item: AnyObject?, held: Bool) -> Bool {
+        guard let item, !held, follows(item) else { return false }
+        return keepsFallingBehind
+    }
+
+    mutating func attach(_ item: AnyObject) {
         self = PictureLagMonitor()
         attachment = item
     }
 
-    mutating func observe(_ sample: PictureLagSample, nowMs: Int) -> Report? {
+    /// `alone` is false while a second player decodes beside this one: its load
+    /// is not this stream's, so the reading is logged and not judged.
+    mutating func observe(_ sample: PictureLagSample, nowMs: Int, alone: Bool = true) -> Report? {
+        judgeSentence(sample, nowMs: nowMs, alone: alone)
         lastSampleMs = nowMs
         last = sample
         samples += 1
@@ -141,6 +168,30 @@ struct PictureLagMonitor {
         return report(.behind)
     }
 
+    private mutating func pauseSentence() {
+        lateForSentence = 0
+        calmFromMs = nil
+    }
+
+    /// Stricter than the log, because a false warning is worse than a missing
+    /// one: a reading that cannot be judged breaks the pair.
+    private mutating func judgeSentence(_ sample: PictureLagSample, nowMs: Int, alone: Bool) {
+        guard alone, let lag = sample.lagMs, let fps = sample.framesPerSecond,
+              fps >= Self.sentenceMinFramesPerSecond else {
+            pauseSentence()
+            return
+        }
+        lateForSentence = lag >= Self.behindMs ? lateForSentence + 1 : 0
+        if lateForSentence >= 2 {
+            keepsFallingBehind = true
+            calmMs = 0
+        } else {
+            calmMs += calmFromMs.map { min(max(0, nowMs - $0), Self.maxIntervalMs) } ?? 0
+            if calmMs >= Self.clearMs { keepsFallingBehind = false }
+        }
+        calmFromMs = nowMs
+    }
+
     /// The last line for an item, or nil when too little was read to say anything.
     mutating func finish() -> Report? {
         defer { self = PictureLagMonitor() }
@@ -149,6 +200,24 @@ struct PictureLagMonitor {
 
     private func report(_ phase: Phase) -> Report? {
         last.map { Report(phase: phase, last: $0, maxLagMs: maxLagMs, samples: samples, unread: unread, spells: spells) }
+    }
+}
+
+/// What Playback info says when the picture keeps falling behind (amendment §8).
+enum PictureLagSentence {
+    /// Overview's line; the topic page and the report end it with a full stop.
+    static let sentence = "The picture keeps falling behind during playback"
+    static let suggestion = "Try a lower quality."
+    /// The most the topic page can say, for a television's paging.
+    static let space = PlaybackInfoStatement(text: "\(sentence).", suggestion: suggestion)
+
+    /// Nil when there is nothing to say. The suggestion needs a rung in the
+    /// quality menu below the picture playing now.
+    static func reading(fallingBehind: Bool, rungs: [Int], pictureHeight: Int) -> PlaybackInfoReading? {
+        guard fallingBehind else { return nil }
+        let lower = pictureHeight > 0 && rungs.contains { $0 < pictureHeight }
+        return PlaybackInfoReading(value: sentence, note: lower ? suggestion : nil, tone: .warn,
+                                   symbol: "exclamationmark.triangle.fill")
     }
 }
 

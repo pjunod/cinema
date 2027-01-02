@@ -227,7 +227,7 @@
         "anchor": "Query::Transaction(req) => {",
         "scope": "arm",
         "item": "fn spawn_writer > arm",
-        "item_sha256": "0338c602549f05cbcad347ee0cd0c88677d923aec446b5dc7799ad748304f3d6"
+        "item_sha256": "1de8967489d7617b6d7861828c6040cb606341feabaed12ef4801a283c6cd252"
       },
       {
         "table": "28 library completion conditional update",
@@ -595,7 +595,7 @@
         "anchor": "pub async fn settle(&self, settlement: JobSettlement) -> Result<bool, StoreError> {",
         "scope": "item",
         "item": "impl JobFence > fn settle",
-        "item_sha256": "ff4271b9cb899c10f8f4baf85c6be75d9a2b6fae82b357428045f5f71b84063a"
+        "item_sha256": "ef5a1534bc628a80401843ca89b909fea305f1b3ad31a8840ba607836d14fce8"
       },
       {
         "table": "same-file dependency of retire: background_jobs.rs fn settlement_event",

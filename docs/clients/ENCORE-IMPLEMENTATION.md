@@ -186,10 +186,10 @@ the Hisense.
 - Search: a failed search leaves focus in the field; the count reads
   `First 200 results` at the server's limit.
 - Settings: arrives on the Playback category and the pane follows focus;
-  Diagnostics is its own page, opened from Help. The row is `Home layout`,
-  not the drawn `Home: Theater`, which is not a setting. The report dialog
-  and the Live TV, Sharing and Remotes settings pages keep their current
-  look (GTV-26 remains there).
+  Diagnostics is its own page, opened from Help. The drawn `Home: Theater`
+  is not a setting and has no row; Home is arranged in Customize Home. The
+  report dialog and the Live TV, Sharing and Remotes settings pages keep their
+  current look (GTV-26 remains there).
 - Differences from the renderings on every screen: no clock in the shell, a
   gear for Settings, and a badge on 1080p titles as well as 4K.
 
@@ -357,9 +357,8 @@ four pages only.
   sideways gets them too. The tablet library shows eight columns.
 - Settings reuses the television's rows on touch; switches are neutral, not
   amber; download settings sit under Playback; the fold setting shows only
-  on devices with a hinge. `Group by` left Home and lives in Settings as
-  `Home layout`. With nothing in progress, Home features the newest addition
-  with `Play`.
+  on devices with a hinge. With nothing in progress, Home features the newest
+  addition with `Play`.
 - Amber is also used for watched ticks and the scrubber's current letter,
   following the renderings.
 - The title page's download, watchlist and watched logic was pulled out for

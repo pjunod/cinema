@@ -183,6 +183,9 @@ enum ForwardingScenario {
     /// AC-7: an affirmed Start the owner refuses, with and without the
     /// owner's refusal-stage capability.
     RefusedStage,
+    /// The owner refuses a Start and settles it before the Start's own
+    /// connection is checked, and again before it is registered.
+    RefusedAfterSettlement,
     /// The owner's activation commits but its answer is lost, as a leader
     /// stall past the per-attempt Store bound delivers it.
     ActivationAnswerLost,
@@ -362,6 +365,40 @@ async fn a_forwarded_refusal_names_its_stage_only_through_a_capable_owner() {
         SourceFixtureMode::RangeCopy,
     ))
     .await;
+}
+/// The ingress registers its connection before it forwards the Start, and the
+/// owner's work begins with that registration. Work that is refused at once
+/// can seal the custody ledger before the forwarded Start is checked against
+/// it, or before the Start registers its own connection. Either way the viewer
+/// is answered with the refusal and its stage, not with the closed ledger.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forwarded_start_refused_before_it_registers_keeps_its_own_refusal() {
+    let fixture_body_budget =
+        crate::transcode::TranscodeManager::source_fixture_body_budget().await;
+    Box::pin(actual_nonowner_forwarding(
+        fixture_body_budget,
+        ForwardingScenario::RefusedAfterSettlement,
+        SourceFixtureMode::RangeCopy,
+    ))
+    .await;
+}
+/// Wait until the owner has sealed the ledger of its newest Start.
+async fn newest_start_is_sealed(owner: &crate::state::AppState) {
+    let assignment = owner
+        .source_http_starts
+        .entries
+        .lock()
+        .expect("owner Starts")
+        .last()
+        .and_then(|entry| super::ingress::actual_assignment(entry))
+        .expect("the held Start's assignment");
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !super::ingress::custody_sealed(owner, &assignment).await {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the refused Start seals its ledger");
 }
 async fn viewer_connection(
     ingress: std::net::SocketAddr,
@@ -638,6 +675,57 @@ async fn actual_nonowner_forwarding(
         worker.reference.item_id.as_str(),
         worker.reference.file_id.as_str()
     );
+    if scenario == ForwardingScenario::RefusedAfterSettlement {
+        worker
+            .state
+            .store
+            .put_setting(plurx_core::store::keys::VOD_PRESENTATION, " 0 ")
+            .await
+            .expect("VOD presentation off");
+        ingress_sees_owner_capability(&ingress, &worker.state.node_id, true).await;
+        let starts = &worker.state.source_http_starts;
+        for (point, slot) in [
+            ("forwarded_start", &starts.forwarded_start_pause),
+            ("start_registration", &starts.start_registration_pause),
+        ] {
+            let pause = slot.arm_for(point, Duration::from_secs(60));
+            // Settling a refused Start closes its viewer's connection.
+            let (mut sender, _driver) = viewer_connection(ingress_address).await;
+            let settled = async {
+                let held = pause.reached().await;
+                newest_start_is_sealed(&worker.state).await;
+                drop(held);
+            };
+            let ((status, refused), ()) = tokio::join!(
+                affirmed_forwarded_start(&mut sender, &path, &worker, true),
+                settled
+            );
+            assert_eq!(
+                status,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{point}: {refused}"
+            );
+            assert_eq!(
+                refused["code"], "sharing_start_unavailable",
+                "{point}: {refused}"
+            );
+            assert_eq!(
+                refused["stage"], "growing.start_budget",
+                "{point}: {refused}"
+            );
+        }
+        drop(sender);
+        drop(driver);
+        ingress_server.finish().await;
+        worker_server.finish().await;
+        ingress_heartbeat.finish().await;
+        selected
+            .shutdown()
+            .await
+            .expect("second actual voter shutdown");
+        worker.shutdown().await;
+        return;
+    }
     if refused_stage {
         // The owner's start is refused: VOD presentation is off.
         worker

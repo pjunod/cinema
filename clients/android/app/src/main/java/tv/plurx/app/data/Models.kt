@@ -860,6 +860,11 @@ data class Decision(
      * still branches on [delivered_dynamic_range].
      */
     val delivered_hdr10plus: String? = null,
+    /**
+     * A subtitle burned into an HDR10 **encode** on this server keeps HDR10.
+     * False (an older server too) means a burn costs HDR.
+     */
+    val subtitle_burn_keeps_hdr10: Boolean = false,
     /** Enhancement carried by this direct delivery; session responses replace it. */
     val enhancement: kotlinx.serialization.json.JsonElement? = null,
     /** Direct play only: the file is sent unchanged (docs/API.md §9.7); read with [SentStream.fromJson]. */

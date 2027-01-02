@@ -48,7 +48,8 @@ are built.
   the card it was left on, or the first card on screen if that one has
   scrolled away. Up from the first shelf goes to `Resume` and the full band.
   `View all` is reached with Up from its own shelf, and Down returns to the
-  shelf. `Group by` sits between the shelves it groups and the one above.
+  shelf. The Shortcuts row is a shelf of tiles and moves like one. `Customize
+  Home` is the last stop, one Down below the last shelf.
 - **Band while browsing:** its words follow focus at once. Artwork and the
   file's facts wait 250 ms; nothing plays.
 - **Select:** a card opens its title page. Resume and Start over play.
@@ -117,7 +118,7 @@ are built.
 
 ### Side panel (`EncorePanel.kt`)
 
-Every Encore picker on a television: Sort, Show, Files, View, Group by, a
+Every Encore picker on a television: Sort, Show, Files, View, a
 setting's value, and the title page's tracks.
 
 - **Arrival:** the ticked current choice.
@@ -172,6 +173,27 @@ setting's value, and the title page's tracks.
 - **Arrival:** the first block of facts. Up / Down walk the blocks, and the
   page scrolls with them. The one action, timing on-device captions, comes last.
 - **Return:** Back goes to Help, on Diagnostics.
+
+### Setup check (`setupcheck/SetupCheckScreen.kt`, `SetupClipView.kt`)
+
+- **List:** arrives on the first check. Up / Down walk the sound checks, the
+  picture checks, then the facts under This device, and the page scrolls with
+  them. Up from the first goes to the tab pill (System). Left / Right do
+  nothing. Select opens the check. Back goes to Help, on Setup check.
+- **A check:** arrives on Play. A check this device cannot play has no Play and
+  arrives on `Next check`. Left / Right walk the buttons, and Down goes to the
+  last answer and what the device reported, when there is one. Back goes to the
+  list, on that check.
+- **The clip:** starts on Play only, with nothing over it. An arrow or Select
+  brings up Pause and Stop, on Pause; Left / Right move between them. Over a
+  picture they go after four seconds while it plays. Play/Pause works
+  throughout. The skip keys do nothing, because only a whole clip can be
+  answered. Back hides the buttons, or with none leaves the clip for the check,
+  on Play. Nothing is recorded.
+- **The question:** arrives on `Not sure`, between the two answers, so a press
+  too many claims neither. Left goes to what was expected, Right to what was
+  wrong, then `Play again`. Back goes to the list without an answer.
+- **An answer:** arrives on `Next check`, or `All checks` after the last.
 
 ### Live TV, On now (`EncoreLiveTv.kt`, `LiveTvScreen.kt`)
 

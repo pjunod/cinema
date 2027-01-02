@@ -458,6 +458,12 @@ impl VodServe {
         }
     }
 
+    /// Hold the session map, so maintenance waits until the guard drops.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) async fn test_hold_sessions(&self) -> impl Drop + '_ {
+        self.shared.sessions.lock().await
+    }
+
     /// Read-only assertion after the existing exact-owner cleanup await. Never
     /// starts cleanup itself, so an orphan cannot be repaired by the fixture.
     #[cfg(all(test, target_os = "linux"))]

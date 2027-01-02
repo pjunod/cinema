@@ -254,6 +254,9 @@ class Playback:
         # sent back to the server, so an untouched picker changes no plan.
         self.requested_audio = self.audio
         self.subtitle = _track(handoff.get("subtitle"))
+        # An image track the server chose, drawn from the file on direct play.
+        # Never a viewer choice: naming it in a request would ask for a burn.
+        self.image_default = None
         # One playback_id for the whole run: a re-created session supersedes
         # its own predecessor and nobody else's (API.md section 9.1).
         self.playback_id = f"plurx-player:{uuid.uuid4()}"
@@ -302,6 +305,9 @@ class Playback:
         # overrides.compatible_hdr_base; the decision says what plays.
         self.hdr_base = False
         self.hdr_base_filter = False
+        # mpv's last display-names notification, once mpv accepts observing it.
+        self.displays_observed = self.displays_known = False
+        self.displays_seen = None
         self.title = TitleControls(self, handoff)
         self.scrub = ScrubPreviews(http, mpv, self.file_id, clock, self.log)
         # Tracks this stream has already been given, was refused, or shows itself.
@@ -458,10 +464,12 @@ class Playback:
         The decision names it as the browser reads it: `selection` (present
         when audio= or subtitle= was sent) carries the effective
         audio_index/subtitle_index, otherwise the `default: true` track in
-        audio[]/subtitles[] (crates/plurxd/src/http/stream.rs). Only a text
-        default subtitle is taken: it becomes a sidecar. A bitmap default
-        would need a burn the decision did not plan, so it is left off.
+        audio[]/subtitles[] (crates/plurxd-http/src/http/stream.rs). A text
+        default becomes a sidecar. A bitmap default is taken on direct play,
+        where mpv draws it from the file; elsewhere it would need a burn the
+        decision did not plan, so it is left off.
         """
+        self.image_default = None
         selection = self.decision.get("selection") if isinstance(self.decision.get("selection"), dict) else None
 
         def default_of(tracks):
@@ -478,8 +486,11 @@ class Playback:
                 else default_of(self.decision.get("subtitles"))
             tracks = self.decision.get("subtitles") or []
             track = next((t for t in tracks if isinstance(t, dict) and t.get("index") == chosen), None)
-            if chosen is not None and chosen >= 0 and track is not None and track.get("text"):
-                self.subtitle = chosen
+            if chosen is not None and chosen >= 0 and track is not None:
+                if track.get("text"):
+                    self.subtitle = chosen
+                elif self.mode == "direct":
+                    self.image_default = chosen
 
     def plan_subtitle(self):
         self.sidecar = self.burn = self.notice = None
@@ -724,7 +735,9 @@ class Playback:
             try:
                 self.mpv.command("observe_property", identifier, name)
             except MpvError:
-                pass  # Optional observations on older renderers.
+                continue  # Optional observations on older renderers.
+            if name == "display-names":
+                self.displays_observed = True
         try:
             self.mpv.command("observe_property", 3, NATIVE_TARGET_STATE)
         except MpvError:
@@ -840,6 +853,8 @@ class Playback:
                 self.mpv.set("sid", "no")
             elif self.mode == "direct" and self.subtitle is not None:
                 self.select_embedded("sub", self.subtitle)
+            elif self.image_default is not None:
+                self.select_embedded("sub", self.image_default)
             if self.mode == "direct" and self.audio is not None:
                 self.select_embedded("audio", self.audio)
             if self.routes is not None:
@@ -1124,7 +1139,7 @@ class Playback:
         requested_position = at_ms if at_ms is not None else (self.position_ms() or 0)
         saved = {key: getattr(self, key) for key in (
             "quality", "caps", "decision", "delivery", "mode", "method", "sidecar", "burn", "notice",
-            "audio", "requested_audio", "subtitle", "playback_id", "session", "origin_ms", "control_binding", "sequence")}
+            "audio", "requested_audio", "subtitle", "image_default", "playback_id", "session", "origin_ms", "control_binding", "sequence")}
         saved["hdr_base"] = self.hdr_base
         self.changing, self.chrome_error = True, None
         self.publish_chrome()
@@ -1646,6 +1661,9 @@ class Playback:
             # current authoritative state once, instead of trusting its old data.
             self.invalidate_native_target(self.read_native_target_state())
         elif name == "property-change" and event.get("name") in ("display-names", "current-edition", "edition-list"):
+            if event["name"] == "display-names":
+                self.displays_seen = event.get("data")  # Absent without a window.
+                self.displays_known |= self.displays_seen is not None
             self.title.refresh = True
         elif name == "file-loaded":
             self.on_file_loaded()

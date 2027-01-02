@@ -21,4 +21,18 @@ extension XCUIApplication {
         #endif
         return bar
     }
+
+    /// `viewerTab` picks the chrome on screen when it is called. Straight after
+    /// a launch there is none yet, so it returns the platform's tab bar, and a
+    /// wait on that never sees Meridian's rail or the top bar appear. This looks
+    /// again until the tab is there or the time is up.
+    func viewerTab(_ title: String, waiting timeout: TimeInterval) -> XCUIElement {
+        let deadline = Date().addingTimeInterval(timeout)
+        var tab = viewerTab(title)
+        while !tab.exists && Date() < deadline {
+            _ = tab.waitForExistence(timeout: 1)
+            tab = viewerTab(title)
+        }
+        return tab
+    }
 }

@@ -8,6 +8,7 @@ import SwiftUI
 /// stands here instead.
 struct EncorePhoneHomeHeader: View {
     @Environment(\.shelfStyle) private var style
+    let customize: () -> Void
     var body: some View {
         if !style.wide {
             HStack(spacing: 9) {
@@ -15,6 +16,7 @@ struct EncorePhoneHomeHeader: View {
                 Text("cinema").font(.title2.bold()).foregroundStyle(Palette.onBg)
                     .accessibilityAddTraits(.isHeader)
                 Spacer()
+                CustomizeHomeButton(action: customize)
                 PhoneGearMenu()
             }
             .frame(minHeight: 44)

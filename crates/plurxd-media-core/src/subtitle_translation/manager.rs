@@ -2082,6 +2082,9 @@ pub(crate) fn safe_reason(message: &str) -> &'static str {
         return "model_verification_failed";
     }
 
+    if message.ends_with(super::KILLED) {
+        return "inference_failed";
+    }
     [
         "source_changed",
         "source_clock_unsupported",
@@ -2319,10 +2322,18 @@ mod tests {
             .expect("job")
             .supported_payload()
             .expect("typed payload");
-        let JobPayload::FragmentIndexBuild { cache_key, .. } = &mut payload else {
+        let JobPayload::FragmentIndexBuild {
+            cache_key,
+            source_sha256,
+            ..
+        } = &mut payload
+        else {
             panic!("the fixture is an index build");
         };
         *cache_key = "e".repeat(64);
+        // Other bytes: a build of the same bytes would wait for the running
+        // one, not for its reader.
+        *source_sha256 = "e".repeat(64);
         let waiting = uuid::Uuid::new_v4().to_string();
         let now_ms = crate::clock::clock_ms();
         store

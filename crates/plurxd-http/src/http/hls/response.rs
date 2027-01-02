@@ -192,8 +192,18 @@ pub(super) fn response_publication_rejection(
             "the stream changed state while the response was prepared; retry shortly",
         ),
         crate::transcode::MediaResponsePublicationRejection::ProducerEnded(reason) => {
+            // The answer may withhold the reason, and nothing else logs it.
+            tracing::warn!(
+                target: "plurxd::http::hls",
+                code = "producer_ended",
+                "media response refused: {reason}"
+            );
             let error = PlaylistError::ProducerEnded(reason);
-            ApiError::typed(StatusCode::BAD_GATEWAY, error.code(), error.message())
+            ApiError::typed(
+                StatusCode::BAD_GATEWAY,
+                error.code(),
+                super::playlist::public_playlist_message(&error),
+            )
         }
         crate::transcode::MediaResponsePublicationRejection::AuthorityLost { .. } => {
             serving_fenced_error()

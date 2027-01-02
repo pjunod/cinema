@@ -22,7 +22,7 @@ pub async fn segment(
     )
     .await?
     {
-        return Ok(response);
+        return Ok(slow_delivery::mark(response, &session, &seg));
     }
     segment_local_before(
         &state,
@@ -32,6 +32,7 @@ pub async fn segment(
         request_deadline,
     )
     .await
+    .map(|response| slow_delivery::mark(response, &session, &seg))
 }
 
 /// Independently versioned family metadata; legacy start/control JSON is unchanged.
@@ -257,6 +258,7 @@ pub async fn child_segment(
     }
     let deadline = segment_request_deadline();
     let headers = RelayHeaders::from_http(&headers);
+    let name = format!("{}/{}/{}", child.role, child.kind, child.object);
     if let Some(response) = relay_if_remote(
         &state,
         &session,
@@ -268,9 +270,11 @@ pub async fn child_segment(
     )
     .await?
     {
-        return Ok(response);
+        return Ok(slow_delivery::mark(response, &session, &name));
     }
-    child_segment_local_before(&state, &session, &child, &headers, deadline).await
+    child_segment_local_before(&state, &session, &child, &headers, deadline)
+        .await
+        .map(|response| slow_delivery::mark(response, &session, &name))
 }
 
 pub(super) async fn child_segment_local_before(
@@ -598,8 +602,19 @@ fn rolling_delivery_recipe(recipe_json: &str) -> bool {
     )
 }
 
+/// The sentences a client reads when a failure's own words name the server's
+/// files. The log line beside each keeps the words.
+pub(super) const PRODUCER_FAILED_WITHHELD: &str = "the server could not produce this stream";
+const PUBLICATION_FAILED_WITHHELD: &str = "the server could not store part of this stream";
+const CAPACITY_WITHHELD: &str = "the server is waiting to produce this stream";
+
 /// Map a VOD serving refusal to its typed response (plan §2.3).
+///
+/// A producer's cause crosses many layers as plain text: a media tool's log, or
+/// an operating system error with the file it stopped on. It is logged whole
+/// and answered through [`super::create::public_failure_text`].
 pub(super) fn vod_error(session: &str, err: crate::vodserve::VodError) -> ApiError {
+    use super::create::public_failure_text;
     use crate::vodserve::VodError;
     let log = |code: &str, message: &str| {
         tracing::warn!(
@@ -650,7 +665,11 @@ pub(super) fn vod_error(session: &str, err: crate::vodserve::VodError) -> ApiErr
         }
         VodError::ProducerFailed(reason) => {
             log("producer_failed", &reason);
-            ApiError::typed(StatusCode::BAD_GATEWAY, "producer_failed", &reason)
+            ApiError::typed(
+                StatusCode::BAD_GATEWAY,
+                "producer_failed",
+                public_failure_text(&reason, PRODUCER_FAILED_WITHHELD),
+            )
         }
         // The deadline expired while the encoder pool refused the permit: no
         // producer ran, so this is a "not yet", not a 502. On the wire it is
@@ -665,6 +684,7 @@ pub(super) fn vod_error(session: &str, err: crate::vodserve::VodError) -> ApiErr
             retry_after,
         } => {
             log("transcode_capacity_pending", &reason);
+            let reason = public_failure_text(&reason, CAPACITY_WITHHELD);
             ApiError::typed_detail(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "segment_pending",
@@ -677,12 +697,22 @@ pub(super) fn vod_error(session: &str, err: crate::vodserve::VodError) -> ApiErr
             ApiError::typed(
                 StatusCode::BAD_GATEWAY,
                 "segment_publication_failed",
-                &reason,
+                public_failure_text(&reason, PUBLICATION_FAILED_WITHHELD),
             )
         }
         VodError::FiniteMaterialization(failure) => {
             log(failure.diagnostic_code(), failure.message());
-            ApiError::FiniteMaterialization(failure)
+            // Its body is already serialized with the whole message, so one
+            // that may not be read is answered with a body of its own.
+            match public_finite_failure(
+                failure.status(),
+                failure.code(),
+                failure.diagnostic_code(),
+                failure.message(),
+            ) {
+                Some(answer) => answer,
+                None => ApiError::FiniteMaterialization(failure),
+            }
         }
         VodError::Gone(cause) => {
             log("media_session_ended", &format!("{cause:?}"));
@@ -694,6 +724,35 @@ pub(super) fn vod_error(session: &str, err: crate::vodserve::VodError) -> ApiErr
         }
         VodError::Io(error) => ApiError::Internal(error.to_string()),
     }
+}
+
+/// The answer for a finite failure whose `message` a client may not read whole,
+/// with the fields its own body carries, or `None` when that body can be sent.
+pub(super) fn public_finite_failure(
+    status: StatusCode,
+    code: &'static str,
+    diagnostic_code: &'static str,
+    message: &str,
+) -> Option<ApiError> {
+    let withheld = match diagnostic_code {
+        "transcode_capacity_pending" => CAPACITY_WITHHELD,
+        "segment_publication_failed" => PUBLICATION_FAILED_WITHHELD,
+        _ => PRODUCER_FAILED_WITHHELD,
+    };
+    let shown = super::create::public_failure_text(message, withheld);
+    if shown == message {
+        return None;
+    }
+    Some(if diagnostic_code == code {
+        ApiError::typed(status, code, shown)
+    } else {
+        ApiError::typed_detail(
+            status,
+            code,
+            format!("{shown}; retry shortly"),
+            serde_json::json!({ "cause": diagnostic_code }),
+        )
+    })
 }
 
 async fn resolved_vod_segment_response(
@@ -1141,6 +1200,12 @@ async fn vod_segment_response_before(
     ));
     let body = resident_local_body(receiver, terminal, body_deadline);
     let mut response = Response::new(body);
+    slow_delivery::note_playing_time(
+        &mut response,
+        observed_media_duration_ms.map(u64::from),
+        len,
+        ready.len,
+    );
     *response.status_mut() = status;
     let headers_mut = response.headers_mut();
     headers_mut.insert(header::CONTENT_TYPE, content_type.parse().expect("mime"));
@@ -1663,6 +1728,7 @@ async fn segment_local_answer(
     let mut authorization = authorization;
     authorization.pin_scratch_object(total_len);
     let mut delivery = opened.delivery;
+    let segment_duration_ms = delivery.segment_duration_ms();
     delivery.expect_at_most(opened_len);
     let body_deadline = tokio::time::Instant::from_std(body_deadline_std);
     let (sender, receiver) = tokio::sync::mpsc::channel(LOCAL_MEDIA_BODY_CHANNEL_CAPACITY);
@@ -1753,6 +1819,15 @@ async fn segment_local_answer(
         // reading it into memory before the first byte goes out is an
         // allocation and a copy per request for data on its way to a socket.
         .body(resident_local_body(receiver, terminal, body_deadline))
+        .map(|mut response| {
+            slow_delivery::note_playing_time(
+                &mut response,
+                segment_duration_ms,
+                opened_len,
+                total_len,
+            );
+            response
+        })
         .map_err(|error| ApiError::Internal(error.to_string()))
 }
 

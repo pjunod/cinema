@@ -437,6 +437,65 @@ async fn dormant_purge_point_precedes_producer_termination() {
     );
 }
 
+/// A producer that cannot retire must not hold shutdown past its deadline,
+/// and its settlement keeps running after shutdown has given up on it.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_shutdown_purge_keeps_its_deadline_while_a_producer_cannot_retire() {
+    let base = crate::test_tempdir().expect("base");
+    let serve = bare_serve(base.path());
+    let rendition = synthetic_rendition(base.path()).await;
+    let child = tokio::process::Command::new("sleep")
+        .arg("60")
+        .kill_on_drop(true)
+        .spawn()
+        .expect("fake dormant producer");
+    rendition.slot.attach_owned(child, 0, None).await;
+    *rendition.dormant_since.lock().expect("dormant lock") =
+        Some(Instant::now() - Duration::from_secs(1));
+    serve
+        .shared
+        .renditions
+        .lock()
+        .await
+        .insert(rendition.key.clone(), Arc::clone(&rendition));
+
+    let pause = serve
+        .shared
+        .test_hooks()
+        .dormant_purge
+        .arm("vod shutdown purge removed");
+    let purge = tokio::spawn({
+        let shared = Arc::clone(&serve.shared);
+        async move {
+            shared
+                .purge_ordinary_renditions(Instant::now() + Duration::from_secs(1))
+                .await
+        }
+    });
+    let held = pause.reached().await;
+    let stopped = tokio::time::timeout(Duration::from_secs(10), purge)
+        .await
+        .expect("the purge ends at its own deadline")
+        .expect("purge task");
+    assert_eq!(
+        stopped,
+        Err("ordinary rendition shutdown deadline elapsed".to_owned())
+    );
+    assert!(
+        matches!(rendition.slot.belief().await, Producer::Running { .. }),
+        "the producer was still waiting to retire at the deadline"
+    );
+    held.release();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !matches!(rendition.slot.belief().await, Producer::Absent { .. }) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the settlement the deadline left behind still ends the producer");
+}
+
 #[tokio::test]
 async fn cancelled_dormant_purge_keeps_key_and_accounting_owned_until_settlement() {
     let base = crate::test_tempdir().expect("base");

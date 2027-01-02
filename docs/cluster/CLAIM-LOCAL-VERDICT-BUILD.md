@@ -92,7 +92,8 @@ unconditional demand-reset update and a bind insert
    copied `subtitle_extract` block and nothing else.
 2. **The verdict is a local read that names the failing group.** One SELECT
    over the job row returning the first group that fails, as a fixed reason:
-   `state` · `kind_demand` · `foreground_window` · `source_holders` ·
+   `state` · `kind_demand` · `foreground_window` · `same_file` (another
+   process runs an index build of the same bytes) · `source_holders` ·
    `maintenance_reader` · `turn` ([reader turns](../server/READER-TURNS-BUILD.md),
    added later) (lapsed foreground custody fails the foreground
    group; it has no predicate of its own), with whether `kind_demand` holds. It runs at the top of `claim_job`,

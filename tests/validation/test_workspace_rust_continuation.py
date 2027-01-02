@@ -108,7 +108,7 @@ test deliberately_skipped ... ignored
                         current.replace('RUST_TEST_THREADS: "2"','RUST_TEST_THREADS: "4"'),
                         current.replace('      RUST_MIN_STACK: "8388608"\n', ''),
                         current.replace('RUST_MIN_STACK: "8388608"', 'RUST_MIN_STACK: "16777216"'),
-                        current.replace('--memory 16g', '--memory 17g'),
+                        current.replace('--memory 14g', '--memory 15g'),
                         current.replace('--cpus 4', '--cpus 5')):
             with self.assertRaises(receipts.ReceiptError):
                 proof.check_workflow_environment(changed,proof.CURRENT_JOB)
@@ -469,10 +469,10 @@ test deliberately_skipped ... ignored
         raw = mirror_guard.read_file('.forgejo/workflows/ci.yml', binary=True)
         proof.selected_preflight_projection(raw)
         before, coverage = raw.split(b'\n  rust_coverage:\n', 1)
-        action = b'https://github.com/dtolnay/rust-toolchain@'
+        action = b'uses: ./.github/actions/rust-toolchain\n'
         setup = coverage.split(b'      - id: cargo-cache', 1)[0]
         self.assertEqual(setup.count(action), 1)
-        changed = coverage.replace(action, action + b'0', 1)
+        changed = coverage.replace(action, action + b'        with:\n          components: llvm-tools-preview\n', 1)
         # A coverage run never supplies native passes (authenticate_native_inputs).
         self.assert_independent_change(raw, before + b'\n  rust_coverage:\n' + changed)
 

@@ -130,6 +130,7 @@ mod sharing_start_decode;
 #[cfg(test)]
 pub(crate) use sharing_start_decode::decode_source_start_response;
 pub(crate) use sharing_start_decode::validate_source_start_request;
+mod slow_delivery;
 pub(crate) mod stream;
 pub(crate) mod subtitle_downloads;
 mod subtitle_models;
@@ -148,7 +149,7 @@ pub(crate) mod users;
 mod watch;
 pub(crate) mod web;
 
-use axum::extract::State;
+use axum::extract::{ConnectInfo, State};
 use axum::extract::{DefaultBodyLimit, MatchedPath};
 use axum::http::{header, HeaderValue, Method, Request, StatusCode, Uri};
 use axum::middleware::Next;
@@ -1364,6 +1365,8 @@ struct MeasuredBody {
     /// The HLS object class this response serves, when it serves one; its
     /// delivered bytes are also credited there.
     hls_object: Option<usize>,
+    /// Set when this body is a video piece on its way to a device.
+    piece: Option<slow_delivery::DeliveryWatch>,
 }
 
 impl MeasuredBody {
@@ -1382,11 +1385,17 @@ impl MeasuredBody {
             delivered: 0,
             recorded: false,
             hls_object: None,
+            piece: None,
         }
     }
 
     fn with_hls_object(mut self, hls_object: Option<usize>) -> Self {
         self.hls_object = hls_object;
+        self
+    }
+
+    fn with_piece(mut self, piece: Option<slow_delivery::DeliveryWatch>) -> Self {
+        self.piece = piece;
         self
     }
 
@@ -1409,6 +1418,9 @@ impl MeasuredBody {
         if let Some(object) = self.hls_object {
             HLS_REQUEST_METRICS.record_bytes(object, self.delivered);
         }
+        if let Some(piece) = self.piece.take() {
+            piece.finish(self.delivered, self.declared, complete);
+        }
     }
 }
 
@@ -1424,6 +1436,13 @@ impl http_body::Body for MeasuredBody {
 
         let this = self.get_mut();
         let polled = std::pin::Pin::new(&mut this.inner).poll_frame(cx);
+        if let Some(piece) = &mut this.piece {
+            if polled.is_pending() {
+                piece.source_pending();
+            } else {
+                piece.source_ready();
+            }
+        }
         match &polled {
             Poll::Ready(Some(Ok(frame))) => {
                 if let Some(data) = frame.data_ref() {
@@ -1495,7 +1514,21 @@ fn declared_body_length(
 /// fenced node or a node in maintenance are counted. A refusal is a request,
 /// and a node refusing everything with an uncounted 503 is exactly the failure
 /// this family exists to show.
-async fn http_request_metrics(request: Request<axum::body::Body>, next: Next) -> Response {
+async fn http_request_metrics(
+    State(state): State<AppState>,
+    mut request: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    let peer = request
+        .extensions()
+        .get::<ConnectInfo<std::net::SocketAddr>>()
+        .map(|ConnectInfo(peer)| *peer);
+    let device = slow_delivery::Device {
+        address: auth::client_ip(request.headers(), peer, &state.trusted_proxies),
+        peer: peer.map(|peer| peer.ip()),
+        link: request.extensions().get().cloned(),
+    };
+    request.extensions_mut().insert(device);
     measure_http_request(&HTTP_REQUEST_METRICS, &ACCESS_LINES, request, next).await
 }
 
@@ -1530,8 +1563,9 @@ async fn measure_http_request(
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default()
         .to_owned();
+    let device = request.extensions().get::<slow_delivery::Device>().cloned();
     let started_at = Instant::now();
-    let response = next.run(request).await;
+    let mut response = next.run(request).await;
     let status = response.status();
     metrics.record_request(group, method, http_status_class_index(status));
     if let Some(object) = hls_object {
@@ -1559,9 +1593,12 @@ async fn measure_http_request(
         }
     }
     let declared = declared_body_length(head_request, status, &response);
+    let piece = slow_delivery::DeliveryWatch::begin(&mut response, device);
     response.map(|body| {
         axum::body::Body::new(
-            MeasuredBody::new(metrics, group, body, declared).with_hls_object(hls_object),
+            MeasuredBody::new(metrics, group, body, declared)
+                .with_hls_object(hls_object)
+                .with_piece(piece),
         )
     })
 }
@@ -2955,7 +2992,10 @@ pub fn router(state: AppState) -> Router {
         .layer(axum::middleware::from_fn(
             crate::cluster::calls::auth_refusal_response,
         ))
-        .layer(axum::middleware::from_fn(http_request_metrics))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            http_request_metrics,
+        ))
         // Outermost: every layer inside reads the id back out of the request
         // headers, so this one has to have written it first.
         .layer(axum::middleware::from_fn(http_request_id))

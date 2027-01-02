@@ -55,6 +55,7 @@ class AudioSinkPolicyTest {
         routeRetryUsed: Boolean = false,
         transcodeUsed: Boolean = false,
         untunneled: Boolean = false,
+        bitstreamRefused: () -> Boolean = { false },
     ): AudioSinkRecovery = audioSinkAction(
         failure = failure,
         outputDevicePresent = present,
@@ -62,7 +63,33 @@ class AudioSinkPolicyTest {
         sinkRetryUsed = routeRetryUsed,
         transcodeRescueAlreadyUsed = transcodeUsed,
         untunneledRetryAvailable = untunneled,
+        bitstreamRefused = bitstreamRefused,
     )
+
+    @Test
+    fun aRefusedBitstreamCostsTheSoundFormatAndNotThePicture() {
+        for (failure in listOf(AudioSinkFailure.InitFailed, AudioSinkFailure.WriteFailed)) {
+            assertEquals(AudioSinkRecovery.ConvertSound, action(failure, bitstreamRefused = { true }))
+            // Also after the rescue: a transcode can carry the same bitstream.
+            assertEquals(AudioSinkRecovery.ConvertSound,
+                action(failure, transcodeUsed = true, bitstreamRefused = { true }))
+        }
+        assertEquals(AudioSinkRecovery.TranscodeRescue,
+            action(AudioSinkFailure.OffloadInitFailed, bitstreamRefused = { true }))
+    }
+
+    @Test
+    fun aRefusalIsRecordedOnlyWhenItDecidesTheRecovery() {
+        // Tunnelling, a changed route and a missing output explain the failure
+        // first; none of them says the output refuses the format.
+        val unasked = { error("the format was blamed too early") }
+        assertEquals(AudioSinkRecovery.UntunneledRetry,
+            action(AudioSinkFailure.InitFailed, untunneled = true, bitstreamRefused = unasked))
+        assertEquals(AudioSinkRecovery.ReSnapshotAndRetry,
+            action(AudioSinkFailure.InitFailed, changed = true, bitstreamRefused = unasked))
+        assertEquals(AudioSinkRecovery.FailDisconnected,
+            action(AudioSinkFailure.WriteFailed, present = false, bitstreamRefused = unasked))
+    }
 
     @Test
     fun aTunnelledSinkFailureIsRetriedUntunnelledBeforeAnyTranscode() {

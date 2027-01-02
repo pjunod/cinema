@@ -36,6 +36,10 @@ restorations the Apple TV journeys check.
 
 ### 2.1 Picture sizes
 
+On iPhone and iPad under Encore these sizes are gone: the guide's own bar
+expands the guide instead. See
+[ENCORE-DESIGN-CONTRACT.md](ENCORE-DESIGN-CONTRACT.md) §5.3.1.
+
 `LiveTvPictureSize` (Small, Medium, Large) is how much of the page the picture
 takes while a channel plays. Full screen is the fourth choice: a presentation,
 not a stored size. On now and Guide each remember their own size (On now

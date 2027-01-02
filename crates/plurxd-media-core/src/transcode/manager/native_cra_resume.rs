@@ -28,13 +28,22 @@ const AUDIO_RATE: u32 = 48_000;
 const AAC_LC_INITIAL_PADDING: u32 = 1024;
 const EAC3_INITIAL_PADDING: u32 = 256;
 const AUDIO_CLOCK_FD: i32 = 8;
-const AUDIO_INPUT_CLOCK_FD: i32 = 9;
+// 9 is the object render's input.
+const AUDIO_INPUT_CLOCK_FD: i32 = 10;
 
 #[derive(Clone, Copy)]
 enum EncodedAudioClock {
     Aac,
     Eac3 { channels: u16 },
     Flac { channels: u16 },
+    Pcm { channels: u16 },
+}
+
+/// The object render a resumed opening reads its sound from.
+#[derive(Clone, Copy)]
+pub(super) struct ResumeObjectRender {
+    pub(super) audio_index: i64,
+    pub(super) start_seconds: f64,
 }
 
 impl EncodedAudioClock {
@@ -44,6 +53,8 @@ impl EncodedAudioClock {
             Self::Eac3 { .. } => 1536,
             // `push_audio_delivery_args` fixes the block size.
             Self::Flac { .. } => 4096,
+            // FFmpeg's raw PCM demuxer reads 4096 samples at a time.
+            Self::Pcm { .. } => 4096,
         }
     }
 
@@ -52,7 +63,7 @@ impl EncodedAudioClock {
             Self::Aac => AAC_LC_INITIAL_PADDING,
             Self::Eac3 { .. } => EAC3_INITIAL_PADDING,
             // Lossless blocks start on their first input sample.
-            Self::Flac { .. } => 0,
+            Self::Flac { .. } | Self::Pcm { .. } => 0,
         }
     }
 
@@ -64,6 +75,9 @@ impl EncodedAudioClock {
             }
             Self::Flac { channels } => {
                 CopyTrackProjection::new_with_flac(init.clone(), channels).map(|_| ())
+            }
+            Self::Pcm { channels } => {
+                CopyTrackProjection::new_with_pcm(init.clone(), channels).map(|_| ())
             }
         }
         .map_err(|error| error.to_string())
@@ -89,6 +103,7 @@ impl TranscodeManager {
         video_index: u32,
         requested_us: u64,
         args: &[String],
+        render: Option<ResumeObjectRender>,
         deadline: Instant,
     ) -> Result<NativeCraResume, String> {
         let (mut args, audio_recipe) = preflight_args(args)?;
@@ -106,6 +121,10 @@ impl TranscodeManager {
                 ForegroundSourcePolicy::RollingOrTransfer,
             )
             .ok_or("native CRA Resume has no foreground source owner")?;
+        if render.is_some() != matches!(audio_recipe, EncodedAudioClock::Pcm { .. }) {
+            return Err("native CRA Resume object render and its arguments differ".into());
+        }
+        let runtime_cache = self.runtime_cache.clone();
         let owned_file = file.clone();
         let cleanup_permit = Arc::clone(&permit);
         let (source, capture) = wait_for_preview(deadline, Arc::clone(&permit), async move {
@@ -123,7 +142,17 @@ impl TranscodeManager {
                 permit: cleanup_permit,
             };
             let captured = match check_preview_deadline(deadline) {
-                Ok(()) => capture_opening(input.source(), &owned_file.path, &args, deadline).await,
+                Ok(()) => {
+                    capture_opening(
+                        input.source(),
+                        &owned_file.path,
+                        &args,
+                        render,
+                        &runtime_cache,
+                        deadline,
+                    )
+                    .await
+                }
                 Err(error) => Err(error),
             };
             let source_read_failed = input.source().source_read_failed();
@@ -371,6 +400,13 @@ fn preflight_args(args: &[String]) -> Result<(Vec<String>, EncodedAudioClock), S
                 .ok_or("native CRA Resume does not have a qualified FLAC channel layout")?;
             EncodedAudioClock::Flac { channels }
         }
+        Some("pcm_s24le") => {
+            let channels = option("-ac")
+                .and_then(|value| value.parse().ok())
+                .filter(|channels| *channels == 12)
+                .ok_or("native CRA Resume does not have a qualified PCM channel layout")?;
+            EncodedAudioClock::Pcm { channels }
+        }
         _ => return Err("native CRA Resume does not have a qualified audio encoder".into()),
     };
     if option("-ar") != Some("48000") {
@@ -403,9 +439,12 @@ async fn capture_opening(
     input: &SourceInput,
     path: &Path,
     args: &[String],
+    render: Option<ResumeObjectRender>,
+    runtime_cache: &Path,
     deadline: Instant,
 ) -> Result<OpeningCapture, String> {
-    input.seal_read_ceiling(MAX_SOURCE_BYTES)?;
+    // The render reads the same stretch of the source a second time.
+    input.seal_read_ceiling(MAX_SOURCE_BYTES * if render.is_some() { 2 } else { 1 })?;
     let (write, read) = crate::copyrange::pipes::output_pair()?;
     let (audio_write, audio_read) = crate::copyrange::pipes::output_pair()?;
     let (audio_input_write, audio_input_read) = crate::copyrange::pipes::output_pair()?;
@@ -419,16 +458,36 @@ async fn capture_opening(
     if Path::new(command.as_std().get_program()).is_absolute() {
         source_lifetime::configure_brokered_cwd(command.as_std_mut());
     }
-    let manifest = Descriptors::from_mappings(
+    // Dropped with this function, once the opening has ended.
+    let (render_pcm, _render) = render
+        .map(|render| {
+            input.share_with_object_render();
+            crate::object_render_stage::start(
+                crate::object_render_stage::RenderSource::Url(input.url()),
+                render.audio_index,
+                render.start_seconds,
+                0,
+                runtime_cache,
+            )
+        })
+        .transpose()?
+        .unzip();
+    let descriptors = Descriptors::from_mappings(
         &[
             (write.as_raw_fd(), 7),
             (audio_write.as_raw_fd(), AUDIO_CLOCK_FD),
             (audio_input_write.as_raw_fd(), AUDIO_INPUT_CLOCK_FD),
         ],
         None,
-    )
-    .prepare(&mut command, ChildStdios::CAPTURED)
-    .map_err(|error| error.to_string())?;
+    );
+    let descriptors = match &render_pcm {
+        Some(pcm) => descriptors.with_object_render_input(pcm),
+        None => descriptors,
+    };
+    let manifest = descriptors
+        .prepare(&mut command, ChildStdios::CAPTURED)
+        .map_err(|error| error.to_string())?;
+    drop(render_pcm);
     drop(write);
     drop(audio_write);
     drop(audio_input_write);
@@ -541,6 +600,9 @@ fn verify_audio_anchor(
         .find(|track| track.kind == fmp4::TrackKind::Audio && track.timescale == AUDIO_RATE)
         .and_then(|track| fragment.track(track.id))
         .ok_or("native CRA Resume has no qualified audio clock")?;
+    if let EncodedAudioClock::Pcm { channels } = recipe {
+        verify_pcm_extents(audio, channels)?;
+    }
     let audio_input_clock = std::str::from_utf8(&capture.audio_input_clock)
         .map_err(|_| "native CRA Resume audio input clock is malformed")?;
     let (origin, source_tick) = source_clock;
@@ -582,6 +644,19 @@ fn verify_audio_anchor(
         * 1_000_000;
     if audio_origin.abs_diff(i128::from(media_origin_us) * scale) > (tolerance_us * scale) as u128 {
         return Err("native CRA Resume audio and video film origins differ".into());
+    }
+    Ok(())
+}
+
+/// A PCM sample lasts exactly as long as the sound in it. One the muxer
+/// stretched back to its zero does not, and a player cannot render the gap.
+fn verify_pcm_extents(audio: &fmp4::TrackFragment, channels: u16) -> Result<(), String> {
+    let frame = u64::from(channels) * 3;
+    if audio
+        .samples()
+        .any(|sample| u64::from(sample.duration) * frame != u64::from(sample.size))
+    {
+        return Err("native CRA Resume object render was stretched".into());
     }
     Ok(())
 }
@@ -805,6 +880,52 @@ mod tests {
         }
         assert!(preflight_args(&args("2", "4096")).is_err());
         assert!(preflight_args(&args("8", "40")).is_err());
+    }
+
+    #[test]
+    fn the_object_render_is_proved_only_when_no_sample_is_stretched() {
+        let args = |channels: &str| {
+            [
+                "-c:a",
+                "pcm_s24le",
+                "-ac",
+                channels,
+                "-ar",
+                "48000",
+                "pipe:1",
+                "-frames:v",
+                "1",
+                "pipe:7",
+            ]
+            .map(str::to_owned)
+        };
+        let (_, clock) = preflight_args(&args("12")).expect("object render");
+        assert!(matches!(clock, EncodedAudioClock::Pcm { channels: 12 }));
+        assert_eq!((clock.frame_samples(), clock.padding()), (4096, 0));
+        assert!(preflight_args(&args("8")).is_err());
+
+        let track = |first: u32| fmp4::TrackFragment {
+            track_id: 2,
+            base_decode_time: 0,
+            runs: vec![fmp4::Run {
+                version: 0,
+                composition_offsets_present: false,
+                data_offset: 0,
+                data_offset_at: None,
+                samples: [first, 4096]
+                    .into_iter()
+                    .map(|duration| fmp4::Sample {
+                        duration,
+                        size: 4096 * 36,
+                        size_at: None,
+                        flags: 0,
+                        cto: 0,
+                    })
+                    .collect(),
+            }],
+        };
+        assert!(verify_pcm_extents(&track(4096), 12).is_ok());
+        assert!(verify_pcm_extents(&track(4096 + 3_984), 12).is_err());
     }
 
     #[test]

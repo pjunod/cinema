@@ -42,7 +42,7 @@ class MarqueePreferencesTest {
     }
 
     @Test fun layoutAndThemeAreIndependent() {
-        val base = ViewerPreferences(posterSize = PosterSize.Large, homeGrouping = HomeGrouping.Library)
+        val base = ViewerPreferences(posterSize = PosterSize.Large)
         val layoutOnly = base.copy(layout = ViewerLayout.Marquee)
         assertEquals(ThemeId.Classic, layoutOnly.theme)
         val themeOnly = base.copy(theme = ThemeId.Marquee)

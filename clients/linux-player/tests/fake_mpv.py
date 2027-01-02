@@ -63,6 +63,7 @@ def main():
     props = {"pause": False, "speed": 1.0, "seeking": False, "paused-for-cache": False,
              "demuxer-cache-duration": 8.0}
     loaded = {"value": False, "count": 0}
+    observed = set()
 
     def send(message):
         with lock:
@@ -74,8 +75,18 @@ def main():
     def tail():
         offset = 0
         seen_seek = None
+        seen_displays = None
         while True:
             current = state()
+            # mpv notifies an observer at once and on every change, and
+            # leaves "data" out while the property is unavailable.
+            if "display-names" in observed:
+                displays = {**current.get("props", {}), **current.get("props_by_load", {}).get(
+                    str(loaded["count"]), {})}.get("display-names")
+                if (displays,) != seen_displays:
+                    seen_displays = (displays,)
+                    send({"event": "property-change", "name": "display-names",
+                          **({} if displays is None else {"data": displays})})
             # {"seek": {"id": n, "to": seconds}}: the viewer seeks. mpv reports
             # the target as time-pos from the moment the seek is requested.
             seek = current.get("seek")
@@ -129,6 +140,8 @@ def main():
                     reply["data"] = values[command[1]]
                 else:
                     reply["error"] = "property unavailable"
+            elif name == "observe_property":
+                observed.add(command[2])
             elif name == "set_property":
                 props[command[1]] = command[2]
             elif name == "loadfile":

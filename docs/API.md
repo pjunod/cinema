@@ -711,7 +711,7 @@ its closing time are in `device_sign_in_nearby` (v177).
 | GET | `/api/v1/maintenance` | admin | This node's id, hostname and platform, and each Maintenance job's last run (`probe_retry`, `artwork_retry`, `transcode_cleanup` (this node), `scan_on_startup`, `cache_produce`): `started_at`, `finished_at` (null while running), `trigger`, `node_id`, a per-job `result` or an `error` |
 | POST | `/api/v1/maintenance/jobs/{job}/run` | admin | Run now for `probe_retry`, `artwork_retry` or `transcode_cleanup`: 202 with the started run; 409 when it is already running or this node may not take the cluster-wide lease; 404 for any other job |
 | PUT | `/api/v1/settings/transcode-capacity` | admin | Explicit Automatic/limit choices in one revision-CAS transaction; returns settings, or 409 on stale form/unavailable schema |
-| GET | `/api/v1/system` | admin | Environment diagnostics, counters and `resource_ownership` (node-local selected playback accounting, explicit Unknown peaks, startup custody and optional bounded planning-owner/cleanup counts and `copy_cleanup` holds with original reservation vectors and typed reasons; null means unavailable, an empty array means no holds observed, and restart alone grants no refund; not whole-node coverage) |
+| GET | `/api/v1/system` | admin | Environment diagnostics, counters and `resource_ownership` (node-local selected playback accounting, explicit Unknown peaks, startup custody, `producer_containment` with `available` and the startup `reason` when no cgroup root was found, and optional bounded planning-owner/cleanup counts and `copy_cleanup` holds with original reservation vectors and typed reasons; null means unavailable, an empty array means no holds observed, and restart alone grants no refund; not whole-node coverage) |
 
 | PUT | `/api/v1/system/transcoder` | admin | Saves this node's backend preference for its next restart |
 | POST | `/api/v1/system/transcoder` | admin | Starts an idle-node capability check and benchmark |
@@ -1441,6 +1441,12 @@ its own language. **Compare it as UTF-8 bytes** — that is SQLite's BINARY
 collation — and not with a locale-aware or case-insensitive compare, which
 disagrees with the server on accented and non-Latin titles.
 
+`resolution` is a size class, not a pixel count: the greatest standard height
+(2160, 1440, 1080, 720, 480, or the short edge below that) among the item's
+files. Both edges decide it, so a 3840×1600 film is `2160`. `media.height` is
+the same number. A client labels it and never needs the width; the exact raster
+is `width` and `height` on each file.
+
 `resolution` is carried by movies and home videos only, and the `resolution`
 sort ranks every other kind at -1 — the value a merging client reads from an
 absent `resolution`. That includes a root-level photo in a Home library, which
@@ -1882,6 +1888,13 @@ same form for the title's own artwork logo: a PNG with transparency, which every
 `size` keeps. The key is absent when there is none, on every other kind, and in
 every other listing.
 
+An episode has no backdrop of its own. In the rows of `GET /api/v1/hubs` and in
+`GET /api/v1/search` it may carry `show_backdrop`, a URL of the same form for
+its show's backdrop, for a page that features the episode full-width. The key
+is absent when the show has none, on every other kind, and in every other
+listing, including a search that names a tag (`tag:`); `backdrop` stays the
+item's own.
+
 `GET /api/v1/items/{id}/photo` serves the thumbnail for `?size=thumb` and the
 original bytes with range support otherwise. When enrichment has not produced
 a thumbnail yet it falls through to the original, because a real image beats a
@@ -2152,6 +2165,7 @@ verdict for the same hardware.
 | `ladder[]` | `{height, total_kbps, peak_kbps}`, top rung first, filtered to what the source can feed |
 | `prior_kbps` | Node-local sustained-throughput prior for this client/network tuple; absent while the opt-in feature is off or the tuple is cold |
 | `prefer_segmented` | A hint, not an instruction |
+| `subtitle_burn_keeps_hdr10` | Present and `true` when a subtitle burned into an HDR10 **encode** on this node keeps HDR10. It says nothing about direct play or a copied picture: a burn there is still refused. Absent means a burn costs HDR |
 | `vod_indexed` | This node has a fragment index matching the file and the copy-video identity this decision selected |
 | `audio_offset_ms` | **Always zero.** Retained for older clients |
 
@@ -2706,7 +2720,7 @@ The response carries `session_id`, `playlist_url`, `duration_ms`,
 | 503 | `transcode_height_unavailable` | this worker cannot encode the requested height now; ask for a smaller one rather than re-posting (no shipped client re-asks yet: each ends the start on the `create_capacity_terminal` surface row) |
 | 503 | `transcode_scratch_exhausted` | this start's scratch grant is larger than the configured ceiling; no retry can succeed |
 | 503 | `replacement_expired` | the replacement start spent its own deadline before provisional work finished |
-| 503 | `media_session_handoff_pending` | the predecessor owner has not finished handoff |
+| 503 | `media_session_handoff_pending` | the predecessor owner has not finished handoff; on a continuous start, `pending_session_id` names the session this request already owns: repeat the same request to receive it, or `DELETE /api/v1/hls/{session}` when giving up |
 | 503 | `media_session_superseded` / `playback_target_superseded` | the client has since settled on a later destination |
 | 503 | `media_session_overloaded` + `Retry-After` | too many session starts already active for this user; the caps free as this user's other starts activate or end |
 | 503 | `media_owner_transition` + `Retry-After` | the ingress or the chosen worker lost serving authority, a worker did not answer, or the session's durable owner could not be committed in time; re-post the same body. Every create 503 carries a code; one with no more specific cause carries this one |
@@ -3783,9 +3797,9 @@ valid URL, the only way forward is to release and start over.
 | POST | `/api/v1/rows/preview` | bearer | `{spec, limit?}` → a page and `total` before saving |
 | PATCH / DELETE | `/api/v1/rows/{id}` | bearer, editable | Edit `{title?, spec?}` or delete |
 | GET | `/api/v1/rows/{id}/items` | bearer | A row's result ("See all"): `{items, total, offset, limit}` |
-| GET | `/api/v1/home/rows` | bearer | What Home draws: `{layout:[{key, kind, row_id}], rows:{id:{title, items, total}}}`, visible entries only, empty rows left out. Built-in keys: `continue_watching`, `next_up`, `binging` (the binge plans rail, drawn from `GET /binge`), `watchlist`, `favorites`, `recently_added`, `coming_soon`, `libraries` |
-| GET / PUT / DELETE | `/api/v1/home/layout` | bearer | The reader's order with hidden entries: `{entries:[{key, hidden}], source:"user"\|"household"\|"builtin", rows, can_manage_household, is_admin}`. Each of `rows` is a saved row plus `matching` (playable titles it matches now) and `empty_tags:[{id, name, editable}]` (when `matching` is 0, the tags its rule needs that no title carries), so Customize Home can say why a row is not on Home (`POST /rows` and `PATCH /rows/{id}` answer with the same shape); PUT `{entries}`; DELETE returns to the household default |
-| PUT / DELETE | `/api/v1/home/default-layout` | admin | The household default Home order (household rows only) |
+| GET | `/api/v1/home/rows` | bearer | What Home draws ([HOME-LIBRARY-PLACEMENT.md](features/HOME-LIBRARY-PLACEMENT.md) §2): `{layout:[{key, kind, row_id, …}], shortcuts:[{key, kind, …}], rows:{id:{title, items, total}}}`, visible entries only, empty rows left out. `kind` is `builtin` (`continue_watching`, `next_up`, `binging` — the binge plans rail, drawn from `GET /binge` — `watchlist`, `favorites`, `recently_added`, `coming_soon`), `row` (`row_id`), `library` (`library_id`; drawn from `/home/previews`), `shared_library` (`import_id`, `library_id`, `source_name`; drawn from the shared catalogue) or `shortcuts` (the tiles in `shortcuts`, present only when there are any). A tile is a `library`, `shared_library`, `row` or `destination` (`dest:live_tv`, `dest:recordings`, `dest:channels`) and carries `title` and `library_kind` where this server knows them. One `{key:"libraries", kind:"builtin"}` entry precedes the first `library` row for app builds that predate per-library rows; a current client ignores it |
+| GET / PUT / DELETE | `/api/v1/home/layout` | bearer | The reader's order with hidden entries: `{entries:[{key, hidden}], shortcuts:[key], libraries:[{key, scope:"local"\|"shared", library_id, name, kind, import_id, source_name, place:"off"\|"shortcut"\|"row"}], destinations:[key], source:"user"\|"household"\|"builtin", rows, can_manage_household, is_admin}`. `entries` holds every built-in, visible row and library (`library:<id>`, `shared:<import>:<library>`); a library's `place` is `shortcut` when its key is in `shortcuts`, `row` when its entry is not hidden, else `off`. A shared library carries no `name` or `kind`. Each of `rows` is a saved row plus `matching` (playable titles it matches now) and `empty_tags:[{id, name, editable}]` (when `matching` is 0, the tags its rule needs that no title carries), so Customize Home can say why a row is not on Home (`POST /rows` and `PATCH /rows/{id}` answer with the same shape); PUT `{entries, shortcuts}` (`shortcuts` omitted keeps the ones in force; 400 for an unknown key, a row or library the caller does not have, or a library that is both a visible entry and a shortcut); DELETE returns to the household default |
+| PUT / DELETE | `/api/v1/home/default-layout` | admin | The household default Home order, library places and shortcuts (household rows only) |
 | GET / PUT | `/api/v1/users/{id}/grants` | admin | `{grants:["manage_tags"]}` |
 
 `POST …/publication` requires a `book` item and a `.epub` file, then parses

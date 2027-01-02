@@ -172,6 +172,7 @@ pub(crate) fn project_shared_decision(
     // samples, as on Shared Start.
     decision.decision.delivered_hdr10plus = None;
     decision.source.hdr10plus_authored = None;
+    decision.subtitle_burn_keeps_hdr10 = false;
     let mut payload = serde_json::to_value(decision).map_err(|_| SharingResourceUnsupported)?;
     payload["file_id"] = json!(reference.file_id);
     payload["reference"] = json!({"item":reference.item,"file_id":reference.file_id,"revision":reference.revision,"lifecycle_generation":reference.lifecycle_generation});
@@ -454,6 +455,7 @@ mod tests {
             quality_candidates: Some(vec![]),
             file_id,
             vod_indexed: true,
+            subtitle_burn_keeps_hdr10: false,
             sent_stream: super::super::stream::direct_sent_stream(file_id, &delivery),
             decision: Decision {
                 method,

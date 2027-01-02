@@ -31,7 +31,13 @@ use crate::domain::{
     ProbeResult, RecentItem, WatchRollup, WatchState,
 };
 use crate::error::StoreError;
+use crate::mediafacts::{best_file_order_sql, standard_height_sql};
 use crate::mediafacts::{FactsRow, MediaFacts};
+
+// Named so each statement below stays one literal, which the placeholder census
+// (`placeholder_census.rs`) judges whole; `concat!` would hide it in pieces.
+const STANDARD_HEIGHT: &str = standard_height_sql!("");
+const BEST_FILE_ORDER: &str = best_file_order_sql!();
 
 const ITEM_COLS: &str = "id, library_id, kind, parent_id, title, sort_title, year, overview, \
      tmdb_id, imdb_id, season_number, episode_number, air_date, runtime_ms, \
@@ -417,6 +423,7 @@ struct RecentItemRow {
     item: ItemRow,
     show_title: Option<String>,
     season_poster: Option<String>,
+    show_backdrop: Option<String>,
 }
 
 struct HomePreviewRow {
@@ -439,6 +446,7 @@ impl From<&mut Row<'_>> for RecentItemRow {
             item: ItemRow::from(&mut *row),
             show_title: row.get("rail_show_title"),
             season_poster: row.get("rail_season_poster"),
+            show_backdrop: row.get("rail_show_backdrop"),
         }
     }
 }
@@ -467,6 +475,7 @@ impl TryFrom<RecentItemRow> for RecentItem {
             item: row.item.try_into()?,
             show_title: row.show_title,
             season_poster: row.season_poster,
+            show_backdrop: row.show_backdrop,
         })
     }
 }
@@ -919,6 +928,7 @@ struct InProgressRow {
     item: ItemRow,
     show_title: Option<String>,
     season_poster: Option<String>,
+    show_backdrop: Option<String>,
     state: WatchRow,
 }
 
@@ -928,6 +938,7 @@ impl From<&mut Row<'_>> for InProgressRow {
             item: ItemRow::from(&mut *row),
             show_title: row.get("rail_show_title"),
             season_poster: row.get("rail_season_poster"),
+            show_backdrop: row.get("rail_show_backdrop"),
             state: WatchRow {
                 position_ms: row.get("watch_position_ms"),
                 duration_ms: row.get("watch_duration_ms"),
@@ -946,6 +957,7 @@ impl TryFrom<InProgressRow> for InProgressItem {
             item: row.item.try_into()?,
             show_title: row.show_title,
             season_poster: row.season_poster,
+            show_backdrop: row.show_backdrop,
             state: row.state.into(),
         })
     }
@@ -1508,7 +1520,7 @@ impl HiqliteAuthStore {
                     "local_files_for_item",
                     format!(
                         "SELECT {FILE_COLS} FROM files WHERE item_id = $1 \
-                         ORDER BY height DESC, bitrate DESC, path"
+                         ORDER BY {BEST_FILE_ORDER}"
                     ),
                     params!(item_id),
                 )
@@ -1552,9 +1564,11 @@ impl HiqliteAuthStore {
             .client()
             .query_map::<ItemValueRow, _>(
                 "local_item_max_heights",
-                "SELECT item_id, MAX(height) AS value FROM files \
-                 WHERE height IS NOT NULL \
-                   AND item_id IN (SELECT value FROM json_each($1)) GROUP BY item_id",
+                format!(
+                    "SELECT item_id, MAX({STANDARD_HEIGHT}) AS value FROM files \
+                     WHERE height > 0 \
+                       AND item_id IN (SELECT value FROM json_each($1)) GROUP BY item_id"
+                ),
                 params!(ids),
             )
             .await
@@ -1574,19 +1588,23 @@ impl HiqliteAuthStore {
         let ids = ids_json(ids)?;
         Ok(self
             .client()
-            .query_map::<FactsSqlRow, _>("local_item_media_facts", 
-                "WITH ranked AS ( \
+            .query_map::<FactsSqlRow, _>(
+                "local_item_media_facts",
+                format!(
+                    "WITH ranked AS ( \
                          SELECT item_id, \
                                 COUNT(*) OVER (PARTITION BY item_id) AS files, \
                                 SUM(size) OVER (PARTITION BY item_id) AS bytes, \
                                 ROW_NUMBER() OVER (PARTITION BY item_id \
-                                    ORDER BY COALESCE(height, 0) DESC, \
-                                             COALESCE(bitrate, 0) DESC, size DESC, id ASC) AS pick, \
-                                container, video_codec, height, hdr, hdr_format, audio_streams \
+                                    ORDER BY {BEST_FILE_ORDER}) AS pick, \
+                                container, video_codec, {STANDARD_HEIGHT} AS standard_height, \
+                                hdr, hdr_format, audio_streams \
                          FROM files WHERE item_id IN (SELECT value FROM json_each($1)) \
                      ) \
-                     SELECT item_id, files, bytes, container, video_codec, height, hdr, \
-                            hdr_format, audio_streams FROM ranked WHERE pick = 1",
+                     SELECT item_id, files, bytes, container, video_codec, \
+                            standard_height AS height, hdr, \
+                            hdr_format, audio_streams FROM ranked WHERE pick = 1"
+                ),
                 params!(ids),
             )
             .await
@@ -3002,7 +3020,8 @@ impl MediaStore for HiqliteAuthStore {
         // table instead would hide it from both branches.
         let sql = format!(
             "WITH hits AS MATERIALIZED (SELECT rowid,rank AS score FROM items_fts WHERE items_fts MATCH $1 AND NOT EXISTS (SELECT 1 FROM classification_fts c WHERE c.rowid = items_fts.rowid) UNION ALL SELECT rowid,rank AS score FROM classification_fts WHERE classification_fts MATCH $1) SELECT {i}, show.title AS rail_show_title, \
-                    season.poster_path AS rail_season_poster \
+                    season.poster_path AS rail_season_poster, \
+                    show.backdrop_path AS rail_show_backdrop \
              FROM (SELECT rowid,min(score) AS score FROM hits GROUP BY rowid) f JOIN items i ON i.id = f.rowid \
              LEFT JOIN items season ON season.id = i.parent_id AND i.kind = 'episode' \
              LEFT JOIN items show ON show.id = season.parent_id \
@@ -3857,7 +3876,7 @@ impl MediaStore for HiqliteAuthStore {
     async fn files_for_item(&self, item_id: i64) -> Result<Vec<MediaFile>, StoreError> {
         let sql = format!(
             "SELECT {FILE_COLS} FROM files WHERE item_id = $1 \
-             ORDER BY height DESC, bitrate DESC, path"
+             ORDER BY {BEST_FILE_ORDER}"
         );
         trace_statement("files_for_item", &sql);
         files(
@@ -3897,9 +3916,11 @@ impl MediaStore for HiqliteAuthStore {
             .client()
             .query_consistent_map::<ItemValueRow, _>(
                 "item_max_heights",
-                "SELECT item_id, MAX(height) AS value FROM files \
-                 WHERE height IS NOT NULL \
-                   AND item_id IN (SELECT value FROM json_each($1)) GROUP BY item_id",
+                format!(
+                    "SELECT item_id, MAX({STANDARD_HEIGHT}) AS value FROM files \
+                     WHERE height > 0 \
+                       AND item_id IN (SELECT value FROM json_each($1)) GROUP BY item_id"
+                ),
                 params!(ids),
             )
             .await
@@ -3914,22 +3935,25 @@ impl MediaStore for HiqliteAuthStore {
             return Ok(HashMap::new());
         }
         let ids = ids_json(ids)?;
-        const FACTS_SQL: &str = "WITH ranked AS ( \
+        let facts_sql = format!(
+            "WITH ranked AS ( \
                          SELECT item_id, \
                                 COUNT(*) OVER (PARTITION BY item_id) AS files, \
                                 SUM(size) OVER (PARTITION BY item_id) AS bytes, \
                                 ROW_NUMBER() OVER (PARTITION BY item_id \
-                                    ORDER BY COALESCE(height, 0) DESC, \
-                                             COALESCE(bitrate, 0) DESC, size DESC, id ASC) AS pick, \
-                                container, video_codec, height, hdr, hdr_format, audio_streams \
+                                    ORDER BY {BEST_FILE_ORDER}) AS pick, \
+                                container, video_codec, {STANDARD_HEIGHT} AS standard_height, \
+                                hdr, hdr_format, audio_streams \
                          FROM files WHERE item_id IN (SELECT value FROM json_each($1)) \
                      ) \
-                     SELECT item_id, files, bytes, container, video_codec, height, hdr, \
-                            hdr_format, audio_streams FROM ranked WHERE pick = 1";
-        trace_statement("item_media_facts", FACTS_SQL);
+                     SELECT item_id, files, bytes, container, video_codec, \
+                            standard_height AS height, hdr, \
+                            hdr_format, audio_streams FROM ranked WHERE pick = 1"
+        );
+        trace_statement("item_media_facts", &facts_sql);
         Ok(self
             .client()
-            .query_consistent_map::<FactsSqlRow, _>("item_media_facts", FACTS_SQL, params!(ids))
+            .query_consistent_map::<FactsSqlRow, _>("item_media_facts", facts_sql, params!(ids))
             .await
             .map_err(database_error)?
             .into_iter()
@@ -6309,6 +6333,7 @@ impl HiqliteAuthStore {
         let sql = format!(
             "SELECT {i}, show.title AS rail_show_title, \
                     season.poster_path AS rail_season_poster, \
+                    show.backdrop_path AS rail_show_backdrop, \
                     w.position_ms AS watch_position_ms, \
                     w.duration_ms AS watch_duration_ms, \
                     w.watched AS watch_watched, w.updated_at AS watch_updated_at \

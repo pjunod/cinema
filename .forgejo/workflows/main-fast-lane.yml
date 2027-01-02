@@ -180,11 +180,11 @@ jobs:
     # Kani's goto-cc preprocesses its C library with gcc. The pinned CI image
     # carries gcc 12, Python 3.12.15 and rustc 1.97.1, so the proof no longer
     # depends on what each heavy host happens to have installed (run 9326 on
-    # lab1: `execvp gcc failed`). The container carries the 4-CPU / 16 GiB
-    # box that the first step verifies.
+    # lab1: `execvp gcc failed`). The container carries the 4-CPU / 4 GiB
+    # box that the first step verifies; 26 proofs used at most 2.0 GiB, guest included.
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:0bceeb18293884dc3dd0fb4a8b1516d8083f69bdde97f7ad779c81d2945b34bc
-      options: --memory 16g --memory-swap 16g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096
+      options: --memory 4g --memory-swap 4g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
@@ -211,7 +211,7 @@ jobs:
           case "$relative" in /*) ;; *) exit 1 ;; esac
           case "/$relative/" in */../*|*/./*) exit 1 ;; esac
           cgroup_root="$cgroup_mount$relative"
-          for limit in memory.max=17179869184 memory.swap.max=0 'cpu.max=400000 100000' cpuset.cpus.effective=0-3 pids.max=4096; do
+          for limit in memory.max=4294967296 memory.swap.max=0 'cpu.max=400000 100000' cpuset.cpus.effective=0-3 pids.max=4096; do
             name=${limit%%=*}
             expected=${limit#*=}
             actual="$(cat "$cgroup_root/$name")"
@@ -500,7 +500,7 @@ jobs:
     # A one-job CI Fleet VM of the heavy label class, in the pinned rust-gate
     # image: no per-run apt or toolchain downloads. The container's limits are
     # the job's bound; the first step verifies them and CARGO_BUILD_JOBS is
-    # derived from them: two jobs in this 16 GiB, in a VM of 18. The idle
+    # derived from them: two jobs in this 14 GiB, in a VM of 16. The idle
     # high-CPU general runners are not used: a
     # 2026-11-12 probe there (media1) got memory.max but no cpu.max,
     # pids.max or swap limit from these options, so a voter would carry an
@@ -508,7 +508,7 @@ jobs:
     runs-on: [ci-fleet-plurx-heavy-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-rust-gate@sha256:6c84c1b2165eeefc84dd3b69414db6f04a0f3c59ab578943c26dc64364471bbb
-      options: --memory 16g --memory-swap 16g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096
+      options: --memory 14g --memory-swap 14g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
@@ -535,7 +535,7 @@ jobs:
           case "$relative" in /*) ;; *) exit 1 ;; esac
           case "/$relative/" in */../*|*/./*) exit 1 ;; esac
           cgroup_root="$cgroup_mount$relative"
-          for limit in memory.max=17179869184 memory.swap.max=0 'cpu.max=400000 100000' cpuset.cpus.effective=0-3 pids.max=4096; do
+          for limit in memory.max=15032385536 memory.swap.max=0 'cpu.max=400000 100000' cpuset.cpus.effective=0-3 pids.max=4096; do
             name=${limit%%=*}
             expected=${limit#*=}
             actual="$(cat "$cgroup_root/$name")"
@@ -577,11 +577,10 @@ jobs:
         # only without their `cluster` and `hiqlite-store` features
         # (`cfg(not(feature = ..))`); the workspace pass turns those features on
         # for every crate and never sees that code.
+        # Neither sees non-Linux code. The gate's scripts/check-macos-cross, run
+        # beside the first pass, is the only thing on a pull request that
+        # compiles plurxd for macOS (docs/ci/MACOS-CROSS-CHECK.md).
         run: make fast-rust-gate
-      # Clippy above never sees non-Linux code. This is the only thing on a
-      # pull request that compiles plurxd for macOS (docs/ci/MACOS-CROSS-CHECK.md).
-      - name: Type-check the macOS release binaries
-        run: scripts/check-macos-cross
       # A pass is a function of the gate's inputs, so a later run on the same
       # inputs reuses it (docs/ci/RUST-GATE-IMAGE.md, "Reusing a pass").
       # Losing a receipt costs one repeated gate, never this verdict.

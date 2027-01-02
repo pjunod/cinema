@@ -9,8 +9,8 @@ use super::recovery_guard_fixture::{
 };
 use super::*;
 
-/// The real node pools with a software budget of `threads`.
-pub(super) async fn test_capacity(threads: usize) -> crate::transcode::TranscodeManager {
+/// A new Store whose node has a software budget of `threads`.
+pub(super) async fn migrated_store(threads: usize) -> Arc<dyn plurx_core::store::Store> {
     let store: Arc<dyn plurx_core::store::Store> =
         Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
     store
@@ -20,12 +20,24 @@ pub(super) async fn test_capacity(threads: usize) -> crate::transcode::Transcode
         )
         .await
         .expect("software budget");
+    store
+}
+
+/// The real node pools over `store`.
+pub(super) fn capacity_over(
+    store: Arc<dyn plurx_core::store::Store>,
+) -> crate::transcode::TranscodeManager {
     crate::transcode::TranscodeManager::new(
         store,
         std::env::temp_dir().join("plurx-dv-disk-capacity-unused"),
         plurx_core::transcode::EncoderCaps::default(),
         plurx_core::transcode::Pipeline::Cpu,
     )
+}
+
+/// The real node pools with a software budget of `threads`.
+pub(super) async fn test_capacity(threads: usize) -> crate::transcode::TranscodeManager {
+    capacity_over(migrated_store(threads).await)
 }
 
 #[cfg(unix)]

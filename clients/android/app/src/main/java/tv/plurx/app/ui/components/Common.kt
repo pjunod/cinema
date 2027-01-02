@@ -342,9 +342,12 @@ fun MediaRow(
     markShared: Boolean = false,
     /** As [PosterCard]'s. */
     remoteName: (Item) -> String? = { null },
+    /** Words beside the title, such as whose library the row is. */
+    note: String? = null,
     onOpen: (Item) -> Unit,
 ) = MediaCardRow(
     title = title,
+    note = note,
     cards = items,
     item = shown,
     key = { it.id.toString() },
@@ -398,6 +401,7 @@ internal fun <T> MediaCardRow(
     enterKey: String? = null,
     markShared: Boolean = false,
     remoteName: (T) -> String? = { null },
+    note: String? = null,
     onOpen: (T) -> Unit,
 ) {
     if (cards.isEmpty()) return
@@ -422,8 +426,11 @@ internal fun <T> MediaCardRow(
             else Modifier.fillMaxWidth().padding(start = side, end = side - 8.dp, bottom = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            if (touch) EncoreHeading(title, Modifier.weight(1f))
-            else Text(title, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+            androidx.compose.foundation.layout.Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                if (touch) EncoreHeading(title, Modifier.weight(1f, fill = false))
+                else Text(title, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f, fill = false))
+                if (note != null) Text(note, color = Muted, style = MaterialTheme.typography.labelMedium, maxLines = 1, modifier = Modifier.padding(start = 10.dp))
+            }
             if (onViewAll != null) {
                 Text(
                     "View all",
@@ -528,7 +535,7 @@ internal fun <T> MediaCardRow(
 
 /** Makes [last] this card while it was the row's last with focus, until it scrolls out of the row. */
 @Composable
-private fun heldAsLast(last: MutableState<FocusRequester?>, first: Boolean): Modifier {
+internal fun heldAsLast(last: MutableState<FocusRequester?>, first: Boolean): Modifier {
     val own = remember { FocusRequester() }
     // [first] stands in until the row has been entered.
     LaunchedEffect(own, first) { if (first && last.value == null) last.value = own }

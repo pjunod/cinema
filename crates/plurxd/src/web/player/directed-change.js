@@ -1025,7 +1025,7 @@ async function openSession(fileId, opts, signal=null, requestId=null, restartSes
     if(!frozen&&body.caps){
       const codecs=browserAudioCodecs(transport);
       body.caps={...body.caps,audio:codecs.split(","),audio_sink_version:2,
-        audio_sinks:browserAudioSinks(codecs,browserOutputChannelsCached(),transport,player?.heightRenderFailedFile!==fileId)};
+        audio_sinks:browserAudioSinks(codecs,browserOutputChannelsCached(),transport,!heightRenderFailed(player,fileId))};
     }
   }
   if(retry&&!frozen) retry.admission={transport,caps:body.caps};
@@ -1253,8 +1253,7 @@ async function openSessionRetryingNotYet(fileId, opts, signal, options){
           pendingSessions.add(failure.pending_session_id);
         if(signal&&signal.aborted) throw superseded();
         if(answeredLocally&&failure&&answeredLocally(failure)) throw error;
-        const source=failure?PlaybackPolicy.classifyStreamFailure({
-          status:failure.status,code:failure.code,context:where}):null;
+        const source=PlaybackPolicy.createRefusalSource(failure,where);
         const step=PlaybackPolicy.createRetryStep({
           attempt,elapsedMs:Date.now()-began,source});
         if(step.action==="fail") throw error;

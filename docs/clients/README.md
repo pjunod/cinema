@@ -70,7 +70,7 @@ player obeys, subtitles and overlays, layouts and themes.
 | [ANDROID-DOUBLE-BACK-STATUS.md](ANDROID-DOUBLE-BACK-STATUS.md) | Current branch, milestones, validation, review, PR, and physical acceptance for the Android double-Back fix. | open |
 | [PLAYBACK-INFO-PER-SHOT-L1-DECISION.md](PLAYBACK-INFO-PER-SHOT-L1-DECISION.md) | Whether Playback info should show the current shot's L1 brightness, with the measured per-shot storage and wire cost; decided no. | done |
 | [PLAYBACK-INFO-DESIGN.md](PLAYBACK-INFO-DESIGN.md) | What do the playback info screens hold and how do they look on each of the six surfaces? The design the owner accepted on 2026-12-12, with renderings and the repairs it depends on. | live |
-| [PLAYBACK-INFO-FINDING-AMENDMENT.md](PLAYBACK-INFO-FINDING-AMENDMENT.md) | Should Playback info say in one sentence that frames keep dropping, when, and with what suggestion? An addition to that design, accepted on 2026-12-21 and built on web and Android; Apple is open and only logs how late the picture runs (§8). | open |
+| [PLAYBACK-INFO-FINDING-AMENDMENT.md](PLAYBACK-INFO-FINDING-AMENDMENT.md) | Should Playback info say in one sentence that frames keep dropping, when, and with what suggestion? An addition to that design, accepted on 2026-12-21 and built on web and Android. Apple says that the picture keeps falling behind (§8). | open |
 | [PLAYBACK-INFO-IMPLEMENTATION.md](PLAYBACK-INFO-IMPLEMENTATION.md) | Which task builds which part of that design, which files each task owns, and the check that closes each milestone. | open |
 | [PLAYBACK-INFO-REDESIGN.md](PLAYBACK-INFO-REDESIGN.md) | Playback info hierarchy, measurement semantics and qualification. | open |
 | [PLAYBACK-INFO-DV-PROVENANCE-PLAN.md](PLAYBACK-INFO-DV-PROVENANCE-PLAN.md) | Playback info rows for Dolby Vision metadata provenance and the display target a stream was mapped for. | open |
@@ -89,6 +89,7 @@ player obeys, subtitles and overlays, layouts and themes.
 | [playback-info-redesign.md](../apple-builds/playback-info-redesign.md) | Apple build 161 playback-info changes. | open |
 | [328-native-stall-parity.md](../apple-builds/328-native-stall-parity.md) | Apple release note for recipe-preserving native stall recovery. | open |
 | [PLAYER-INPUT-CONTRACT.md](PLAYER-INPUT-CONTRACT.md) | One routing table every client obeys — which key does what, in which state. | live |
+| [SUBTITLE-REPLAY.md](SUBTITLE-REPLAY.md) | "What was that?": replay the last 30 seconds with temporary subtitles on Apple TV and Android TV — the ways in, the snap, the track pick, when it ends, and what is not built yet. | open |
 | [PLAYER-INPUT-CONTRACT-PLAN.md](PLAYER-INPUT-CONTRACT-PLAN.md) | How that contract was implemented. | built |
 | [PLAYER-INPUT-PHYSICAL-VERIFICATION-2026-09-02.md](PLAYER-INPUT-PHYSICAL-VERIFICATION-2026-09-02.md) | What the physical devices did on 2026-09-02. | done |
 | [PLAYBACK-SURFACE-CONTRACT.md](PLAYBACK-SURFACE-CONTRACT.md) | Why an error overlay sits over a playing picture on every client, and the one fault contract that ends it (v2, ruled). | live |

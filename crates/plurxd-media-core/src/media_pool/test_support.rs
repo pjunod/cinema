@@ -210,6 +210,7 @@ pub(super) fn offer_request_for_original_budget_test() -> MediaOfferRequest {
         scratch_bytes_required: 1,
         bounded_planning: false,
         finite_service: None,
+        copy: None,
     };
     request.request_fingerprint = request.fingerprint();
     assert!(request.is_valid());

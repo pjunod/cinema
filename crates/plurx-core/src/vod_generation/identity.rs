@@ -1,6 +1,6 @@
 use crate::fmp4::{
-    collapse_equivalent_hevc_sample_entries, normalize_indexed_hdr10_metadata, promote_from,
-    Fmp4Error, Init, PromotionInputs,
+    clear_unused_sample_times, collapse_equivalent_hevc_sample_entries,
+    normalize_indexed_hdr10_metadata, promote_from, Fmp4Error, Init, PromotionInputs,
 };
 use sha2::{Digest, Sha256};
 
@@ -140,11 +140,13 @@ impl InitIdentity {
 }
 
 /// The muxer init as the identity digests it (see [`InitIdentity`]). A single
-/// description, or descriptions that differ, pass through unchanged, so every
-/// identity recorded before this normalization still matches.
+/// video description, or descriptions that differ, pass through unchanged. A
+/// sample time FFmpeg left in a fragmented PCM track is cleared: it follows
+/// the start position. An unfinished object render stored with one rebuilds once.
 fn normalized_muxer(muxer: &Init, promotion: &PromotionInputs) -> Result<Init, Fmp4Error> {
     let mut normalized = muxer.clone();
     collapse_equivalent_hevc_sample_entries(&mut normalized)?;
+    clear_unused_sample_times(&mut normalized)?;
     if promotion.indexed_hdr10_metadata {
         normalize_indexed_hdr10_metadata(&mut normalized, &promotion.hdr10_sei)?;
     }

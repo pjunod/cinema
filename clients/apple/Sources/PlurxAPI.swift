@@ -160,6 +160,7 @@ struct PlurxAPI {
     func getTagsJSON<T: Decodable>(_ path: String, query: [URLQueryItem] = []) async throws -> T { try await get(path, query: query) }
     func putTagsJSON<B: Encodable, T: Decodable>(_ path: String, body: B) async throws -> T { try await put(path, body: body) }
     func postTagsJSON<B: Encodable, T: Decodable>(_ path: String, body: B) async throws -> T { try await post(path, body: body) }
+    func putBridgeNoContent<B: Encodable>(_ path: String, body: B) async throws { try await putNoContent(path, body: body) }
     // Binge.swift's extension reads and writes through the seams above, and
     // deletes through these two: a decoding one, so a refusal keeps its typed
     // code, and a bodiless one for a 204 answer.
@@ -498,6 +499,8 @@ struct PlurxAPI {
     /// Signed in: the answering node's hostname and the server's label.
     func serverNode() async throws -> ServerNode { try await get("server/node") }
     func hubs() async throws -> Hubs { try await get("hubs") }
+    /// Every library's newest titles and title count, in one read.
+    func homePreviews() async throws -> HomePreviews { try await get("home/previews") }
     /// Scores and list flags, read beside the item page rather than inside it.
     func annotations(itemId: Int) async throws -> ItemAnnotations { try await get("items/\(itemId)/annotations") }
     /// `list` is `watchlist` or `favorite`.
@@ -735,6 +738,19 @@ struct PlurxAPI {
         }
     }
 
+    /// One text subtitle track of a file as WebVTT.
+    func subtitleText(context: PlaybackFileContext, trackIndex: Int) async throws -> String {
+        guard let url = makeURL(try context.apiPath("subs/\(trackIndex).vtt")) else { throw APIError.badURL }
+        var request = URLRequest(url: url)
+        Session.shared.authorize(&request)
+        let data: Data
+        let response: URLResponse
+        do { (data, response) = try await session.data(for: request) }
+        catch { throw Self.transportError(from: error) }
+        try Self.check(response, data: data)
+        return String(decoding: data, as: UTF8.self)
+    }
+
     /// Which scrub preview tiles this server has for a file.
     func scrubManifest(context: PlaybackFileContext) async throws -> ScrubManifest {
         try await get(try context.apiPath("scrub-previews"))
@@ -952,7 +968,7 @@ struct PlurxAPI {
                 tuneSequence: tuneSequence,
                 playback: playback
             ),
-            using: Self.playbackPreparationSession
+            using: preparationSession
         )
     }
 

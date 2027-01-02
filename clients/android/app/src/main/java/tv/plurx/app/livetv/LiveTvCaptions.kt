@@ -90,6 +90,7 @@ internal fun liveTvCaptionSummary(tracks: Tracks, cuesPresent: Boolean): String 
 internal fun LiveTvCaptionDialog(
     player: Player,
     isCurrentPlayer: () -> Boolean,
+    title: String = "Live TV captions",
     onDismiss: () -> Unit,
 ) {
     var tracks by remember(player) { mutableStateOf(player.currentTracks) }
@@ -121,7 +122,7 @@ internal fun LiveTvCaptionDialog(
     val off = C.TRACK_TYPE_TEXT in parameters.disabledTrackTypes || choices.none { it.selected }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Live TV captions") },
+        title = { Text(title) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 TextButton(

@@ -579,6 +579,30 @@ fn a_failed_media_tool_never_shows_the_viewer_its_log_or_a_server_path() {
     }
 }
 
+/// Reading a source's mastering frames fails with FFprobe's own stderr, which a
+/// damaged file fills. The viewer reads what failed; the stderr stays in the
+/// recorded reason, for the log.
+#[test]
+fn a_failed_source_frame_probe_never_shows_the_viewer_its_stderr() {
+    use crate::decode_facts::DecodeFactError;
+    let stderr = "[matroska,webm @ 0x55d0a1] EBML header parsing failed";
+    let error = DecodeFactError::Failed(Some(1), stderr.into());
+    for (file, range) in [(5_101, "SDR"), (5_102, "HDR10")] {
+        let failed = format!("targeted {range} held source frame probe failed");
+        let (_, session, generation) = waiting(file);
+        let (_, run) = take_on_first_frame(file, &session).expect("first frame");
+        run.skipped(&format!("processed window refused: {failed}: {error}"));
+        drop(run);
+        let shown = format!("processed window refused: {failed}: bound FFprobe failed (Some(1))");
+        let status = enhancement_status(&session, &generation).expect("declined status");
+        assert_eq!(status.reason.as_deref(), Some(shown.as_str()));
+        let skip = processing_skip(&session, &generation).expect("skip reason");
+        assert_eq!(skip.reason, shown);
+        let recorded = recorded_skip(&session, &generation).expect("recorded reason");
+        assert!(recorded.reason.contains(stderr), "{}", recorded.reason);
+    }
+}
+
 #[test]
 fn an_unreadable_link_memory_lets_the_trial_run_but_never_grants_after_it() {
     use super::{link_admission, Admission, AdmissionStage};
@@ -881,6 +905,54 @@ fn only_an_unproduced_recipe_counts_against_a_worker() {
     }
 }
 
+/// One peer's refusal does not end the trial once its attempt is closed; one
+/// that may still be running does. Either way the reason keeps its kind.
+#[test]
+fn only_a_closed_refusal_lets_the_trial_ask_the_next_peer() {
+    use crate::media_sessions::{
+        ADAPTIVE_PROCESSED_CAPACITY_REFUSED as CAPACITY,
+        ADAPTIVE_PROCESSED_RECIPE_UNVERIFIED as UNVERIFIED,
+    };
+    use std::ops::ControlFlow;
+    let (_, session, incarnation) = waiting(75);
+    let (_intent, run) = take_on_rendering(75, &session, &incarnation).expect("due");
+    let ask = |code, settled| {
+        let peer = crate::media_pool::DeferredFelPeer {
+            node_id: "peer".to_owned(),
+            worker: uuid::Uuid::new_v4(),
+            room: crate::media_pool::PeerRoom::Free,
+        };
+        let error = ApiError::typed(StatusCode::SERVICE_UNAVAILABLE, code, "refused");
+        let (goes_on, refusal) = match after_peer_failure(&run, &peer, error, settled) {
+            ControlFlow::Continue(refusal) => (true, refusal),
+            ControlFlow::Break(refusal) => (false, refusal),
+        };
+        let after = |seconds| {
+            let at = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
+            run.memory().may_ask(peer.worker, at)
+        };
+        assert!(
+            !after(0) && after(301),
+            "{code}: it waits, but not for good"
+        );
+        (
+            goes_on,
+            matches!(refusal, DeferredFelPeerFailure::AdmissionRefused(_)),
+            matches!(refusal, DeferredFelPeerFailure::Unverified(_)),
+            !after(16),
+        )
+    };
+    // (next peer asked, admission reason, unverified reason, long wait)
+    assert_eq!(ask(CAPACITY, true), (true, true, false, false));
+    assert_eq!(ask(UNVERIFIED, true), (true, false, true, true));
+    assert_eq!(ask(CAPACITY, false), (false, true, false, false));
+    assert_eq!(ask(UNVERIFIED, false), (false, false, true, true));
+    assert_eq!(
+        ask("processed_cleanup_pending", false),
+        (false, false, true, false)
+    );
+}
+
 /// Let the waiting upgrade look for room at the next exchange, one look
 /// spacing later.
 pub(in crate::http::hls) fn make_look_due(session: &str) {
@@ -1173,7 +1245,7 @@ fn a_worker_is_excluded_for_good_only_by_its_second_unproduced_recipe() {
 }
 
 /// A pause or a seek away from the prepared switch is not a verdict: the
-/// upgrade waits for playback again. A renderer that was too slow is one.
+/// upgrade waits for playback again. A runway that cannot be had is one.
 #[test]
 fn a_viewer_who_left_the_prepared_switch_is_offered_another() {
     use super::super::preparation::{PreparationStageOutcome, PreparationStageRefusal};
@@ -1199,6 +1271,33 @@ fn a_viewer_who_left_the_prepared_switch_is_offered_another() {
     ));
     assert_eq!(finish_upgrade_run(intent, run, outcome), "not_staged");
     assert!(!is_waiting(&session));
+}
+
+/// A switch missed because rendering was slow is prepared again from further
+/// ahead, twice. A renderer late even then is a verdict.
+#[test]
+fn a_late_runway_is_prepared_again_with_a_longer_head_start() {
+    use super::super::preparation::{PreparationStageOutcome, PreparationStageRefusal};
+    let late = PreparationStageOutcome::Refused(PreparationStageRefusal::FelRunwayLate);
+    let (_, session, incarnation) = waiting(75);
+    for lead_ms in [12_000, 20_000] {
+        let (intent, run) = take_on_rendering(75, &session, &incarnation).expect("playing");
+        assert_eq!(run.private_runway_lead_ms(), lead_ms);
+        let outcome = run.finish_staging(late);
+        assert_eq!(finish_upgrade_run(intent, run, outcome), "displaced");
+        assert!(is_waiting(&session));
+        assert!(processing_skip(&session, &incarnation).is_none());
+    }
+    let (intent, run) = take_on_rendering(75, &session, &incarnation).expect("the last attempt");
+    let longest = run.private_runway_lead_ms();
+    assert_eq!(longest, 28_000);
+    assert!(
+        u128::try_from(longest).expect("a positive lead")
+            < super::super::preparation::PREPARATION_PRIME_BUDGET.as_millis()
+    );
+    let outcome = run.finish_staging(late);
+    assert_eq!(finish_upgrade_run(intent, run, outcome), "not_staged");
+    assert!(processing_skip(&session, &incarnation).is_some());
 }
 
 #[test]

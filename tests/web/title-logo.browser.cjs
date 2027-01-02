@@ -70,7 +70,7 @@ for(const layout of ["classic","catalog","theater","meridian","marquee"]){
     await page.waitForSelector("#item-tags");await page.evaluate(()=>document.fonts.ready);
     const before=await painted(page);
     assert.deepEqual([before.name,before.logo],[true,false],"the name shows while the logo loads");
-    const place=()=>page.evaluate(()=>[...document.querySelectorAll("#main p.overview,#main .btnplay,#main h1 button")].map(e=>{const r=e.getBoundingClientRect();return [r.x,r.y,r.width,r.height];}));
+    const place=()=>page.evaluate(()=>[...document.querySelectorAll("#main p.overview,#main .btnplay,#main .manage>summary")].map(e=>{const r=e.getBoundingClientRect();return [r.x,r.y,r.width,r.height];}));
     const places=await place();
     assert.ok(places.length>=3);
     release();await settled(page);
@@ -80,7 +80,7 @@ for(const layout of ["classic","catalog","theater","meridian","marquee"]){
     assert.deepEqual(await place(),places);
     const clear=await page.evaluate(()=>{
       const logo=document.querySelector(".titlelogo-img").getBoundingClientRect(),head=document.querySelector("#main .dhead,#main .th-fg").getBoundingClientRect();
-      return logo.right<=head.right+1&&[...document.querySelectorAll("#main h1 button")].every(b=>b.getBoundingClientRect().top>=logo.bottom-1);
+      return logo.right<=head.right+1&&[...document.querySelectorAll("#main .manage>summary")].every(b=>{const r=b.getBoundingClientRect();return r.bottom<=logo.top+1||r.top>=logo.bottom-1||r.left>=logo.right-1;});
     });
     assert.equal(clear,true,"the logo fits its column and covers no button");
     assert.deepEqual(page.problems,[]);

@@ -51,6 +51,12 @@ pub(crate) struct SourceStartRegistry {
     discovery_pause: crate::seam_hooks::PauseSlot,
     #[cfg(test)]
     preparation_finished_pause: crate::seam_hooks::PauseSlot,
+    /// Holds a forwarded Start at its owner, before its custody is checked.
+    #[cfg(test)]
+    forwarded_start_pause: crate::seam_hooks::PauseSlot,
+    /// Holds a Start before it registers its own connection.
+    #[cfg(test)]
+    start_registration_pause: crate::seam_hooks::PauseSlot,
 }
 struct SourceStartEntry {
     identity: SourceStartIdentity,
@@ -1643,6 +1649,25 @@ impl SourceStartFailure {
     }
 }
 impl SourceStartEntry {
+    /// This Start's own refusal, once its work has ended without publishing.
+    /// `None` when it was published, or was retired for another reason.
+    async fn failed_start(
+        &self,
+        stage_affirmed: bool,
+        deadline: std::time::Instant,
+    ) -> Option<ApiError> {
+        let (failure, stage) = match self.wait(deadline).await {
+            Err(failure) => (
+                failure,
+                Some(self.task.stage.lock().expect("Source start stage").name()),
+            ),
+            Ok(owned) => (
+                owned.actor.startup_error()?.into(),
+                owned.actor.startup_failure_stage(),
+            ),
+        };
+        Some(failure.response_at(stage.filter(|_| stage_affirmed)))
+    }
     async fn wait(
         &self,
         deadline: std::time::Instant,
@@ -2412,13 +2437,36 @@ async fn start(
     let connection = connection
         .ok_or_else(unavailable)
         .map_err(refusal("ingress"))?;
-    ingress::register_local(&state, &connection.0, &entry, &assignment, deadline)
-        .await
-        .map_err(refusal("ingress"))?;
     // A receiver that affirmed it is told the stage its refusal failed at,
     // whether it reached this node directly or through an ingress that
     // carried the affirmation on the forward wire.
     let stage_affirmed = headers.receiver_start_refusal_stage();
+    #[cfg(test)]
+    state
+        .source_http_starts
+        .start_registration_pause
+        .hold()
+        .await;
+    if let Err(refused) =
+        ingress::register_local(&state, &connection.0, &entry, &assignment, deadline).await
+    {
+        // An ingress registers its connection before it forwards the Start,
+        // and that first registration lets the owned work begin. Work that
+        // fails at once seals the ledger before this connection joins it; the
+        // viewer is still owed that failure, not the closed ledger.
+        let failed = if ingress::custody_sealed(&state, &assignment).await {
+            clock
+                .answer(entry.failed_start(stage_affirmed, deadline))
+                .await
+                .map_err(refusal("prepare"))?
+        } else {
+            None
+        };
+        return Err(match failed {
+            Some(failure) => refusal("prepare")(failure),
+            None => refusal("ingress")(refused),
+        });
+    }
     let owned = clock
         .answer(entry.wait(deadline))
         .await

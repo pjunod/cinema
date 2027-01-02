@@ -62,6 +62,7 @@ patched = [
     "src/tls.rs",
     "src/transport_status.rs",
     "src/store/state_machine/sqlite/apply_stages.rs",
+    "src/store/state_machine/sqlite/checkpointer.rs",
     "src/store/state_machine/sqlite/mod.rs",
 ]
 

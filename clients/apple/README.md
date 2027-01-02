@@ -65,7 +65,10 @@ only what this hardware genuinely can't play.
 - **Add a server by scanning the QR code** the web sign-in screen shows, for
   the networks Bonjour cannot cross. The code carries the server address
   only — you still sign in inside the app.
-- **Home** with Continue Watching / Next Up / Recently Added and your libraries.
+- **Home** in the order the server holds, the same as the web: Continue Watching,
+  Next Up, Recently Added, a poster row for each library placed as a row, and a
+  Shortcuts row. **Customize Home** edits it on iPhone, iPad and Apple TV
+  ([contract](../../docs/features/HOME-LIBRARY-PLACEMENT.md)).
 - **Browse** libraries as a poster grid; open show → season → episode.
 - **Detail** pages with backdrop, overview, Resume / Start-over.
 - **App-managed offline viewing on iPhone and iPad.** Download queues are

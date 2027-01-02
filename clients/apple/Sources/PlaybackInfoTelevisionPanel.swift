@@ -13,12 +13,17 @@ enum PlaybackInfoPager {
     /// Characters of 23 pt secondary text that fit across the panel's note
     /// column, rounded down so a wrapped note is never undercounted.
     static let lineCharacters = 44
+    /// The same for the 29 pt body text of a page's opening sentence.
+    static let bodyLine: CGFloat = 36
+    static let bodyCharacters = 32
 
     /// Screen lines a block of secondary text takes: each of its own lines
     /// ("\n"-joined notes such as Dolby Vision metadata), wrapped.
-    static func lineCount(_ text: String) -> Int {
+    static func lineCount(_ text: String) -> Int { lineCount(text, across: lineCharacters) }
+
+    static func lineCount(_ text: String, across characters: Int) -> Int {
         text.split(separator: "\n", omittingEmptySubsequences: false)
-            .reduce(0) { $0 + max(1, ($1.count + lineCharacters - 1) / lineCharacters) }
+            .reduce(0) { $0 + max(1, ($1.count + characters - 1) / characters) }
     }
 
     static func rowHeight(_ item: PlaybackInfoRow) -> CGFloat {
@@ -86,8 +91,14 @@ enum PlaybackInfoPager {
         return nil
     }
 
+    static func leadHeight(_ group: PlaybackInfoGroup) -> CGFloat {
+        guard let lead = group.leadSpace ?? group.lead else { return 0 }
+        return CGFloat(lineCount(lead.text, across: bodyCharacters)
+            + (lead.suggestion.map { lineCount($0, across: bodyCharacters) } ?? 0)) * bodyLine + 24
+    }
+
     static func height(_ group: PlaybackInfoGroup) -> CGFloat {
-        var total: CGFloat = group.title == nil ? 0 : groupTitle
+        var total: CGFloat = (group.title == nil ? 0 : groupTitle) + leadHeight(group)
         if let comparison = group.comparison {
             total += comparisonHeader + CGFloat(comparison.rows.count) * row
             if comparison.provenance.line != nil { total += rowLine + 8 }
@@ -105,7 +116,7 @@ enum PlaybackInfoPager {
                 pieces.append(group); continue
             }
             // Split at a row boundary.
-            var parts = [[PlaybackInfoRow]](), current = [PlaybackInfoRow](), used = groupTitle
+            var parts = [[PlaybackInfoRow]](), current = [PlaybackInfoRow](), used = groupTitle + leadHeight(group)
             for item in group.rows {
                 let h = rowHeight(item)
                 if used + h > available, !current.isEmpty { parts.append(current); current = []; used = groupTitle }
@@ -116,6 +127,8 @@ enum PlaybackInfoPager {
             for (index, part) in parts.enumerated() {
                 pieces.append(PlaybackInfoGroup(id: "\(group.id).part\(index)",
                                                 title: "\(base), part \(index + 1) of \(parts.count)",
+                                                lead: index == 0 ? group.lead : nil,
+                                                leadSpace: index == 0 ? group.leadSpace : nil,
                                                 rows: part, warning: index == parts.count - 1 ? group.warning : nil))
             }
         }
@@ -255,7 +268,7 @@ struct PlaybackInfoTelevisionPanel: View {
                     .modifier(PlaybackInfoTVGroupFocus(focused: focusedGroup == group.id))
                     .focusable(focusTarget == group.id || focusTarget == nil)
                     .focused($focusedGroup, equals: group.id)
-                    .accessibilityLabel(group.title ?? navigation.page.label)
+                    .accessibilityLabel([group.lead?.spokenPhrase, group.title ?? navigation.page.label].compactMap { $0 }.joined(separator: " "))
                     .accessibilityIdentifier("playback-info-group:\(group.id)")
             }
         }

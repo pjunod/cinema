@@ -10,11 +10,15 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.VolumeOff
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.CalendarMonth
+import androidx.compose.material.icons.filled.ClosedCaption
 import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Replay
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Tv
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -39,16 +43,15 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 import tv.plurx.app.data.LibraryChannel
+import tv.plurx.app.livetv.EncoreLiveTag
 import tv.plurx.app.livetv.EncoreOverPicture
 import tv.plurx.app.livetv.EncoreOverlayAction
 import tv.plurx.app.livetv.EncoreOverlayPanel
 import tv.plurx.app.livetv.EncorePictureOverlay
-import tv.plurx.app.livetv.LiveTvAiring
 import tv.plurx.app.livetv.LiveTvContractInput
 import tv.plurx.app.livetv.LiveTvGuideReducer
 import tv.plurx.app.livetv.LiveTvInputPolicy
 import tv.plurx.app.livetv.LiveTvInputSurface
-import tv.plurx.app.livetv.LiveTvProgramme
 import tv.plurx.app.livetv.liveTvInputAdapter
 import tv.plurx.app.livetv.liveTvTime
 import tv.plurx.app.remote.RemoteChoice
@@ -63,8 +66,8 @@ import tv.plurx.app.ui.encoreIcon
 
 /**
  * The channel being watched over the whole screen, under Live TV's controls.
- * With them hidden Up and Down change channel, unlike Live TV, where each
- * change would take a tuner. Focus map: ENCORE-TV-FOCUS-MAPS.md §1.
+ * With them hidden a remote's Up and Down change channel, unlike Live TV, where
+ * each change would take a tuner. Focus map: ENCORE-TV-FOCUS-MAPS.md §1.
  */
 @Composable
 internal fun EncoreChannelFullscreen(
@@ -89,14 +92,22 @@ internal fun EncoreChannelFullscreen(
     onFavorite: (LibraryChannel) -> Unit,
     onStop: () -> Unit,
     onLeave: () -> Unit,
+    onToggleMute: () -> Unit = {},
+    /** Null while the stream has no captions to choose from. */
+    onCaptions: (() -> Unit)? = null,
+    /** What else a finger can do with the channel the controls are about. */
+    choices: (LibraryChannel) -> List<RemoteChoice> = { emptyList() },
 ) {
     ImmersiveSurface(active = true)
     val touch = LocalEncoreTouch.current
     var controls by remember { mutableStateOf(true) }
     var panel by remember { mutableStateOf<EncoreOverlayPanel?>(null) }
     var presses by remember { mutableIntStateOf(0) }
-    LaunchedEffect(presses, controls, panel, covered, state.paused) {
-        if (!controls || panel != null || covered || state.paused) return@LaunchedEffect
+    // Under a finger the controls stand while a channel is on its way: Stop and the way out are among them.
+    val changing = touch && going != null
+    LaunchedEffect(changing) { if (changing) controls = true }
+    LaunchedEffect(presses, controls, panel, covered, state.paused, changing) {
+        if (!controls || panel != null || covered || state.paused || changing) return@LaunchedEffect
         delay(LiveTvInputPolicy.HIDE_AFTER_MS)
         controls = false
     }
@@ -116,14 +127,15 @@ internal fun EncoreChannelFullscreen(
         said = false
     }
     fun neighbour(step: Int): LibraryChannel? = LiveTvGuideReducer.adjacent(channels.map { it.id }, (going ?: watching).id, step)?.let { id -> channels.firstOrNull { it.id == id } }
-    // The picture is still the last channel's, so what acts on it waits for the new one.
-    fun togglePause() { if (going == null) onTogglePause() }
+    // The picture is still the last one's, so what acts on it waits for the new one.
+    val waits = going != null || touch && state.busy
+    fun togglePause() { if (!waits) onTogglePause() }
 
-    // A finger's Back button leaves; the system's Back hides the controls first, as Live TV's does.
+    // Under a finger one Back leaves full screen, as Live TV's does; a remote's hides the controls first.
     BackHandler {
         when {
             panel != null -> panel = null
-            controls -> controls = false
+            controls && !touch -> controls = false
             else -> onLeave()
         }
     }
@@ -148,68 +160,75 @@ internal fun EncoreChannelFullscreen(
                 // A tap on the picture shows the controls and puts them away.
                 if (touch) Modifier.clickable(remember { MutableInteractionSource() }, indication = null) {
                     presses++
-                    if (panel == null) controls = !controls
+                    if (panel == null) controls = !controls || changing
                 } else Modifier.focusRequester(pictureFocus).focusProperties { canFocus = alone }.focusable(),
             ),
     ) {
         PictureOfThisSize(picture)
-        if (alone && !said && going == null) return@Box
+        if (alone && (touch || !said && going == null)) return@Box
         val channel = going?.let { next -> channels.firstOrNull { it.id == next.id } ?: next } ?: watching
-        // A paused picture can be behind the schedule, so it is named by what was joined.
         val joined = state.resolved?.takeIf { going == null }
         val onNow = schedule.onNow(channel.id)
-        val airing = joined?.let { LiveTvProgramme(it.starts_at_ms / 1000, it.ends_at_ms / 1000, state.title ?: channel.name) } ?: onNow?.asAiring()
+        val airing = channelAiring(state, channel, schedule, joined)
+        val on = airing.now
         val now = schedule.now / 1000
         val word = if (going != null || state.busy) "Joining" else if (state.paused) "Paused" else "On now"
-        val pause = if (state.paused) "Resume live" else "Pause"
-        val fromStart = onWatchFromStart.takeIf { going == null }
-        val pauseIcon = if (state.paused) Icons.Filled.PlayArrow else Icons.Filled.Pause
+        // What a finger's control will say once it can be pressed: a channel that is joined plays.
+        val resumes = state.paused && !(touch && waits)
+        val pause = if (resumes) "Resume live" else "Pause"
+        val pauseIcon = if (resumes) Icons.Filled.PlayArrow else Icons.Filled.Pause
+        val file = joined?.file_id ?: onNow?.file_id
+        val quality = details[joined?.item_id ?: onNow?.item_id]?.files?.firstOrNull { it.id == file }?.let(::qualityFacts).orEmpty().take(3)
         EncorePictureOverlay(
             status = {
-                if (touch) Text("${channel.name} · $word", color = EncoreOverPicture, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                else {
-                Icon(encoreIcon("library-channels"), contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
-                Text(channel.name, color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
-                Text(word, color = EncoreOverPicture, fontSize = 14.sp, maxLines = 1)
+                if (touch) {
+                    EncoreLiveTag(state.paused && !waits, live = word.uppercase(), dot = false)
+                    Text((listOf(channel.name) + quality.map { it.label }).joinToString(" · "), color = EncoreOverPicture, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                } else {
+                    Icon(encoreIcon("library-channels"), contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
+                    Text(channel.name, color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                    Text(word, color = EncoreOverPicture, fontSize = 14.sp, maxLines = 1)
                 }
             },
-            title = airing?.title ?: channel.name,
-            facts = {
-                val file = joined?.file_id ?: onNow?.file_id
-                details[joined?.item_id ?: onNow?.item_id]?.files?.firstOrNull { it.id == file }?.let(::qualityFacts).orEmpty().take(3).forEach { QualityPill(it, Color.White) }
-            },
-            airing = LiveTvAiring(
-                airing, if (moved != null) null else (joined?.let { schedule.from(channel.id, it.ends_at_ms) } ?: schedule.next(channel.id))?.asAiring(),
-                airing?.let { (now - it.start).toFloat() / it.seconds.coerceAtLeast(1) },
-            ),
+            title = on?.title ?: channel.name,
+            facts = { if (!touch) quality.forEach { QualityPill(it, Color.White) } },
+            airing = airing,
             actions = if (alone) emptyList() else if (touch) listOfNotNull(
-                EncoreOverlayAction("playing", pause, pauseIcon, round = true, filled = true, enabled = going == null, act = ::togglePause),
-                fromStart?.let { EncoreOverlayAction("start", "From start", Icons.Filled.Replay, act = it) },
-                EncoreOverlayAction("channels", "Channels", Icons.Filled.Tv, end = true, act = onLeave),
-                EncoreOverlayAction("more", "More", Icons.Filled.MoreHoriz, round = true) { panel = EncoreOverlayPanel.More },
+                EncoreOverlayAction("playing", pause, pauseIcon, filled = true, enabled = !waits, act = ::togglePause),
+                EncoreOverlayAction("stop", "Stop", Icons.Filled.Stop, act = onStop),
+                EncoreOverlayAction(
+                    "mute", if (state.muted) "Unmute" else "Mute", if (state.muted) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp, enabled = !waits,
+                ) { if (!waits) onToggleMute() },
+                onCaptions?.let { EncoreOverlayAction("captions", "Captions", Icons.Filled.ClosedCaption, enabled = !waits) { if (!waits) it() } },
+                EncoreOverlayAction("guide", "Guide", Icons.Filled.CalendarMonth, end = true) { panel = EncoreOverlayPanel.Guide },
+                EncoreOverlayAction("more", "More", Icons.Filled.MoreHoriz, remote = false) { panel = EncoreOverlayPanel.More },
             ) else listOfNotNull(
-                EncoreOverlayAction("playing", pause, pauseIcon, enabled = going == null, act = ::togglePause),
-                fromStart?.let { EncoreOverlayAction("start", "Watch from start", Icons.Filled.Replay, act = it) },
+                EncoreOverlayAction("playing", pause, pauseIcon, enabled = !waits, act = ::togglePause),
+                onWatchFromStart?.takeIf { going == null }?.let { EncoreOverlayAction("start", "Watch from start", Icons.Filled.Replay, act = it) },
                 EncoreOverlayAction("guide", "Guide", Icons.Filled.CalendarMonth) { panel = EncoreOverlayPanel.Guide },
                 EncoreOverlayAction("channels", "Channels", Icons.Filled.Tv, act = onLeave),
                 EncoreOverlayAction("more", "More", Icons.Filled.MoreHoriz, remote = false) { panel = EncoreOverlayPanel.More },
             ),
             arrival = "playing",
             panel = panel,
-            guide = { at -> guide(at) { panel = null; controls = false } },
+            guide = { at -> guide(at) { panel = null; controls = touch } },
             more = buildList {
                 fun choice(key: String, label: String, detail: String? = null, act: () -> Unit) = add(RemoteChoice(key, label, detail = detail) { panel = null; act(); RemoteOutcome.Applied })
                 neighbour(-1)?.takeIf { it.id != channel.id }?.let { choice("previous", "Previous channel", it.name) { onGo(it) } }
                 neighbour(1)?.takeIf { it.id != channel.id }?.let { choice("next", "Next channel", it.name) { onGo(it) } }
-                choice("favorite", if (channel.favourite) "Remove from favorites" else "Add to favorites") { onFavorite(channel) }
-                choice("stop", "Stop", "Returns to Channels", onStop)
+                if (touch) addAll(choices(channel))
+                else {
+                    choice("favorite", if (channel.favourite) "Remove from favorites" else "Add to favorites") { onFavorite(channel) }
+                    choice("stop", "Stop", "Returns to Channels", onStop)
+                }
                 choice("report", "Report a problem") { tv.plurx.app.diagnostics.openDiagnosticReport("playback", null, null) }
             },
             onDismissMore = { panel = null },
             // A finger reads the bar; only a remote goes up to it.
-            place = airing?.takeIf { !touch }?.let { "${liveTvTime(now)} · ${encoreDuration((it.end - now) * 1000)} left" },
-            onBack = onLeave.takeIf { touch },
+            place = on?.takeIf { !touch }?.let { "${liveTvTime(now)} · ${encoreDuration((it.end - now) * 1000)} left" },
+            onExit = onLeave.takeIf { touch },
             note = moved.takeIf { going == null },
+            left = on?.takeIf { touch && it.end > now }?.let { "${encoreDuration((it.end - now) * 1000)} left" },
         )
     }
 }

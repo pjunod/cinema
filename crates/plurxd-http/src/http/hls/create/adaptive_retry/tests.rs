@@ -634,6 +634,21 @@ async fn trial_policy_retry_holds_cleanup_debt_and_requires_exact_original_close
     assert_eq!(status.attempts[0].phase, AttemptPhase::Cleanup);
     assert!(!policy_refusal_cleanup_confirmed(&status, &first));
     assert!(
+        matches!(
+            deferred_fel_retry_after_fence(
+                state,
+                &first,
+                tokio::time::Instant::now() + Duration::from_millis(120),
+                true,
+                crate::media_sessions::AdaptiveProcessedRefusal::RecipeUnverified.into_api_error(),
+            )
+            .await,
+            AdaptiveOriginFailure::Hold(error)
+                if error.code() == Some(crate::media_sessions::ADAPTIVE_PROCESSED_RECIPE_UNVERIFIED)
+        ),
+        "an unverified refusal still in Cleanup asks no other worker"
+    );
+    assert!(
         !crate::http::hls::processed_upgrade::peer_request_closed(
             state,
             &first.binding.key,
@@ -739,10 +754,28 @@ async fn trial_policy_retry_waits_for_original_join_and_close_within_same_cutoff
     let (ready, status) = tokio::join!(ready, drive_original_close);
     assert!(matches!(
         ready,
-        AdaptiveOriginFailure::SettledDeferredFelCapacity(_)
+        AdaptiveOriginFailure::SettledDeferredFelRefusal(_)
     ));
+    assert!(
+        matches!(
+            deferred_fel_retry_after_fence(
+                state,
+                &first,
+                deadline,
+                false,
+                crate::media_sessions::AdaptiveProcessedRefusal::RecipeUnverified.into_api_error(),
+            )
+            .await,
+            AdaptiveOriginFailure::SettledDeferredFelRefusal(_)
+        ),
+        "a closed worker that could not verify the recipe leaves the next one askable"
+    );
     for (may_retry, error) in [
         (false, admission_refusal.into_api_error()),
+        (
+            true,
+            crate::media_sessions::AdaptiveProcessedRefusal::CleanupPending.into_api_error(),
+        ),
         (true, held("unverified peer failure")),
     ] {
         assert!(matches!(

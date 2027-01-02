@@ -14,8 +14,8 @@ final class TVEncoreLiveNavigationTests: TVNavigationTestCase {
     }
 
     private func enterLiveTv(_ app: XCUIApplication) {
-        let live = app.viewerTab("Live TV")
-        XCTAssertTrue(live.waitForExistence(timeout: 45), app.debugDescription)
+        let live = app.viewerTab("Live TV", waiting: 45)
+        XCTAssertTrue(live.exists, app.debugDescription)
         reachForSetup(live, in: app, limit: 8)
         remote.press(.select)
     }

@@ -93,8 +93,6 @@ function expectedOn(date){
   return "Expected "+d.toLocaleDateString(undefined,{month:"short",day:"numeric"});
 }
 
-function homeGroup(){ try{ return localStorage.getItem("plurx_home_group")||"category"; }catch(e){ return "category"; } }
-function setHomeGroup(v){ try{ localStorage.setItem("plurx_home_group",v); }catch(e){} viewHome(); }
 function libCategory(lib){
   if(lib.kind==="movie"||lib.kind==="movies") return {key:"movie", name:"Movies"};
   if(lib.kind==="show"||lib.kind==="shows")   return {key:"show",  name:"TV Shows"};
@@ -102,11 +100,4 @@ function libCategory(lib){
   if(lib.kind==="home")  return {key:"home",  name:"Home videos"};
   const k=lib.kind||"other";
   return {key:k, name:k.charAt(0).toUpperCase()+k.slice(1)};
-}
-function catOrder(key){ return key==="movie"?0:key==="show"?1:key==="book"?2:key==="home"?3:4; }
-function groupToggleHtml(group){
-  return `<div class="libbar" style="margin-top:22px"><div class="row">
-    <span class="lbl">Group by</span>
-    <select onchange="setHomeGroup(this.value)">${libOpt("category","Category",group)}${libOpt("share","Share name",group)}</select>
-  </div></div>`;
 }

@@ -3,8 +3,8 @@
 **Status:** open. Metal and Vulkan variants and their selection are on `main` (§9).
 Since 2026-12-27 the Linux image carries the Vulkan engine
 ([MEDIA-RUNTIME.md](../ci/MEDIA-RUNTIME.md)) and two of three nodes run speech
-on their GPU (§7.6). The first caption is not faster yet: other work was in its
-way, and the last of it found is fixed but not measured (§10). The built engines were also measured outside the daemon on two Intel
+on their GPU (§7.6). First captions took 5–7 s on 2026-12-31, and 18 s beside a
+playback on the same disk (§7.7). The built engines were also measured outside the daemon on two Intel
 iGPUs and one Apple GPU (§7.3–§7.5), with the Linux write confinement on one of
 the Intel hosts (§9). · **Effort:** E-26E588CD7F
 Extends [AI-SUBTITLES-PLAN.md](AI-SUBTITLES-PLAN.md) §3.4 ("GPU: a Vulkan
@@ -139,12 +139,11 @@ operation's live work on a node.
   worker then becomes the only path, in its own change.
 
 **Whether this is worth building is decided by §7's cold-versus-warm
-numbers, and the first numbers say probably not.** On Apple silicon (§7.1)
-whisper reports 0.11–0.36 s to load a model, and a new process per window
-costs about 0.2 s more than a warm one. Against an 8 s first range on media1
-that is noise: the time is inference, not start-up. The worker is built only
-if row A shows Vulkan start-up (device and pipeline creation) is expensive
-per process. Until then it is not on the work list, and the detection pass
+numbers, and they say no.** Loading the model and starting the process took
+0.7 s of a 14.5 s window on Intel Arc (`large-v3-q5_0`, 30 windows,
+2027-01-01), and a new process costs about 0.2 s more than a warm one on Apple
+silicon (§7.1). The time is inference. NVIDIA spends 0.8 of 2.2 s, but is not
+used. The worker is not on the work list, and the detection pass
 is better removed by reusing its result (as #2805's provisional head does)
 than by keeping a process alive.
 
@@ -178,9 +177,9 @@ So GPU speech needs real admission work, not a reuse:
 
 On 2026-12-22 the owner dropped the Mac worker and any change to cluster
 membership. Every node uses its own accelerator. On-device captions (6a) are
-not designed until iPhone, iPad and Apple TV chips have been measured.
+built and have not run on a device.
 
-**6a. On-device generation on clients (not pursued now).** A client cannot be
+**6a. On-device generation on clients.** A client cannot be
 an executor of the server's ranges. Publication requires a cluster node and
 boot that own the job, are the operation's target, and hold a source binding
 they attested by hashing the source
@@ -189,7 +188,8 @@ none of these, receives a rendition rather than the source, and would run a
 different model, which is a different profile and asset. The only honest
 client shape is device-local captions that are never stored or shared, as an
 explicit exception to "either route finishes as an ordinary stored subtitle
-track".
+track". That is what was built, for iOS and tvOS 26 and Android 14
+([DEVICE-CAPTIONS.md](DEVICE-CAPTIONS.md)); speed and accuracy are unmeasured.
 
 **6b. An Apple-silicon Mac as a non-voting worker: dropped.** Dropped by the
 owner on 2026-12-22, with the membership change and the speech-only work
@@ -207,9 +207,9 @@ deferred.
 | A | media1, lab6, lab4 | CPU (avx2) vs Vulkan, `small` and `large-v3-q5_0`, cold vs warm, 40 s dialogue windows from the existing bench set | **blocked** on the listed nodes: fleet refused a 6 GiB/4-CPU claim on media1 2026-12-22 (no room after CI promises). Partial run on another Intel host, §7.2 |
 | B | media1, lab4 | OpenVINO encoder on GPU; on media1 also NPU | blocked with A; low priority, see §2 |
 | I | each node | Vulkan speech beside one VA-API transcode: transcode fps and speech time | blocked with A |
-| Q | Intel UHD 630 | Caption quality of each variant against CPU on the bench set (WER/chrF as in the plan's §6) | **done 2026-12-27** for `small`, §7.6 |
+| Q | Intel UHD 630 | Caption quality of each variant against CPU on the bench set (WER/chrF as in the plan's §6) | **done** for Intel, NVIDIA and Metal, §7.6 |
 | M | M5 Max (agent Mac) | CPU vs Metal, cold vs warm, synthetic 40 s window | **done 2026-12-22**, §7.1; CPU rows to rerun on an idle machine |
-| T | any | Text model: one-cue-at-a-time vs batched, 2 vs more threads; candle Metal on the Mac | not started |
+| T | any | Text model: one-cue-at-a-time vs batched, 2 vs more threads; candle Metal on the Mac | the CPU is fast enough (§7.7); the rest not needed |
 
 ### 7.1 Row M — Apple silicon (measured 2026-12-22)
 
@@ -377,11 +377,44 @@ implementation of WER and chrF:
 Neither engine is better overall. The French clip differs most because the CPU
 engine fell into repeating one line in one window.
 
-**First caption.** One title on node 1, no playback, a free disk reader: 18.5 s,
-of which 6.2 s waiting for the preparation to start, 7.0 s preparation, 2.1 s
-decode and 3.0 s inference. On 2026-12-21, on the CPU and with no title being
-finished, one title took 13.2 s (0.6, 3.6, 0.8 and 8.0 s). These are single
-runs. §10 has the cause of the wait.
+On 2027-01-01 `large-v3-q5_0` ran on the same clips, 30 windows, and `small` on
+Metal and NVIDIA. CPU, then each GPU:
+
+| Clip | Large: CPU, Intel Arc, NVIDIA, Metal | Small: CPU, NVIDIA, Metal |
+|---|---:|---:|
+| English 1 (WER) | 0.395, 0.388, 0.395, 0.395 | 0.406, 0.406, 0.406 |
+| English 2 (WER) | 0.264, 0.267, 0.267, 0.267 | 0.308, 0.302, 0.308 |
+| German (chrF) | 40.1, 40.1, 40.1, 40.1 | 37.8, 36.7, 37.2 |
+| French (chrF) | 60.2, 60.0, 60.6, 60.8 | 50.2, 53.7, 53.2 |
+| Spanish (chrF) | 51.4, 51.9, 51.0, 51.0 | 49.2, 49.0, 49.2 |
+
+No GPU is more than about a point worse than the CPU. Some cues with equal
+words start or end 2 to 3 s apart. Median per 40 s window, large: CPU 42 s and
+Arc 15 s, beside builds on the host; NVIDIA (RTX 4080 laptop) 2.3 s. NVIDIA
+used the released Vulkan engine outside the container, because the image has
+only Intel's driver. Twice in 66 runs it crashed inside NVIDIA's driver while
+exiting, with the captions already written. AMD's quality is not measured.
+
+### 7.7 First captions after the fixes of §10 (measured 2026-12-31)
+
+Node 1, one run each, background analysis on the same disk, nobody watching:
+
+| Title | First caption |
+|---|---:|
+| three not captioned before (one DTS) | 5.2, 5.8 and 7.4 s |
+| another, beside our own direct play from the same disk | 18.3 s |
+
+**Text translation stays on the CPU (row T).** On node 1 the first eight lines
+took 2.4–2.5 s and a 23-minute episode ran at about 15 times playback speed.
+Loading the model is 0.15 s of a 1.3 s slice on a Mac. The wait was the
+source track: 29 s and 50 s to read two of them, in 554 and 665 small reads
+of about 50 ms, and a third failed after 148 s in the disk's queue. The lines
+around the playhead are now read and translated first, and a queued track is
+asked for again instead of failing. On 2027-01-01 the first lines came after
+8.3, 7.6 and 7.6 s on three new titles; the whole track took 34.5, 32.3, 30.1.
+
+**The other two nodes** (2027-01-01, one run per title, nobody watching): 8.8
+and 12.8 s on one, 4.7 and 7.8 s on the other, where someone was speaking.
 
 ## 8. Order of work
 
@@ -472,7 +505,9 @@ to remove there.
   second job only while a hardware session could be taken. A refused session
   stops the job and it is scheduled again later; an interrupted one yields and
   is claimed again by the queue. A self-test failure is not retried until the
-  model is verified again. Readiness names the reason:
+  model is verified again, except one ended by SIGKILL, which is
+  tried again 10 minutes later. The third kill of that engine and model, in a
+  proof or a real job, ends that. Readiness names the reason:
   `gpu_verification_pending`, `hardware_session_unavailable`,
   `hardware_sessions_disabled`, `interrupted` or `gpu_self_test_failed`.
 - **Preference, per kind of work.** One process per window (translation
@@ -490,10 +525,11 @@ to remove there.
   the session gets it, and the speech attempt stops. With none free the
   attempt runs on the CPU engine.
 - **Demotion.** Any recognizer-stage failure on the GPU engine short of an
-  interruption retries the job through the queue on the CPU engine and
-  records the failure for this boot. If that retry returns the same
-  `output_invalid` or `output_too_large`, the content caused it and the record
-  is cleared. A crash, a backend that does not start or a timeout stays.
+  interruption, or an engine file that was replaced or cannot be staged,
+  retries the job through the queue on the CPU engine and records the failure
+  for this boot. If that retry returns the same `output_invalid`,
+  `output_too_large` or `engine_staging_failed`, the content or the node caused
+  it and the record is cleared. Shown with stand-in engines only. A crash, a backend that does not start or a timeout stays.
 - **Readiness.** The `subtitle_speech_engine` item of
   `GET /api/v1/developer/readiness` lists both engines, what has passed or
   failed on each, both figures and both decisions per model, and why a GPU
@@ -642,7 +678,7 @@ file limit and the shader cache were checked on Iris Xe through a harness
   the window that phones and TVs caption themselves came back empty there. The
   resampler now runs with the window's begin as zero. With the new filter,
   windows between 18 and 90 minutes of five real TrueHD films decode in full on
-  a Mac; not measured on the cluster.
+  a Mac, and the three that had stopped are captioned to the end on the cluster.
 - **Captions started over whenever another title filled its buffer.** On
   2026-12-30, while one title was direct-played from the same disk, the first
   caption of two others took 132 s and 189 s, although their last preparation
@@ -653,10 +689,23 @@ file limit and the shader cache were checked on Iris Xe through a harness
   reader is free, as the strict probe already did (`read_between_playback`).
   A read stopped for two minutes in all still starts over, because the node's
   one viewer lane waits meanwhile. Linux only; other hosts still start over.
-  Not yet measured on the cluster.
+  Measured since: 18.3 s (§7.7).
 - **Some DTS titles were refused** (`source_clock_unsupported`) although nothing
   was missing from their audio. Their millisecond timestamps sit up to 77
   samples (4.8 ms) from the sample count without drifting, against an allowance
   of 33. For such clocks the allowance is now half a frame, 10 ms at most, and
   the sound is placed by sample count. A refusal names its check in the node
-  log. Not checked on the cluster.
+  log.
+- **A hole in the sound refused the whole title.** One film's TrueHD misses 67 ms
+  at the start. Holes are now silence, as on devices; sound that runs back over
+  itself is still refused.
+- **A soundtrack that changes its sample rate or channels partway**, as recorded
+  television does, made device captions late by up to a window and had the
+  server's window refused. FFmpeg builds its filters anew there and wrote the
+  silence up to the first sound again. Device captions now place each sample by
+  its own position, and the server's clock check runs on across the change; a gap
+  there is still refused. Shown on generated files only.
+- **Whole-title transcription is not on any path a viewer can reach.** Only tests
+  build its jobs, and an upgrade cancels old ones. Its decode still ends when
+  playback needs the disk and still cuts rounded DTS timestamps, so fix both
+  before it is ever offered again.

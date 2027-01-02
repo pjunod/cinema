@@ -106,6 +106,8 @@ enum Route: Hashable {
     /// A top-level page opened over the current one (Recordings, Downloads or
     /// Settings from Encore's profile button), so Back returns to it.
     case page(HomeTab)
+    /// A custom Home row's "see all" listing, opened from its shortcut.
+    case customRow(Int, title: String)
 }
 
 struct RootView: View {

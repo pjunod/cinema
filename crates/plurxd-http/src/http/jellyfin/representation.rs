@@ -1,4 +1,5 @@
 //! Init-prefix representation over already admitted native bodies and native byte ranges.
+use super::super::slow_delivery;
 use super::*;
 use axum::body::Body;
 use axum::http::header;
@@ -197,8 +198,18 @@ pub(super) async fn inline_native_fragment(
         Selection::Complete(response) => return Ok(response),
         Selection::Read(layout) => layout,
     };
+    // The joined answer is a new response, so it is marked as its parts were.
+    let playing_ms = slow_delivery::playing_time_ms(&fragment);
+    let len = layout.end - layout.start + 1;
+    let total = layout.init_len + layout.fragment_len;
+    let piece = |mut response: Response| {
+        slow_delivery::note_playing_time(&mut response, playing_ms, len, total);
+        slow_delivery::mark(response, session, segment)
+    };
     if !layout.partial {
-        return layout.response(init.into_body(), fragment.into_body());
+        return layout
+            .response(init.into_body(), fragment.into_body())
+            .map(piece);
     }
     let init_etag = init.headers().get(header::ETAG).cloned();
     let fragment_etag = fragment.headers().get(header::ETAG).cloned();
@@ -260,7 +271,7 @@ pub(super) async fn inline_native_fragment(
         init_etag,
     ))
     .await?;
-    layout.response(init, fragment)
+    layout.response(init, fragment).map(piece)
 }
 
 #[cfg(test)]

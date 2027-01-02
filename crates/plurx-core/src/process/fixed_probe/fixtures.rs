@@ -414,6 +414,20 @@ void probe_main(unsigned long *stack) {
     write_text(1, "{invalid-json\n");
 #endif
     finish(0);
+#elif PROBE_MODE == 14
+    if (argc > 1 && same(argv[1], "-version")) {
+        write_text(1, "ffprobe version admitted-static\n");
+        finish(0);
+    }
+    /* HEVC whose configuration carries no progressive proof. */
+    for (long index = 1; index < argc; ++index) {
+        if (same(argv[index], "-show_data")) {
+            write_text(1, "{\"streams\":[{\"index\":4,\"codec_type\":\"video\",\"codec_name\":\"hevc\"}]}\n");
+            finish(0);
+        }
+    }
+    write_text(1, "{\"streams\":[{\"index\":4,\"codec_type\":\"video\",\"codec_name\":\"hevc\",\"profile\":\"Main 10\",\"pix_fmt\":\"yuv420p10le\",\"width\":3840,\"height\":2160,\"avg_frame_rate\":\"24000/1001\",\"r_frame_rate\":\"24000/1001\",\"disposition\":{\"attached_pic\":0}}]}\n");
+    finish(0);
 #elif PROBE_MODE == 24
     if (argc > 1 && same(argv[1], "-version")) { write_text(1, facts); finish(0); }
     static char thread_stack[65536] __attribute__((aligned(16)));

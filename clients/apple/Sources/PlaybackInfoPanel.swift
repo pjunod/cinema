@@ -359,6 +359,23 @@ struct PlaybackInfoGroupView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
+            if let lead = group.lead {
+                VStack(alignment: .leading, spacing: PlaybackInfoStyle.space4) {
+                    HStack(alignment: .firstTextBaseline, spacing: PlaybackInfoStyle.space4) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                        Text(lead.text)
+                    }
+                    .font(PlaybackInfoStyle.bodyStrong)
+                    .foregroundStyle(PlaybackInfoStyle.color(.warn))
+                    if let suggestion = lead.suggestion {
+                        Text(suggestion).font(PlaybackInfoStyle.body).foregroundStyle(PlaybackInfoStyle.text)
+                    }
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.bottom, PlaybackInfoStyle.space16)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(lead.spokenPhrase)
+            }
             if let title = group.title {
                 Text(title.uppercased())
                     .font(PlaybackInfoStyle.secondaryStrong)
@@ -390,6 +407,16 @@ struct PlaybackInfoGroupView: View {
 struct PlaybackInfoTopicText: View {
     let topic: PlaybackInfoTopic
 
+    /// Only a television keeps the empty line: its rows may not move while the
+    /// remote is on them.
+    private var reservedFinding: String? {
+        #if os(tvOS)
+        return topic.findingSpace
+        #else
+        return nil
+        #endif
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: PlaybackInfoStyle.space4) {
             Text(topic.title).font(PlaybackInfoStyle.bodyStrong)
@@ -407,6 +434,16 @@ struct PlaybackInfoTopicText: View {
                 Text(changed)
                     .font(PlaybackInfoStyle.secondary).monospacedDigit()
                     .foregroundStyle(PlaybackInfoStyle.color(.info))
+            }
+            if let sentence = topic.finding ?? reservedFinding {
+                HStack(alignment: .firstTextBaseline, spacing: PlaybackInfoStyle.space4) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                    Text(sentence)
+                }
+                .font(PlaybackInfoStyle.secondary)
+                .foregroundStyle(PlaybackInfoStyle.color(.warn))
+                .opacity(topic.finding == nil ? 0 : 1)
+                .accessibilityHidden(topic.finding == nil)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)

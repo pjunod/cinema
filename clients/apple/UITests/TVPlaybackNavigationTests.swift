@@ -50,6 +50,100 @@ final class TVPlaybackNavigationTests: TVNavigationTestCase {
         XCTAssertTrue(app.buttons["detail:more"].waitForExistence(timeout: 10), app.debugDescription)
     }
 
+    func testAHeldSelectReplaysWithoutTheTapItWouldHaveBeen() throws {
+        executionTimeAllowance = 240
+        let server = try TVNavigationServer(playableTitles: true)
+        let origin = try server.start()
+        defer { server.stop() }
+        let app = openLibrary(origin: origin)
+        defer { app.terminate() }
+        reachForSetup(app.buttons["item:1"], in: app, limit: 8)
+        remote.press(.select)
+        let play = app.buttons.matching(NSPredicate(format: "label ENDSWITH %@", "Play")).firstMatch
+        reachForSetup(play, in: app, limit: 8)
+        remote.press(.select)
+        let pause = app.buttons["player-play-pause"]
+        let pill = app.descendants(matching: .any)["player-replay-pill"]
+        XCTAssertTrue(pause.waitForExistence(timeout: 20), app.debugDescription)
+        waitUntil("Controls hide", app: app, timeout: 15) { !pause.exists }
+
+        // Hidden: the hold replays, and its release does not reveal.
+        remote.press(.select, forDuration: 1.5)
+        XCTAssertTrue(pill.waitForExistence(timeout: 3), app.debugDescription)
+        Thread.sleep(forTimeInterval: 1)
+        XCTAssertFalse(pause.exists, "a hold must not also reveal")
+        XCTAssertTrue(pill.exists, "the pill stays while the controls are hidden")
+        attach(app, "subtitle-replay-pill")
+        // A press shorter than the hold is still the tap it always was.
+        remote.press(.select)
+        XCTAssertTrue(pause.waitForExistence(timeout: 3), app.debugDescription)
+        assertFocus(pause, in: app, context: "A short Select reveals Play Pause")
+
+        // On a transport button: the hold replays and the button does nothing,
+        // even when the release comes while the row is still fading.
+        for duration in [1.1, 1.5] {
+            if !pause.exists { remote.press(.select) }
+            assertFocus(pause, in: app, context: "Play Pause before the hold")
+            XCTAssertEqual(pause.label, "Pause")
+            remote.press(.select, forDuration: duration)
+            waitUntil("The hold hides the row", app: app, timeout: 3) { !pause.exists }
+            Thread.sleep(forTimeInterval: 1)
+            XCTAssertFalse(pause.exists, "the release must not act on the button")
+            remote.press(.select)
+            XCTAssertTrue(pause.waitForExistence(timeout: 3), app.debugDescription)
+            XCTAssertEqual(pause.label, "Pause", "a hold on Pause must not pause")
+        }
+
+        // A slow press is not a hold: the replay under way ends first, so
+        // that a pill could only be a new one.
+        waitUntil("The held replay ends", app: app, timeout: 60) { !pill.exists }
+        if !pause.exists { remote.press(.select) }
+        assertFocus(pause, in: app, context: "Play Pause before the slow press")
+        for expected in ["Play", "Pause"] {
+            remote.press(.select, forDuration: 0.6)
+            waitUntil("A slow press reads \(expected)", app: app, timeout: 3) { pause.exists && pause.label == expected }
+            XCTAssertFalse(pill.exists, "a slow press must not replay")
+        }
+
+        // The timeline owns Select the same way.
+        remote.press(.up)
+        let timeline = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "label == %@ AND hasFocus == true", "Playback position")).firstMatch
+        assertFocus(timeline, in: app, context: "Timeline before the hold")
+        remote.press(.select, forDuration: 1.5)
+        waitUntil("The hold on the timeline hides the row", app: app, timeout: 3) { !pause.exists }
+        remote.press(.select)
+        XCTAssertTrue(pause.waitForExistence(timeout: 3), app.debugDescription)
+        XCTAssertEqual(pause.label, "Pause", "a hold on the timeline must not pause")
+
+        // The button is the row's first control.
+        remote.press(.down)
+        for _ in 0..<3 { remote.press(.left) }
+        assertFocus(app.buttons["player-replay"], in: app, context: "What was that? leads the row")
+        attach(app, "subtitle-replay-row")
+
+        // Playback reaches where the viewer was, and the pill goes by itself.
+        waitUntil("The replay ends", app: app, timeout: 60) { !pill.exists }
+        if !pause.exists { remote.press(.select) }
+        assertFocus(app.buttons["player-replay"], in: app, context: "Reveal returns to What was that?")
+        remote.press(.right)
+        remote.press(.select)
+        let hint = app.descendants(matching: .any)["player-replay-hint"]
+        XCTAssertTrue(hint.waitForExistence(timeout: 3), app.debugDescription)
+        attach(app, "subtitle-replay-hint")
+        remote.press(.left)
+        remote.press(.select)
+        XCTAssertTrue(pill.waitForExistence(timeout: 3), app.debugDescription)
+        waitUntil("The button hides the row", app: app, timeout: 3) { !pause.exists }
+    }
+
+    private func attach(_ app: XCUIApplication, _ name: String) {
+        let capture = XCTAttachment(screenshot: app.screenshot())
+        capture.name = name
+        capture.lifetime = .keepAlways
+        add(capture)
+    }
+
     func testLocalMovieTimelineSelectCommitsForwardAndBackwardPreview() throws {
         let server = try TVNavigationServer(playableTitles: true)
         let origin = try server.start()

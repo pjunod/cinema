@@ -460,10 +460,11 @@ internal fun offersDeviceCaptions(
     deliveredRange: String?,
     spoken: String?,
     preferred: String?,
+    burnKeepsHdr10: Boolean = false,
 ): Boolean {
     if (selected) return true
     if (!hasSource || serverCaptions || storedAiTrack) return false
     if ((support as? DeviceSpeechSupport.Unavailable)?.offered == false) return false
-    val usable = tracks.filterNot { subtitleBurnWouldDiscardHdr(it, deliveredRange) }
+    val usable = tracks.filterNot { subtitleBurnWouldDiscardHdr(it, deliveredRange, burnKeepsHdr10) }
     return !DeviceCaptionLanguage.storedTrackFits(usable, spoken, preferred)
 }

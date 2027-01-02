@@ -8,7 +8,9 @@ use plurx_core::store::adaptive_resource_attempts::{
 
 pub(in crate::http::hls) enum AdaptiveOriginFailure {
     NextWorker(ApiError),
-    SettledDeferredFelCapacity(ApiError),
+    /// This worker refused a deferred FEL attempt and its row is Closed, so
+    /// another worker may be asked.
+    SettledDeferredFelRefusal(ApiError),
     Hold(ApiError),
 }
 impl From<ApiError> for AdaptiveOriginFailure {
@@ -536,11 +538,16 @@ pub(super) async fn deferred_fel_retry_after_fence(
     may_retry: bool,
     error: ApiError,
 ) -> AdaptiveOriginFailure {
-    if may_retry
-        && error.code() == Some(crate::media_sessions::ADAPTIVE_PROCESSED_CAPACITY_REFUSED)
-        && policy_refusal_retry_ready(state, claim, deadline).await
+    use crate::media_sessions::AdaptiveProcessedRefusal;
+    // One worker's unverified recipe says nothing about the next worker.
+    let another_worker_may_answer = match error.code().and_then(AdaptiveProcessedRefusal::from_code)
     {
-        AdaptiveOriginFailure::SettledDeferredFelCapacity(error)
+        Some(AdaptiveProcessedRefusal::AdmissionLimit) => may_retry,
+        Some(AdaptiveProcessedRefusal::RecipeUnverified) => true,
+        Some(AdaptiveProcessedRefusal::CleanupPending) | None => false,
+    };
+    if another_worker_may_answer && policy_refusal_retry_ready(state, claim, deadline).await {
+        AdaptiveOriginFailure::SettledDeferredFelRefusal(error)
     } else {
         AdaptiveOriginFailure::Hold(error)
     }

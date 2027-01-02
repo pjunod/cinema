@@ -12,7 +12,7 @@ class MeridianPreferencesStoreTest {
         val store = SettingsStore(context)
         val original = store.flow.first().preferences
         try {
-            val baseline = original.copy(posterSize = PosterSize.ExtraLarge, homeGrouping = HomeGrouping.Library, libraryPresentation = LibraryPresentation.Grid)
+            val baseline = original.copy(posterSize = PosterSize.ExtraLarge, libraryPresentation = LibraryPresentation.Grid)
             for (layout in ViewerLayout.entries) for (theme in ThemeId.entries) for (appearance in Appearance.entries) {
                 val expected = baseline.copy(layout = layout, theme = theme, appearance = appearance)
                 store.saveViewerPreferences(expected)

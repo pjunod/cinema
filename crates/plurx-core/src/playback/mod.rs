@@ -555,6 +555,9 @@ pub struct RenderCaps {
     /// this whole type exists to end, and it would have been widened from
     /// Profile 5 to every HDR title.
     pub hdr10_max_height: i64,
+    /// An HDR10 encode on this node can carry a burned subtitle
+    /// (`TranscodeManager::hdr10_burn_with_preference`).
+    pub hdr10_burn: bool,
     /// This build can convert Dolby Vision Profile 7 RPUs to Profile 8.1 on
     /// the way through a copy (PLAYBACK-CAPS-V2-PLAN §4.8).
     ///
@@ -583,6 +586,7 @@ impl RenderCaps {
             dolby_vision_p5_render: false,
             hdr10_passthrough: false,
             hdr10_max_height: 0,
+            hdr10_burn: false,
             dolby_vision_convert: false,
             video_codec_tags_recorded: false,
         }
@@ -595,6 +599,7 @@ impl RenderCaps {
             dolby_vision_p5_render: true,
             hdr10_passthrough: true,
             hdr10_max_height: HDR10_MAX_MEASURED_HEIGHT,
+            hdr10_burn: true,
             dolby_vision_convert: true,
             // A catalogue fact, not a renderer: a caller that knows it says so.
             video_codec_tags_recorded: false,
@@ -1228,12 +1233,26 @@ pub fn is_dolby_vision(file: &MediaFile) -> bool {
 /// | Case | base range (no burn) | Verdict |
 /// |---|---|---|
 /// | HDR copy / remux / direct | `dolby_vision` · `hdr10` · `hlg` | refuse |
-/// | HDR source, transcode negotiated to HDR10 | `hdr10` | refuse — the burn would drop the grade |
+/// | HDR source, transcode negotiated to HDR10, `burn_keeps_hdr10` | `hdr10` | allow |
+/// | HDR source, transcode negotiated to HDR10, otherwise | `hdr10` | refuse — the burn would drop the grade |
 /// | HDR source, transcode already tone-mapped | `sdr` | allow |
 /// | SDR source, any method | `sdr` | allow |
+///
+/// `burn_keeps_hdr10` says that this plan already encodes HDR10 and that this
+/// node draws subtitles into it at their own brightness. It is false for a
+/// copy: burning would replace those pictures with an encode.
 #[must_use]
-pub fn burn_would_discard_hdr(base_delivered_range: &str, requires_burn: bool) -> bool {
-    requires_burn && matches!(base_delivered_range, "dolby_vision" | "hdr10" | "hlg")
+pub fn burn_would_discard_hdr(
+    base_delivered_range: &str,
+    requires_burn: bool,
+    burn_keeps_hdr10: bool,
+) -> bool {
+    requires_burn
+        && match base_delivered_range {
+            "dolby_vision" | "hlg" => true,
+            "hdr10" => !burn_keeps_hdr10,
+            _ => false,
+        }
 }
 
 /// The dynamic range of the bytes a delivery actually puts on the wire —
