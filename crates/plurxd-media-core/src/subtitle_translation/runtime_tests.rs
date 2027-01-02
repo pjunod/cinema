@@ -1039,7 +1039,7 @@ async fn a_range_whose_gpu_engine_fails_completes_on_the_cpu() {
             false,
             "inference_failed",
         ),
-        ("killed part way", killed, false, "inference_failed"),
+        ("killed part way", killed, false, "inference_killed"),
         ("no backend", recognizer(vtt), false, "inference_failed"),
         ("file replaced", healthy, true, "packaged_engine_changed"),
     ] {
