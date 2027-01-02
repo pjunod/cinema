@@ -21,14 +21,16 @@ effort's own docs/status/<YYYY-MM-DD>-<slug>.md instead (docs/status/README.md).
   Top bar beside the Side rail (still the default), in Marquee and Encore on
   tablets. Next: land; the owner has not yet seen it on a tablet. Contract:
   [Encore](../clients/ENCORE-DESIGN-CONTRACT.md).
-- **2027-01-01 · Android plays through a keyframe group larger than its buffer target:** owner
-  Claude (E-0EDA741161). A remux of a 4K title froze on a tablet at the same
-  media time on every retry and ended in `ERROR_CODE_FAILED_RUNTIME_CHECK`: a
-  42 MB keyframe group, pictures ahead of sound, against a 32 MiB buffer
-  target, so loading stopped with nothing to play. A playing player short of
-  five seconds now loads up to twice its target; a larger group still fails
+- **2027-01-01 · A progressive copy sends sound beside its pictures:** owner
+  Claude (E-0EDA741161). The server cut `stream.mp4` only at keyframes, so a
+  4K title sent up to 64.6 MiB of pictures before their sound and a tablet
+  could not hold it; the larger client buffer of 2027-01-01 only moved the
+  freeze from 0:38 to 6:35. A fragment now also ends after a second. The app
+  also took its own ten-second rewind for progress and reopened for ever; it
+  now reopens once and then says so
   ([buffer budget](../clients/ANDROID-DISPLAY-MODE-AND-BUFFER-BUDGET.md)).
-  Next: land, then the owner replays WandaVision S01E02 on the tablet.
+  Next: land, deploy, measure the whole episode, then the owner plays
+  WandaVision S01E02 past 6:35 on the tablet.
 - **2026-12-31 · Voice seeking on Apple TV and Google TV:** Claude (E-BB9EBB12DC). Apple: "skip ahead 45 seconds" moved a fixed 10 seconds because the skip targets ignored the interval the command carries; they now use it. Confirmed by voice on an Apple TV 4K: the shipped build moved 10 seconds, the fixed one moved 45 and 90. Siri already reached the player, so no audio-session change was needed. Android: a film's media session published the delivery's timeline, which reads as a live stream with no seek action while a rolling server session is growing; it now publishes the film and seeks in film time. That state was shown on an emulator. On a Hisense Google TV the shipped build already sought by voice in every case tried, and the fixed build did too. Not covered: shared-library playback has no media session or remote commands. Next: review, lane, land.
 - **2026-12-31 · "What was that?" subtitle replay:** Claude, `E-E3FC3E2430`, issue #3378. Built for the Apple TV and Android TV library players: a held Select/OK or the first transport button goes back about 30 seconds with subtitles on. Unit tests, the tvOS held-Select journey and Android's instrumented control tests pass; not yet seen with a real subtitle track on a device. The shared-library player on both and Android's downloads player followed in a second change (unit tests only; nothing run against a second server or on a device). [Design](../clients/SUBTITLE-REPLAY.md).
 - **2026-12-31 · About in Apple's shared-title player:** Claude, `claude/shared-player-about`. A title from another server now has the same About as an own one in Encore: the shelf under the controls on Apple TV, the bar on iPhone and iPad, reading the other server's synopsis. The own player and the shared one draw it from the same parts. Next: review and the lane. [Contract](../clients/ENCORE-DESIGN-CONTRACT.md).
