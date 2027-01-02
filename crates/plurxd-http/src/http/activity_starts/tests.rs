@@ -235,6 +235,72 @@ fn index_now_retries_enqueues_or_joins() {
     assert_eq!(action(5, None), json!({"kind": "none"}));
 }
 
+#[test]
+fn an_ingress_can_name_the_published_video_method_without_the_owners_log() {
+    use crate::delivery::Method;
+    let recorded = |route, published_method| {
+        crate::playstart::StartAttemptRecord {
+            at_unix_ms: 1_700_000_000_000,
+            user_id: 1,
+            file_id: 9,
+            attempt: "fresh".to_owned(),
+            session_id: Some("remote".to_owned()),
+            route: Some(route),
+            published_method,
+            refusal: None,
+            refusal_message: None,
+            client_build: "tvos/300".to_owned(),
+            owner_node: Some("node-b".to_owned()),
+            phases: String::new(),
+            authority_reads: 0,
+            local_reads: 0,
+            mutations: 0,
+            store_ms: 0,
+            elapsed_ms: 17,
+        }
+        .into_event()
+    };
+    let project = |event: &PlaybackEvent, facts: Option<&SessionFacts>| {
+        let deadline = i64::try_from(START_DEADLINE.as_millis()).expect("deadline fits i64");
+        row_from_attempt(event, "node-a", None, facts, event.at_unix_ms + deadline).expect("create")
+    };
+    for (route, method, engine) in [
+        ("vod", Method::HlsCopy, "copy"),
+        ("rolling", Method::Transcode, "transcode"),
+    ] {
+        let event = recorded(route, Some(method));
+        let row = project(&event, None);
+        assert_eq!(row.engine.as_deref(), Some(engine));
+        assert_eq!(row.owner_node.as_deref(), Some("node-b"));
+        assert_eq!(row.route.as_deref(), Some(route));
+        assert_eq!(row.outcome, "unobserved");
+        assert_eq!(row.ttff_ms, None);
+        assert_eq!(row.first_publication_ms, None);
+        assert_eq!(row.rolling_reason, None);
+        assert_eq!(row.encoder, None);
+    }
+    let local = SessionFacts {
+        engine: Some("transcode".to_owned()),
+        ..SessionFacts::default()
+    };
+    let copy = recorded("vod", Some(Method::HlsCopy));
+    assert_eq!(
+        project(&copy, Some(&local)).engine.as_deref(),
+        Some("transcode")
+    );
+    assert_eq!(project(&recorded("vod", None), None).engine, None);
+    assert_eq!(
+        project(&recorded("direct", Some(Method::HlsCopy)), None).engine,
+        None
+    );
+    let mut stale = copy;
+    stale.reason = Some("startup_timeout".to_owned());
+    assert_eq!(project(&stale, None).engine, None);
+    stale.reason = None;
+    stale.extra = Some(r#"{"engine":"untrusted"}"#.into());
+    assert_eq!(project(&stale, None).engine, None);
+}
+
 /// The sidecar half and the page: a create, its first frame and a refusal
 /// come back as the rows the Activity tab explains.
 #[tokio::test]
@@ -251,6 +317,7 @@ async fn the_local_page_joins_creates_with_what_the_client_reported() {
             attempt: attempt.to_owned(),
             session_id: session.map(str::to_owned),
             route: session.map(|_| "rolling"),
+            published_method: None,
             refusal: refusal.map(str::to_owned),
             refusal_message: None,
             client_build: "ios/86".to_owned(),
@@ -445,6 +512,7 @@ async fn an_old_page_is_settled_by_its_own_reports_not_the_newest_on_the_node() 
             attempt: "old".to_owned(),
             session_id: Some("s-old".to_owned()),
             route: Some("rolling"),
+            published_method: None,
             refusal: None,
             refusal_message: None,
             client_build: "tvos/300".to_owned(),
@@ -530,6 +598,7 @@ async fn a_full_page_carries_every_create_of_its_last_millisecond() {
             attempt: attempt.to_owned(),
             session_id: Some(format!("s-{attempt}")),
             route: Some("rolling"),
+            published_method: None,
             refusal: None,
             refusal_message: None,
             client_build: "web/Chrome".to_owned(),
@@ -641,6 +710,7 @@ mod fleet {
             attempt: attempt.to_owned(),
             session_id: Some(format!("s-{attempt}")),
             route: Some("rolling"),
+            published_method: None,
             refusal: None,
             refusal_message: None,
             client_build: "web/Chrome".to_owned(),

@@ -821,6 +821,7 @@ impl StartAttempts {
 pub struct CreateNote {
     attempt: Option<String>,
     owner_node: Option<String>,
+    published_method: Option<Method>,
 }
 
 impl CreateNote {
@@ -838,6 +839,12 @@ impl CreateNote {
     }
     pub fn owner_node(&self) -> Option<&str> {
         self.owner_node.as_deref()
+    }
+
+    /// The owner chose this method after normalization. Replays only know
+    /// the saved reply, whose encoder can say "vod" for both engines.
+    pub fn published_method(&self) -> Option<Method> {
+        self.published_method
     }
 }
 
@@ -871,9 +878,11 @@ pub fn note_create_attempt(attempt: &str) {
 }
 
 /// The node that owns the session this create published.
-pub fn note_create_owner(owner_node: &str) {
+pub fn note_create_owner(owner_node: &str, published_method: Option<Method>) {
     let _ = CREATE_NOTE.try_with(|note| {
-        note.lock().unwrap_or_else(|e| e.into_inner()).owner_node = Some(owner_node.to_owned());
+        let mut note = note.lock().unwrap_or_else(|e| e.into_inner());
+        note.owner_node = Some(owner_node.to_owned());
+        note.published_method = published_method;
     });
 }
 
@@ -887,6 +896,8 @@ pub struct StartAttemptRecord {
     pub session_id: Option<String>,
     /// `vod` or `rolling` once the create got far enough to know.
     pub route: Option<&'static str>,
+    /// Video method of the accepted HLS result when this create published it.
+    pub published_method: Option<Method>,
     /// The refusal's `code`, or `http_<status>` for a refusal that carries
     /// none, which is itself the finding.
     pub refusal: Option<String>,
@@ -930,7 +941,7 @@ fn clip_text(value: &str, max: usize) -> String {
 
 impl StartAttemptRecord {
     pub fn into_event(self) -> plurx_core::domain::PlaybackEvent {
-        let extra = serde_json::json!({
+        let mut extra = serde_json::json!({
             "phases": parse_phases(&self.phases),
             "authority_reads": self.authority_reads,
             "local_reads": self.local_reads,
@@ -940,6 +951,18 @@ impl StartAttemptRecord {
             "owner_node": self.owner_node,
             "client_build": clip_text(&self.client_build, 48),
         });
+        // A refusal can race publication after the caller's deadline. Its
+        // attempt has no delivered video, even if the owner filled the note.
+        if self.refusal.is_none()
+            && self.session_id.is_some()
+            && matches!(self.route, Some("vod" | "rolling"))
+        {
+            match self.published_method {
+                Some(Method::HlsCopy) => extra["engine"] = "copy".into(),
+                Some(Method::Transcode) => extra["engine"] = "transcode".into(),
+                _ => {}
+            }
+        }
         plurx_core::domain::PlaybackEvent {
             at_unix_ms: self.at_unix_ms,
             user_id: Some(self.user_id),
@@ -1178,6 +1201,7 @@ fn note_started(
                     attempt,
                     session_id: None,
                     route: Some(route),
+                    published_method: None,
                     refusal: None,
                     refusal_message: None,
                     client_build,
@@ -1757,7 +1781,7 @@ mod start_record_tests {
             .expect("runtime");
         let (result, note) = runtime.block_on(with_create_note(async {
             note_create_attempt("claim-a");
-            note_create_owner("node-b");
+            note_create_owner("node-b", Some(Method::HlsCopy));
             // A future the caller's timeout drops mid-flight has still said
             // what it reached.
             tokio::time::timeout(Duration::from_millis(5), std::future::pending::<()>()).await
@@ -1765,6 +1789,7 @@ mod start_record_tests {
         assert!(result.is_err());
         assert_eq!(note.attempt(), Some("claim-a"));
         assert_eq!(note.owner_node(), Some("node-b"));
+        assert_eq!(note.published_method(), Some(Method::HlsCopy));
         // Outside a scope the notes are no-ops, not panics.
         note_create_attempt("ignored");
     }
@@ -1790,6 +1815,7 @@ mod start_record_tests {
             attempt: "claim-a".to_owned(),
             session_id: Some("session-a".to_owned()),
             route: Some("rolling"),
+            published_method: Some(Method::Transcode),
             refusal: Some("startup_timeout".to_owned()),
             refusal_message: Some("exceeded".to_owned()),
             client_build: "web/Chrome\nforged".to_owned(),
@@ -1813,6 +1839,7 @@ mod start_record_tests {
         let extra: serde_json::Value =
             serde_json::from_str(event.extra.as_deref().expect("extra")).expect("JSON");
         assert_eq!(extra["owner_node"], "node-b");
+        assert!(extra.get("engine").is_none(), "the create timed out");
         assert_eq!(
             extra["client_build"], "web/Chromeforged",
             "control characters dropped"

@@ -5667,6 +5667,7 @@ fn emit_start_attempt(
             refusal_message,
             client_build: context.client_build,
             owner_node: context.note.owner_node().map(str::to_owned),
+            published_method: context.note.published_method(),
             phases: context.phases,
             authority_reads: context.authority_reads,
             local_reads: context.local_reads,
@@ -6485,7 +6486,7 @@ async fn create_with_purpose_attempt(
                         route.owner_epoch,
                     );
                 }
-                crate::playstart::note_create_owner(&route.owner_node_id);
+                crate::playstart::note_create_owner(&route.owner_node_id, None);
                 crate::playstart::note_replayed_create(
                     state.playstart_deps(),
                     &user,
@@ -6594,7 +6595,7 @@ async fn create_with_purpose_attempt(
                             route.owner_epoch,
                         );
                     }
-                    crate::playstart::note_create_owner(&route.owner_node_id);
+                    crate::playstart::note_create_owner(&route.owner_node_id, None);
                     crate::playstart::note_replayed_create(
                         state.playstart_deps(),
                         &user,
@@ -8543,7 +8544,7 @@ async fn create_with_purpose_attempt(
             }
         }
     }
-    crate::playstart::note_create_owner(&published_route.owner_node_id);
+    crate::playstart::note_create_owner(&published_route.owner_node_id, Some(method));
     if library_channel.is_none() {
         let tag = crate::playstart::AttemptTag {
             attempt: request_claim_id.clone(),
