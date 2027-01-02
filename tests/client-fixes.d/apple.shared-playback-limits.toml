@@ -15,3 +15,27 @@ source = "clients/apple/Sources/SharedPlaybackLimits.swift"
 source_anchor = "func restriction(_ quality: PlaybackQuality) -> String?"
 test = "clients/apple/Tests/SharedPlaybackModelsTests.swift"
 test_anchor = "func testDeviceQualityCanBeRaisedWithoutResettingToAuto() async throws"
+
+[[fixes]]
+id = "apple.shared-remote-original-preplay"
+commits = ["1a81fbddfd622f3d34c7723f68cf685881d008ed"]
+source = "clients/apple/Sources/SharedPlaybackPreview.swift"
+source_anchor = "admission: admission, activate: prepare"
+test = "clients/apple/Tests/EncoreSharedTitleTests.swift"
+test_anchor = "func testRemoteOriginalOnlyPreparesUntilExplicitPlay("
+
+[[fixes]]
+id = "apple.shared-delivered-version"
+commits = ["1a81fbddfd622f3d34c7723f68cf685881d008ed"]
+source = "clients/apple/Sources/SharedPlaybackLimits.swift"
+source_anchor = "var outputHeight: Int?"
+test = "clients/apple/Tests/SharedPlaybackModelsTests.swift"
+test_anchor = "func testDirectedVersionsUseMeasuredRungsAndLeavePlainOriginalAvailable("
+
+[[fixes]]
+id = "apple.shared-viewer-unknown-policy"
+commits = ["1a81fbddfd622f3d34c7723f68cf685881d008ed"]
+source = "clients/apple/Sources/SharedPlaybackLimits.swift"
+source_anchor = "var sourceUnknown = false"
+test = "clients/apple/Tests/SharedLibraryTests.swift"
+test_anchor = "func testViewerLimitHeaderKeepsOlderSourceUnknownOnTheBrowseRoute("
