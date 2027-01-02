@@ -3276,6 +3276,14 @@ async fn sharing_source_direct_status_retries_what_passes_and_retires_over_what_
     session.stop().await;
     fixture.shutdown().await;
 }
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_source_ten_minutes_of_published_segments_without_control() {
+    Box::pin(actual_source_range_delivery(
+        SourceFixtureMode::RangeSilentViewer,
+    ))
+    .await;
+}
+
 async fn actual_source_range_delivery(mode: SourceFixtureMode) {
     Box::pin(actual_source_range_delivery_with(mode, false)).await;
 }
@@ -3432,6 +3440,61 @@ async fn actual_source_range_delivery_with(mode: SourceFixtureMode, graft_mid_se
         String::from_utf8_lossy(&bytes)
     );
     assert!(bytes.starts_with(b"#EXTM3U"));
+    if matches!(mode, SourceFixtureMode::RangeSilentViewer) {
+        use std::time::{Duration, Instant};
+        // Consume only advertised segments. No control, no guessed request
+        // at the head and no unpublished-segment reanchor.
+        let mut text = String::from_utf8(bytes.to_vec()).expect("playlist");
+        if text.contains("#EXT-X-STREAM-INF") {
+            let variant = text
+                .lines()
+                .skip_while(|line| !line.starts_with("#EXT-X-STREAM-INF"))
+                .nth(1)
+                .expect("variant");
+            let (next, body) =
+                actual_range_resource(address, &operation, &fixture, &playlist, variant).await;
+            playlist = next;
+            text = String::from_utf8(body.to_vec()).expect("variant");
+        }
+        let mut seen = 0;
+        let mut seconds = 0.0;
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            let before = seen;
+            for (duration, uri) in text
+                .lines()
+                .zip(text.lines().skip(1))
+                .filter_map(|(tag, uri)| Some((tag.strip_prefix("#EXTINF:")?, uri)))
+                .skip(before)
+            {
+                let (_, body) =
+                    actual_range_resource(address, &operation, &fixture, &playlist, uri).await;
+                assert!(!body.is_empty());
+                seconds += duration.split(',').next().unwrap().parse::<f64>().unwrap();
+                seen += 1;
+            }
+            if text.contains("#EXT-X-ENDLIST") {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "production stopped at {seconds}s"
+            );
+            if seen == before {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            let uri = playlist["resource"]
+                .as_str()
+                .unwrap()
+                .rsplit('/')
+                .next()
+                .unwrap();
+            let (_, body) =
+                actual_range_resource(address, &operation, &fixture, &playlist, uri).await;
+            text = String::from_utf8(body.to_vec()).expect("reload");
+        }
+        assert!((seconds - 600.0).abs() < 0.2, "served {seconds} seconds");
+    }
     if matches!(
         mode,
         SourceFixtureMode::RangeAudioCopy
@@ -7097,7 +7160,8 @@ fn sharing_source_start_registry_refuses_ninth_retained_owner_without_evicting_u
     let grant = Uuid::new_v4();
     let viewer = "a".repeat(64);
     let mut value = fixture();
-    for _ in 0..8 {
+    for n in 0..8 {
+        let viewer = format!("{n:064x}");
         value["session"]["request_id"] = json!(Uuid::new_v4());
         let input = parse(&value).expect("request");
         assert!(
@@ -7118,6 +7182,32 @@ fn sharing_source_start_registry_refuses_ninth_retained_owner_without_evicting_u
         Err(SourceStartFailure::Capacity)
     ));
     assert_eq!(registry.entries.lock().expect("entries").len(), 8);
+    // A replacement for an existing viewer gets its own physical entry,
+    // even with all eight viewer slots held.
+    assert!(
+        registry
+            .register(
+                grant,
+                &format!("{:064x}", 1),
+                &parse(&value).expect("successor"),
+                &"d".repeat(64)
+            )
+            .expect("same viewer")
+            .1
+    );
+    value["session"]["request_id"] = json!(Uuid::new_v4());
+    let third = parse(&value).expect("third");
+    assert!(matches!(
+        registry.register(grant, &format!("{:064x}", 1), &third, &"d".repeat(64)),
+        Err(SourceStartFailure::Capacity)
+    ));
+    let mut other = parse(&value).expect("another film");
+    other.reference.file_id = plurx_core::sharing::SourceId::parse("9944").unwrap();
+    assert!(matches!(
+        registry.register(grant, &format!("{:064x}", 2), &other, &"d".repeat(64)),
+        Err(SourceStartFailure::Capacity)
+    ));
+    assert_eq!(registry.entries.lock().expect("entries").len(), 9);
 }
 #[test]
 fn sharing_source_start_registry_moves_a_joined_failed_start_to_the_settled_cache() {
@@ -7126,7 +7216,12 @@ fn sharing_source_start_registry_moves_a_joined_failed_start_to_the_settled_cach
     let viewer = "a".repeat(64);
     let mut value = fixture();
     let mut retained = Vec::new();
-    for _ in 0..8 {
+    for i in 0..8 {
+        let viewer = if i == 0 {
+            viewer.clone()
+        } else {
+            format!("{i:064x}")
+        };
         value["session"]["request_id"] = json!(Uuid::new_v4());
         let input = parse(&value).expect("request");
         let (entry, new) = registry

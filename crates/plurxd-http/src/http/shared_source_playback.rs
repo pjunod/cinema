@@ -345,7 +345,7 @@ enum SourceStartFailure {
     /// Only the Store's exact atomic no-claim proof constructs this result.
     RetargetUnassigned,
 }
-/// Starts one process may own at once.
+/// Distinct shared viewers. Bound physical overlap separately.
 const REGISTRY_SLOTS: usize = 8;
 impl SourceStartRegistry {
     /// Retry the releases that failed Starts still owe, when they are about to
@@ -424,7 +424,22 @@ impl SourceStartRegistry {
             entry.remember_authenticated_hash(authenticated_hash)?;
             return Ok((std::sync::Arc::clone(entry), false));
         }
-        if entries.len() >= REGISTRY_SLOTS {
+        // Each B incarnation has a distinct private playback ID. As in
+        // the guarded claim, only one additional owner can share the
+        // authenticated viewer's slot for this exact file.
+        let incoming = (grant, viewer, input.reference.file_id.as_str());
+        let mut viewers = std::collections::HashMap::new();
+        for entry in entries.iter() {
+            let key = (
+                entry.grant,
+                entry.viewer.as_str(),
+                entry.identity.reference.file_id.as_str(),
+            );
+            *viewers.entry(key).or_insert(0) += 1;
+        }
+        if viewers.get(&incoming).is_some_and(|owners| *owners >= 2)
+            || (viewers.len() >= REGISTRY_SLOTS && !viewers.contains_key(&incoming))
+        {
             return Err(SourceStartFailure::Capacity);
         }
         let entry = std::sync::Arc::new(SourceStartEntry {
@@ -1884,10 +1899,10 @@ struct SourceMediaPins {
 // An owned read job retains its actual Source barrier independently of the
 // waiting Body future. File drops before guard when the last owner goes away.
 struct SourceFileReader {
+    transfer: Option<std::sync::Arc<crate::source_custody::SharedDirectLease>>,
     file: std::sync::Mutex<SourceReadFile>,
     _pins: Option<SourceMediaPins>,
     guard: std::sync::Arc<crate::transcode::source_actor::SourceResponseGuard>,
-    _source_custody: Option<crate::source_custody::SourceCustody>,
 }
 const SOURCE_READ_JOB_LIMIT: usize = 8;
 pub(super) static SOURCE_READ_JOBS: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>> =
@@ -1921,16 +1936,10 @@ async fn source_file_body(
         #[cfg(target_os = "linux")]
         crate::vodserve::ReadyFile::Copy { .. } => return Err(unavailable()),
     };
-    let source_custody = match &guard.source_request {
-        Some(request) => Some(
-            request
-                .register(format!("range-{}-{len}", start.unwrap_or(0)))
-                .await
-                .map_err(|_| unavailable())?,
-        ),
+    let transfer = match &guard.source_request {
+        Some(session) => Some(session.ready().await.map_err(|_| unavailable())?),
         None => None,
     };
-    let source_observer = source_custody.as_ref().map(|custody| custody.observer());
     let conversion_guard = std::sync::Arc::clone(&guard);
     // Tokio may already own an outstanding blocking operation. The conversion
     // task is detached from waiter cancellation and holds the real barrier until
@@ -1942,6 +1951,7 @@ async fn source_file_body(
             std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(start))?;
         }
         Ok::<_, std::io::Error>(std::sync::Arc::new(SourceFileReader {
+            transfer,
             file: std::sync::Mutex::new(SourceReadFile {
                 file: Some(file),
                 #[cfg(test)]
@@ -1949,7 +1959,6 @@ async fn source_file_body(
             }),
             _pins: pins,
             guard: conversion_guard,
-            _source_custody: source_custody,
         }))
     });
     let reader = tokio::select! {biased;
@@ -1957,39 +1966,22 @@ async fn source_file_body(
         result=conversion=>result.map_err(|_|unavailable())?.map_err(|_|unavailable())?,
     };
     let stream = futures_util::stream::try_unfold(
-        (
-            reader,
-            len,
-            source_observer,
-            None::<plurx_core::store::background_jobs_resources::SourceServiceGrant>,
-            0_u64,
-        ),
-        |(reader, remaining, observer, mut grant, mut used)| async move {
+        (reader, len),
+        |(reader, remaining)| async move {
             if remaining == 0 {
                 return Ok(None);
             }
-            if let (Some(observer), Some(current)) = (&observer, &grant) {
-                let now = crate::fragment_index_cluster::unix_ms();
-                if used >= current.foreground_bytes && now < current.expires_at_ms {
-                    observer.idle().await.map_err(std::io::Error::other)?;
-                    tokio::select! { biased;
+            let chunk = remaining.min(64 * 1024) as usize;
+            let (size, read_activity) = match &reader.transfer {
+                Some(session) => {
+                    let (count, activity) = tokio::select! {biased;
                         ()=reader.guard.cancelled()=>return Err(std::io::Error::other("Source body retired")),
-                        ()=tokio::time::sleep(std::time::Duration::from_millis((current.expires_at_ms-now) as u64))=>{},
-                    }
+                        reserved=session.reserve_read(chunk)=>reserved?,
+                    };
+                    (count, Some(activity))
                 }
-                if used >= current.foreground_bytes
-                    || crate::fragment_index_cluster::unix_ms() >= current.expires_at_ms
-                {
-                    observer.refill().await.map_err(std::io::Error::other)?;
-                    grant = Some(
-                        observer
-                            .transfer_epoch()
-                            .await
-                            .map_err(std::io::Error::other)?,
-                    );
-                    used = 0;
-                }
-            }
+                None => (chunk, None),
+            };
             // Wait for a read slot rather than failing a live body: a long
             // direct body and a segment share these slots. Retirement still
             // ends the wait at once.
@@ -1998,14 +1990,6 @@ async fn source_file_body(
                 permit=std::sync::Arc::clone(&SOURCE_READ_JOBS).acquire_owned()=>permit.map_err(|_| std::io::Error::other("Source read capacity"))?,
             };
             let job_reader = std::sync::Arc::clone(&reader);
-            let allowance = grant.as_ref().map_or(64 * 1024, |grant| {
-                grant.foreground_bytes.saturating_sub(used)
-            });
-            let size = remaining.min(64 * 1024).min(allowance) as usize;
-            let read_activity = match &observer {
-                Some(observer) => Some(observer.begin_read().await.map_err(std::io::Error::other)?),
-                None => None,
-            };
             let job = tokio::task::spawn_blocking(move || {
                 let read_activity = read_activity;
                 use std::io::Read;
@@ -2048,22 +2032,9 @@ async fn source_file_body(
                     "Source resource truncated",
                 ));
             }
-            if grant.is_none() {
-                if let Some(observer) = &observer {
-                    grant = Some(
-                        observer
-                            .transfer_epoch()
-                            .await
-                            .map_err(std::io::Error::other)?,
-                    );
-                }
-            }
             let count = bytes.len() as u64;
             let remaining = remaining - count;
-            Ok(Some((
-                bytes::Bytes::from(bytes),
-                (reader, remaining, observer, grant, used + count),
-            )))
+            Ok(Some((bytes::Bytes::from(bytes), (reader, remaining))))
         },
     );
     Ok(axum::body::Body::from_stream(stream))
@@ -3750,6 +3721,7 @@ pub(crate) enum SourceFixtureMode {
     /// carries the scan's profile, started through a receiver that affirms
     /// bounded ranges, so the Source runs its growing copy owner.
     RangeCopy,
+    RangeSilentViewer,
     RangeSplitCopy,
     /// [`Self::RangeCopy`] in Matroska with two embedded SubRip tracks,
     /// started with native subtitles and the first track selected.
@@ -4279,7 +4251,11 @@ async fn build_real_source_start_fixture_with_custody(
             "-vf",
             "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709",
             "-t",
-            "4",
+            if matches!(mode, SourceFixtureMode::RangeSilentViewer) {
+                "600"
+            } else {
+                "4"
+            },
             "-c:v",
             "libx264",
             "-profile:v",
@@ -4634,8 +4610,12 @@ async fn build_real_source_start_fixture_with_custody(
         // The scan's profile for the generated H.264 source.
         client
             .execute(
-                "UPDATE files SET video_profile='High',duration_ms=4000 WHERE id=1",
-                hiqlite::params!(),
+                "UPDATE files SET video_profile='High',duration_ms=$1 WHERE id=1",
+                hiqlite::params!(if matches!(mode, SourceFixtureMode::RangeSilentViewer) {
+                    600000_i64
+                } else {
+                    4000_i64
+                }),
             )
             .await
             .expect("scanned H.264 profile");

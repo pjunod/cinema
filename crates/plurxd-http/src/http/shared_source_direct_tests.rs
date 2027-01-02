@@ -358,7 +358,21 @@ async fn sharing_source_direct_range_matches_local_serve_file_range() {
         (Method::GET, s(&["bytes=0-1", "bytes=2-3"]), false),
         (Method::HEAD, s(&["bytes=0-1"]), false),
     ];
-    assert_matches_local(&fixture, &session, &peer, &cases).await;
+    // A range finishes, but the session's lease remains. More opens
+    // through either protocol must spend the same foreground allocation.
+    let client = fixture.selected.local_client().expect("actual voter");
+    let lease = || async {
+        let mut rows = client.query_consistent(
+            "SELECT lease_id FROM source_leases WHERE owner_kind='playback' AND json_extract(owner_json,'$.producer_attempt')='shared-direct'",
+            hiqlite::params!(),
+        ).await.expect("direct lease");
+        assert_eq!(rows.len(), 1);
+        rows[0].get::<String>("lease_id")
+    };
+    assert_matches_local(&fixture, &session, &peer, &cases[..1]).await;
+    let first = lease().await;
+    assert_matches_local(&fixture, &session, &peer, &cases[1..]).await;
+    assert_eq!(first, lease().await);
     peer.stop().await;
     fixture.shutdown().await;
 }

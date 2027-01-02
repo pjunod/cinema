@@ -2586,7 +2586,8 @@ async fn sharing_source_capacity_keeps_expired_and_resolved_starts_until_proven_
         let (grant, credential) = setup(&store).await;
         let mut bindings = Vec::new();
         for n in 0..4 {
-            let i = intent(&store, grant, &credential, &format!("grant-{n}")).await;
+            let mut i = intent(&store, grant, &credential, &format!("grant-{n}")).await;
+            i.request.principal = PlaybackPrincipal::sharing(grant, &format!("{n:064x}")).unwrap();
             let b = match store
                 .claim_source_media_session(&i, &proof())
                 .await
@@ -2612,7 +2613,7 @@ async fn sharing_source_capacity_keeps_expired_and_resolved_starts_until_proven_
         for index in 1..=2 {
             let other = more_grant(&store, grant, index).await;
             for n in 0..2 {
-                let i = intent_hash(
+                let mut i = intent_hash(
                     &store,
                     other,
                     &credential,
@@ -2620,6 +2621,8 @@ async fn sharing_source_capacity_keeps_expired_and_resolved_starts_until_proven_
                     format!("{:064x}", index + 100),
                 )
                 .await;
+                i.request.principal =
+                    PlaybackPrincipal::sharing(other, &format!("{n:064x}")).unwrap();
                 assert!(matches!(
                     store
                         .claim_source_media_session(&i, &proof())
@@ -2639,6 +2642,28 @@ async fn sharing_source_capacity_keeps_expired_and_resolved_starts_until_proven_
             SourceClaimOutcome::Capacity(SourceCapacity::SourceSlots)
         ));
         assert_eq!(count(&store, "sharing_source_session_bindings").await, 8);
+        // Both viewer limits are full. Another incarnation of the same
+        // viewer costs no new slot, but must acquire its own binding.
+        let mut successor = intent(&store, grant, &credential, "replacement").await;
+        successor.request.principal =
+            PlaybackPrincipal::sharing(grant, &format!("{:064x}", 1)).unwrap();
+        assert!(matches!(
+            store
+                .claim_source_media_session(&successor, &proof())
+                .await
+                .unwrap(),
+            SourceClaimOutcome::Acquired(_)
+        ));
+        let mut third = intent(&store, grant, &credential, "third-overlap").await;
+        third.request.principal = successor.request.principal.clone();
+        assert!(matches!(
+            store
+                .claim_source_media_session(&third, &proof())
+                .await
+                .unwrap(),
+            SourceClaimOutcome::Capacity(SourceCapacity::GrantSlots)
+        ));
+        assert_eq!(count(&store, "sharing_source_session_bindings").await, 9);
         assert_eq!(
             store
                 .release_source_never_dispatched(&bindings[0])

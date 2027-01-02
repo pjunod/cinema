@@ -1222,3 +1222,50 @@ async fn processed_successor_decline_reports_only_on_its_live_b_generation() {
         assert!(!superseding(&predecessor), "ordinary session remains live");
     }
 }
+
+#[tokio::test]
+async fn shared_processed_busy_waits_for_capacity_then_stages_from_current_position() {
+    let registry = ReceiverStartRegistry::default();
+    let state = Arc::new(crate::http::source_actor_test_state());
+    let predecessor = registered(&registry, "before", "player", 1);
+    publish_hls(&predecessor);
+    predecessor.state.lock().unwrap().handoff.processed_offer = true;
+    let actor = ReceiverStartActor(predecessor.clone());
+    let mut exchange = request(&generation(&predecessor), 1, selection());
+    let dispatch = actor.observe_ask(&state, &exchange, true).expect("offer");
+    let successor = registered(&registry, "after", "player", 1);
+    assert!(actor.install_successor(
+        &ReceiverStartActor(successor.clone()),
+        dispatch.digest,
+        clock_ms() + SUCCESSOR_DEADLINE_MS,
+        true
+    ));
+    {
+        let mut owner = successor.state.lock().unwrap();
+        owner.start = Some(Err(ReceiverStartError::NotYet(
+            crate::sharing_client::StartRetry {
+                code: crate::sharing_client::StartRetryCode::Overloaded,
+                retry_after_secs: 1,
+            },
+        )));
+        owner.retired = true;
+    }
+    assert!(actor.observe_ask(&state, &exchange, true).is_none());
+    {
+        let mut owner = predecessor.state.lock().unwrap();
+        let wait = owner.handoff.processed_wait.as_mut().expect("retained");
+        wait.refused(
+            std::time::Instant::now() - Duration::from_secs(31),
+            Duration::ZERO,
+        );
+    }
+    exchange.position_ms += 31000;
+    exchange.sequence += 1;
+    assert!(
+        actor
+            .observe_ask(&state, &exchange, true)
+            .expect("later trial")
+            .processed_upgrade
+    );
+    assert!(actor.observe_ask(&state, &exchange, true).is_none());
+}
