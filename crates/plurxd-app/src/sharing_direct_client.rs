@@ -47,7 +47,7 @@ impl PeerConnection {
         if body.len() > 128 * 1024 {
             return Err(PeerError::InvalidResponse);
         }
-        let head_deadline = tokio::time::Instant::now() + DIRECT_HEAD_DEADLINE;
+        let head_deadline = self.sender.head_deadline(DIRECT_HEAD_DEADLINE);
         let response = tokio::time::timeout_at(head_deadline, async {
             let mut auth = HeaderValue::from_str(&format!("CinemaShare {}", credential.expose()))
                 .map_err(|_| PeerError::InvalidResponse)?;
@@ -128,9 +128,8 @@ impl PeerConnection {
             if !bytes.is_empty() {
                 return Err(PeerError::InvalidResponse);
             }
-            // Close and join the actual upstream socket before answering.
-            self.connection.abort();
-            let _ = (&mut self.connection).await;
+            // Only a single-use socket is closed here.
+            self.finish_one_shot().await;
             Body::empty()
         } else {
             relay_body(

@@ -264,6 +264,66 @@ async fn sharing_source_finished_responses_leave_a_keep_alive_connection_usable(
         settled_to(0, 1).await;
         assert_eq!(actor.settlement_status(), None, "the session is live");
 
+        // The durable ledger must still be checked for every resource.
+        // Its existing open slot is replayed without a register or ACK.
+        if let Some(sender) = h2_sender.as_mut() {
+            let writes = || {
+                entry
+                    .registration_gate
+                    .1
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            };
+            assert!(writes() > 0, "an actual connection registered");
+            let mut resource = "index.m3u8".to_owned();
+            // A spent viewer budget must elicit a typed retry and leave
+            // the same channel usable for the next request.
+            for (i, budget_ms) in [1u32, 8000, 8000, 8000].into_iter().enumerate() {
+                let before = writes();
+                recipe["resource"] = json!(resource);
+                let mut request = axum::http::Request::builder()
+                    .method("POST")
+                    .uri(format!("{sessions}/{request}/resources"))
+                    .body(axum::body::Body::from(
+                        serde_json::to_vec(&recipe).expect("resource recipe"),
+                    ))
+                    .expect("resource request");
+                *request.headers_mut() = fixture.headers.clone();
+                request
+                    .headers_mut()
+                    .insert("x-plurx-budget-ms", budget_ms.into());
+                let reply = sender.send_request(request).await.expect("H2 resource");
+                let status = reply.status();
+                if i == 0 {
+                    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+                    assert_eq!(reply.headers()[axum::http::header::RETRY_AFTER], "1");
+                    let answer =
+                        axum::body::to_bytes(axum::body::Body::new(reply.into_body()), 4096)
+                            .await
+                            .expect("typed refusal");
+                    assert_eq!(
+                        serde_json::from_slice::<Value>(&answer).expect("retry JSON")["code"],
+                        crate::sharing_client::SOURCE_LIVE_RETRY_CODE
+                    );
+                    continue;
+                }
+                assert_eq!(status, StatusCode::OK);
+                let bytes =
+                    axum::body::to_bytes(axum::body::Body::new(reply.into_body()), 4 * 1024 * 1024)
+                        .await
+                        .expect("whole resource");
+                assert!(!bytes.is_empty());
+                if i == 1 {
+                    resource = std::str::from_utf8(&bytes)
+                        .expect("media playlist")
+                        .lines()
+                        .find(|line| !line.starts_with('#') && !line.is_empty())
+                        .expect("segment URI")
+                        .to_owned();
+                } else {
+                    assert_eq!(writes() - before, 0, "durable custody writes per segment");
+                }
+            }
+        }
         // The connection still has an owner: retiring the Source closes it,
         // and settles only after it has closed.
         let retire = tokio::spawn({

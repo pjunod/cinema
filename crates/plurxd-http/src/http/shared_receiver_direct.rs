@@ -51,53 +51,43 @@ impl ReceiverStartActor {
             && recipe.file_id == reference.file_id
             && recipe.file_revision == reference.revision
     }
-    /// One relayed direct byte request, in a bounded counted task: a cancelled
-    /// HTTP waiter cannot abandon a sent Source request or its nested dial and
-    /// body jobs, and the upstream driver retains the same custody.
-    pub(super) async fn open_source_direct(
+    async fn open_source_direct(
         &self,
         state: &AppState,
         demand: &DirectByteRequest,
+        deadline: Instant,
     ) -> Result<crate::sharing_client::SourcePeerDirect, ReceiverStartError> {
         let lifetime: Arc<dyn Send + Sync> = self.0.bodies.reserve()?;
         let actor = self.clone();
         let state = state.clone();
         let demand = demand.clone();
-        tokio::spawn(async move {
-            let custody = lifetime.clone();
-            let result = actor
-                .open_source_direct_owned(&state, &demand, lifetime)
-                .await;
-            drop(custody);
-            result
-        })
-        .await
-        .map_err(|_| ReceiverStartError::Unresolved)?
+        self.0
+            .requests
+            .direct
+            .open(demand.clone(), deadline, async move {
+                actor
+                    .open_source_direct_owned(&state, &demand, lifetime, deadline)
+                    .await
+            })
+            .await
     }
     async fn open_source_direct_owned(
         &self,
         state: &AppState,
         demand: &DirectByteRequest,
         lifetime: Arc<dyn Send + Sync>,
+        deadline: Instant,
     ) -> Result<crate::sharing_client::SourcePeerDirect, ReceiverStartError> {
         let (_, _, received) = self.current_delivery_attachment(state).await?;
         let direct = received
             .direct()
             .cloned()
             .ok_or(ReceiverStartError::Unsupported)?;
-        let expected = plurx_core::sharing::SharingIdentity {
-            server_id: self.0.intent.scope.source_server_id,
-            catalogue_epoch: self.0.intent.scope.catalogue_epoch,
-            created_at_ms: 0,
-        };
-        let (peer, _) = crate::sharing_client::PeerConnection::verified_with_lifetime(
-            &state.sharing,
-            std::slice::from_ref(&received.endpoint),
-            &expected,
-            lifetime,
-        )
-        .await
-        .map_err(peer_failure)?;
+        let (peer, _) = self
+            .channel(state, &received)
+            .media(self.channel_request(lifetime, deadline))
+            .await
+            .map_err(peer_failure)?;
         let known = received
             .lineage()
             .map_err(|_| ReceiverStartError::Unresolved)?;
@@ -145,6 +135,7 @@ pub(super) async fn receiver_direct(
     method: Method,
     request: axum::extract::Request,
 ) -> Response {
+    let deadline = Budget::viewer(request.headers(), request.extensions(), budget::DIRECT).0;
     let (mut parts, _) = request.into_parts();
     let Some(session) = session_query(parts.uri.query()) else {
         return refusal(StatusCode::BAD_REQUEST, "sharing_delivery_session_required");
@@ -235,6 +226,7 @@ pub(super) async fn receiver_direct(
                 viewer_id: proof.viewer_id(),
             },
             Some(connection),
+            Some(deadline),
         )
         .await
         {
@@ -254,10 +246,12 @@ pub(super) async fn receiver_direct(
         viewer_id,
         &connection,
         None,
+        deadline,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn receiver_direct_actor(
     state: AppState,
     actor: ReceiverStartActor,
@@ -266,6 +260,7 @@ pub(super) async fn receiver_direct_actor(
     viewer_id: i64,
     connection: &crate::SharingConnectionCancellation,
     context: Option<&forwarding::ReceiverForwardContext>,
+    deadline: Instant,
 ) -> Response {
     use futures_util::StreamExt;
     if viewer_id != actor.0.intent.user_id || !actor.direct_binds(reference) {
@@ -303,8 +298,11 @@ pub(super) async fn receiver_direct_actor(
             )
         }
     };
-    let opened = match actor.open_source_direct(&state, &demand).await {
+    let opened = match actor.open_source_direct(&state, &demand, deadline).await {
         Ok(opened) => opened,
+        Err(ReceiverStartError::ResourceBusy { retry_after_secs }) => {
+            return resource_busy_response(retry_after_secs).into_response()
+        }
         Err(ReceiverStartError::Capacity) => {
             return refusal(StatusCode::TOO_MANY_REQUESTS, "sharing_delivery_capacity")
         }

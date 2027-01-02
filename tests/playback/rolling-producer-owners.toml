@@ -3304,8 +3304,10 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-app/src/library_work.rs" = 5
 "crates/plurxd-app/src/maintenance_runs.rs" = 3
 "crates/plurxd-app/src/sharing_asset_client.rs" = 1
-"crates/plurxd-app/src/sharing_client.rs" = 4
+"crates/plurxd-app/src/sharing_client.rs" = 5
 "crates/plurxd-app/src/sharing_playback_client.rs" = 4
+# Virtual link and in-process H2 server in the channel tests.
+"crates/plurxd-app/src/source_channel.rs" = 2
 # Stranded films, test-only: the joined runs of a publication stopped at each step.
 "crates/plurxd-app/src/state/dv_lost_tests.rs" = 1
 "crates/plurxd-app/src/state/output_preparation_drain_tests.rs" = 2
@@ -3402,11 +3404,11 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-http/src/http/shared_library/tests.rs" = 10
 "crates/plurxd-http/src/http/shared_receiver_assets.rs" = 2
 "crates/plurxd-http/src/http/shared_receiver_control.rs" = 2
-"crates/plurxd-http/src/http/shared_receiver_direct.rs" = 1
 "crates/plurxd-http/src/http/shared_receiver_fixture.rs" = 17
 "crates/plurxd-http/src/http/shared_receiver_forwarding_fixture.rs" = 3
+"crates/plurxd-http/src/http/shared_receiver_join.rs" = 1
 "crates/plurxd-http/src/http/shared_receiver_orphans.rs" = 2
-"crates/plurxd-http/src/http/shared_receiver_playback.rs" = 9
+"crates/plurxd-http/src/http/shared_receiver_playback.rs" = 8
 "crates/plurxd-http/src/http/shared_receiver_retirement.rs" = 4
 "crates/plurxd-http/src/http/shared_receiver_successor_tests.rs" = 1
 # Level 5 peer parity serves an in-memory connection; the fixture aborts and joins it.
@@ -5478,6 +5480,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-app/src/sharing_client.rs" = 10
 "crates/plurxd-app/src/sharing_direct_client.rs" = 3
 "crates/plurxd-app/src/sharing_playback_client.rs" = 12
+"crates/plurxd-app/src/source_channel.rs" = 4
 # Stranded films, test-only: 50 ms so that a file time moves on before a rename.
 "crates/plurxd-app/src/state/dv_lost_tests.rs" = 1
 "crates/plurxd-app/src/state/fragment_index_validation_tests.rs" = 1
@@ -5624,20 +5627,22 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/http/shared_library/tests.rs" = 12
 # Fixture-only polling observes the committed terminal soundtrack flush.
 "crates/plurxd-http/src/http/shared_playback.rs" = 1
+"crates/plurxd-http/src/http/shared_receiver_control.rs" = 2
 "crates/plurxd-http/src/http/shared_receiver_fixture.rs" = 26
 "crates/plurxd-http/src/http/shared_receiver_forwarding.rs" = 9
 "crates/plurxd-http/src/http/shared_receiver_forwarding_fixture.rs" = 4
 "crates/plurxd-http/src/http/shared_receiver_ingress.rs" = 1
 "crates/plurxd-http/src/http/shared_receiver_ingress_custody.rs" = 12
+"crates/plurxd-http/src/http/shared_receiver_join.rs" = 4
 "crates/plurxd-http/src/http/shared_receiver_orphans.rs" = 9
-"crates/plurxd-http/src/http/shared_receiver_playback.rs" = 19
+"crates/plurxd-http/src/http/shared_receiver_playback.rs" = 20
 "crates/plurxd-http/src/http/shared_receiver_retirement.rs" = 7
 # The held-range test waits past the peer guard's 3 s default (+1).
 "crates/plurxd-http/src/http/shared_source_activity_tests.rs" = 1
 # +5: the idle tests' bounded waits (four timeouts) and one 5 ms observation poll. Test-only.
 "crates/plurxd-http/src/http/shared_source_direct_tests.rs" = 17
 # The optional refusal-stage probe protects the original Start dispatch reserve.
-"crates/plurxd-http/src/http/shared_source_forwarding.rs" = 19
+"crates/plurxd-http/src/http/shared_source_forwarding.rs" = 20
 # run 9504 follow-up: the_ladder waits for the stopped encode's CPU and every_delivery for the completed copy producer (+4).
 # The slow nonowner Start holds the owner's preparation past the peer liveness window with one sleep (+1).
 "crates/plurxd-http/src/http/shared_source_forwarding_tests.rs" = 18
@@ -8526,6 +8531,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-app/src/sharing_client.rs" = 5
 "crates/plurxd-app/src/sharing_direct_client.rs" = 1
 "crates/plurxd-app/src/sharing_playback_client.rs" = 10
+"crates/plurxd-app/src/source_channel.rs" = 1
 "crates/plurxd-app/src/watched.rs" = 1
 "crates/plurxd-base/src/mkv_sparse.rs" = 2
 "crates/plurxd-base/src/online_subtitles.rs" = 2
@@ -8623,7 +8629,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-http/src/http/shared_playback.rs" = 2
 # S2 adds HTTP status reads; they do not launch processes.
 "crates/plurxd-http/src/http/shared_receiver_assets.rs" = 4
-"crates/plurxd-http/src/http/shared_receiver_control.rs" = 2
+"crates/plurxd-http/src/http/shared_receiver_control.rs" = 3
 "crates/plurxd-http/src/http/shared_receiver_direct.rs" = 4
 "crates/plurxd-http/src/http/shared_receiver_fixture.rs" = 11
 "crates/plurxd-http/src/http/shared_receiver_forwarding.rs" = 2
@@ -8633,7 +8639,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-http/src/http/shared_receiver_ingress.rs" = 4
 "crates/plurxd-http/src/http/shared_receiver_ingress_custody.rs" = 1
 "crates/plurxd-http/src/http/shared_receiver_orphans.rs" = 6
-"crates/plurxd-http/src/http/shared_receiver_playback.rs" = 3
+"crates/plurxd-http/src/http/shared_receiver_playback.rs" = 4
 # Includes the fixture-only split HTTP client.
 "crates/plurxd-http/src/http/shared_source_activity_tests.rs" = 1
 "crates/plurxd-http/src/http/shared_source_assets.rs" = 29
@@ -8646,7 +8652,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-http/src/http/shared_source_playback.rs" = 10
 # The held-Body Start test reads its HTTP response status once; it launches no process (+1).
 # Unadmitted End tests read HTTP response statuses; they launch no process (+5).
-"crates/plurxd-http/src/http/shared_source_playback/tests.rs" = 104
+"crates/plurxd-http/src/http/shared_source_playback/tests.rs" = 105
 "crates/plurxd-http/src/http/shared_source_playback/tests/captions.rs" = 2
 "crates/plurxd-http/src/http/shared_source_playback/tests/census_order.rs" = 1
 "crates/plurxd-http/src/http/shared_source_playback/tests/resume.rs" = 1
@@ -9658,6 +9664,8 @@ pattern = "\\.(?:kill|start_kill|wait|try_wait|exec)\\s*\\("
 "crates/plurxd-admission/src/background_jobs.rs" = 2
 "crates/plurxd-admission/src/waitpool.rs" = 31
 "crates/plurxd-app/src/job_manager.rs" = 3
+# Test-only rendezvous for concurrent legacy dials (Barrier::wait).
+"crates/plurxd-app/src/source_channel.rs" = 1
 "crates/plurxd-base/src/mkv_sparse.rs" = 4
 "crates/plurxd-cluster/src/cluster.rs" = 1
 "crates/plurxd-http/src/http/extract.rs" = 4

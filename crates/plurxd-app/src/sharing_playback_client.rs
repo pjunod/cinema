@@ -779,7 +779,7 @@ impl PeerConnection {
             return Err(PeerError::InvalidResponse);
         }
         let body = session.end_body(Some(known))?;
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout_at(self.sender.head_deadline(Duration::from_secs(10)), async {
             let mut auth = HeaderValue::from_str(&format!("CinemaShare {}", credential.expose()))
                 .map_err(|_| PeerError::InvalidResponse)?;
             auth.set_sensitive(true);
@@ -1110,7 +1110,11 @@ impl SourcePeerResource {
     }
 }
 
-struct SourceResourceHead {
+#[derive(Clone)]
+pub struct SourceResourceHead {
+    pub supports_range: bool,
+    content_range: Option<ResourceContentRange>,
+    lineage: SourcePeerLineage,
     length: u64,
     mime: &'static str,
     etag: Option<String>,
@@ -1127,6 +1131,18 @@ fn single_header<'a>(headers: &'a axum::http::HeaderMap, name: &str) -> Result<&
     value.to_str().map_err(|_| PeerError::InvalidResponse)
 }
 impl SourceResourceHead {
+    pub fn with_body(self, body: Body) -> SourcePeerResource {
+        SourcePeerResource {
+            content_range: self.content_range,
+            lineage: self.lineage,
+            body,
+            length: self.length,
+            mime: self.mime,
+            etag: self.etag,
+            subtitle_complete: self.subtitle_complete,
+            subtitle_absent: self.subtitle_absent,
+        }
+    }
     #[cfg(test)]
     fn parse(
         headers: &axum::http::HeaderMap,
@@ -1251,6 +1267,9 @@ impl SourceResourceHead {
             None
         };
         Ok(Self {
+            supports_range: false,
+            content_range,
+            lineage: known.clone(),
             length,
             mime,
             etag,
@@ -1274,7 +1293,7 @@ impl PeerConnection {
     }
 
     pub async fn file_resource_range(
-        mut self,
+        self,
         credential: &Secret,
         viewer_hash: &str,
         session: &SourcePeerSession,
@@ -1282,6 +1301,20 @@ impl PeerConnection {
         resource: &plurx_core::sharing_resources::SharingHlsResource,
         range: Option<ResourceRange>,
     ) -> Result<SourcePeerResource, PeerError> {
+        let (head, body) = self
+            .resource_parts(credential, viewer_hash, session, known, resource, range)
+            .await?;
+        Ok(head.with_body(body))
+    }
+    pub(super) async fn resource_parts(
+        mut self,
+        credential: &Secret,
+        viewer_hash: &str,
+        session: &SourcePeerSession,
+        known: &SourcePeerLineage,
+        resource: &plurx_core::sharing_resources::SharingHlsResource,
+        range: Option<ResourceRange>,
+    ) -> Result<(SourceResourceHead, Body), PeerError> {
         if self.verified_endpoint.is_none()
             || viewer_hash.len() != 64
             || !viewer_hash
@@ -1303,7 +1336,7 @@ impl PeerConnection {
         if body.len() > 128 * 1024 {
             return Err(PeerError::InvalidResponse);
         }
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let deadline = self.sender.head_deadline(Duration::from_secs(30));
         let response = tokio::time::timeout_at(deadline, async {
             let mut auth = HeaderValue::from_str(&format!("CinemaShare {}", credential.expose()))
                 .map_err(|_| PeerError::InvalidResponse)?;
@@ -1392,24 +1425,13 @@ impl PeerConnection {
                     .await?;
             plurx_core::sharing_resources::validate_sharing_playlist(resource, &bytes)
                 .map_err(|_| PeerError::InvalidResponse)?;
-            // Close and join the actual upstream socket before returning the
-            // buffered playlist. Its EOF alone cannot release the task guard.
-            self.connection.abort();
-            let _ = (&mut self.connection).await;
+            // Single-use sockets join here. A pooled stream releases its own guard.
+            self.finish_one_shot().await;
             Body::from(bytes)
         } else {
             bounded_resource_body(self, Body::new(response.into_body()), head.length, deadline)
         };
-        Ok(SourcePeerResource {
-            content_range,
-            lineage: known.clone(),
-            body,
-            length: head.length,
-            mime: head.mime,
-            etag: head.etag,
-            subtitle_complete: head.subtitle_complete,
-            subtitle_absent: head.subtitle_absent,
-        })
+        Ok((head, body))
     }
 }
 
@@ -1445,7 +1467,7 @@ fn bounded_resource_body<O: Send + Unpin + 'static>(
 }
 
 #[cfg(test)]
-mod resource_tests {
+pub(super) mod resource_tests {
     use super::*;
     /// A real Hyper client and a short-writing HTTP/1 Source. Read the
     /// request off the wire before sending the head, then cut the socket
@@ -2080,7 +2102,7 @@ mod resource_tests {
             "closed resource representation has no trailers"
         );
     }
-    fn fixture() -> (
+    pub(in crate::sharing_client) fn fixture() -> (
         SourcePeerSession,
         SourcePeerLineage,
         plurx_core::sharing_resources::SharingHlsResource,
@@ -2558,7 +2580,7 @@ impl PeerConnection {
         {
             return Err(PeerError::InvalidResponse);
         }
-        tokio::time::timeout(budget, async {
+        tokio::time::timeout_at(self.sender.head_deadline(budget), async {
             let mut auth = HeaderValue::from_str(&format!("CinemaShare {}", credential.expose()))
                 .map_err(|_| PeerError::InvalidResponse)?;
             auth.set_sensitive(true);

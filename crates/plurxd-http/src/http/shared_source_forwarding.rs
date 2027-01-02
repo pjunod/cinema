@@ -1,5 +1,6 @@
 //! Source forwarding carries routing evidence, never an adopted worker proof.
 //! The parent validates its actual invocation and owns every durable custody CAS.
+use super::super::shared_request_budget::{self as budget, Budget};
 use super::*;
 use crate::{
     media_sessions::{SOURCE_LOCATE_FILESYSTEM_HEADER, SOURCE_LOCATE_FILESYSTEM_V1},
@@ -189,6 +190,7 @@ struct ForwardAuthentication {
 }
 #[derive(Clone)]
 pub(in crate::http) struct SourceHeaders {
+    budget: Option<Budget>,
     headers: HeaderMap,
     forwarded: Option<ForwardAuthentication>,
     fresh: Option<(String, PlaybackPrincipal, Instant)>,
@@ -198,6 +200,7 @@ impl From<HeaderMap> for SourceHeaders {
     fn from(headers: HeaderMap) -> Self {
         Self {
             headers,
+            budget: None,
             forwarded: None,
             fresh: None,
             receiver_range: None,
@@ -215,6 +218,7 @@ impl<S: Send + Sync> FromRequestParts<S> for SourceHeaders {
     async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
         Ok(Self {
             headers: parts.headers.clone(),
+            budget: parts.extensions.get::<Budget>().copied(),
             forwarded: parts.extensions.get::<ForwardAuthentication>().cloned(),
             fresh: None,
             receiver_range: None,
@@ -230,6 +234,7 @@ impl SourceHeaders {
     ) -> Self {
         Self {
             headers: HeaderMap::new(),
+            budget: None,
             forwarded: None,
             fresh: Some((hash, principal, deadline)),
             receiver_range: Some(false),
@@ -241,6 +246,7 @@ impl SourceHeaders {
     }
     pub(super) fn deadline(&self, budget: Duration) -> Instant {
         let local = Instant::now() + budget;
+        let local = self.budget.map_or(local, |clock| local.min(clock.work()));
         self.forwarded
             .as_ref()
             .map_or(local, |auth| local.min(auth.deadline))
@@ -325,11 +331,11 @@ enum Operation {
 }
 impl Operation {
     fn budget(self) -> Duration {
-        Duration::from_secs(match self {
-            Self::Start => 305,
-            Self::Resources | Self::Direct => 25,
-            _ => 9,
-        })
+        match self {
+            Self::Start => Duration::from_secs(305),
+            Self::Resources | Self::Direct => budget::DIRECT,
+            _ => budget::CONTROL,
+        }
     }
     fn media(self) -> bool {
         matches!(self, Self::Resources | Self::Direct)
@@ -1409,7 +1415,25 @@ pub(super) async fn route_to_owner(
         return next.run(request).await;
     }
     let mut trace = RefusalTrace::new("ingress.request");
-    let result = route(state, request, next, &mut trace).await;
+    let mut request = request;
+    let timed = matches!(
+        request.uri().path().rsplit('/').next(),
+        Some("resources" | "direct" | "status" | "vod-status" | "control")
+    );
+    let clock = timed
+        .then(|| Budget::source(request.headers(), request.extensions()))
+        .flatten();
+    let result = if let Some(clock) = clock {
+        if clock.work() <= Instant::now() {
+            return super::live_refusal_retry().into_response();
+        }
+        request.extensions_mut().insert(clock);
+        tokio::time::timeout_at(clock.0.into(), route(state, request, next, &mut trace))
+            .await
+            .unwrap_or_else(|_| Err(super::live_refusal_retry()))
+    } else {
+        route(state, request, next, &mut trace).await
+    };
     let stage = trace.stage;
     let mut response = match result {
         Ok(response) => response,
@@ -1452,6 +1476,10 @@ async fn route(
     trace.at("ingress.credit");
     let permit = credit(op)?;
     let deadline = began + op.budget();
+    let deadline = parts
+        .extensions
+        .get::<Budget>()
+        .map_or(deadline, |clock| deadline.min(clock.work()));
     // One capability read per Start, reused by PREPARE and CONTROL.
     let mut start_refusal_known: Option<(String, Option<String>)> = None;
     let headers = SourceHeaders::from(parts.headers.clone());
@@ -1895,6 +1923,7 @@ pub(crate) async fn receive(
     State(state): State<AppState>,
     headers: HeaderMap,
     connection: Option<axum::Extension<crate::SharingConnectionCancellation>>,
+    hop: budget::MemberHop,
     body: Bytes,
 ) -> Response {
     let mut trace = RefusalTrace::new("forward.authenticate");
@@ -1902,6 +1931,7 @@ pub(crate) async fn receive(
         state,
         headers,
         connection.map(|value| value.0),
+        hop,
         body,
         FORWARD_PATH,
         &mut trace,
@@ -1916,6 +1946,7 @@ pub(crate) async fn receive_control(
     State(state): State<AppState>,
     headers: HeaderMap,
     connection: Option<axum::Extension<crate::SharingConnectionCancellation>>,
+    hop: budget::MemberHop,
     body: Bytes,
 ) -> Response {
     let mut trace = RefusalTrace::new("forward.authenticate");
@@ -1923,6 +1954,7 @@ pub(crate) async fn receive_control(
         state,
         headers,
         connection.map(|value| value.0),
+        hop,
         body,
         CONTROL_PATH,
         &mut trace,
@@ -1956,11 +1988,11 @@ async fn receive_at(
     state: AppState,
     headers: HeaderMap,
     connection: Option<crate::SharingConnectionCancellation>,
+    hop: budget::MemberHop,
     body: Bytes,
     path: &'static str,
     trace: &mut RefusalTrace,
 ) -> Result<Response, ApiError> {
-    let began = Instant::now();
     let auth = authenticate(&state, &headers, path, &body).await?;
     trace.at("forward.envelope");
     let wire: ForwardRequest = serde_json::from_slice(&body).map_err(|_| invalid())?;
@@ -1973,8 +2005,8 @@ async fn receive_at(
         return Err(unavailable());
     }
     trace.at("forward.deadline");
-    let deadline = received_deadline(wire.remaining_ms, op.budget())?
-        .min(began + Duration::from_millis(u64::from(wire.remaining_ms - 100)));
+    let deadline =
+        received_deadline(wire.remaining_ms, op.budget())?.min(hop.deadline(wire.remaining_ms));
     remaining(deadline)?;
     trace.at("forward.credit");
     let permit = match credit(op) {
@@ -2664,6 +2696,7 @@ mod tests {
         let wire = start_wire(None);
         let forwarded = |stage| SourceHeaders {
             headers: HeaderMap::new(),
+            budget: None,
             forwarded: Some(ForwardAuthentication {
                 authority: wire.authority.clone(),
                 ingress: wire.ingress.clone(),

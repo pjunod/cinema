@@ -1,4 +1,5 @@
 //! B owns its relay attempt independently of HTTP waiters.
+use super::shared_request_budget::{self as budget, Budget};
 use super::{hls::StartResponse, sharing_playback_wire::project_shared_start_with_receiver};
 use crate::state::{clock_ms, AppState};
 use plurx_core::{
@@ -18,6 +19,9 @@ use std::{
 use uuid::Uuid;
 #[path = "shared_receiver_control.rs"]
 mod control;
+#[path = "shared_receiver_join.rs"]
+mod join;
+use plurxd_app::sharing_client::{ChannelRequest, ChannelResource, SourceChannel, SourceChannels};
 #[path = "shared_receiver_retirement.rs"]
 mod retirement;
 pub(crate) use retirement::receiver_recovery_loop;
@@ -227,6 +231,7 @@ fn log_source_peer_failure(
 
 #[derive(Default)]
 pub(crate) struct ReceiverStartRegistry {
+    channels: SourceChannels,
     ingress: ingress_custody::ReceiverIngressCache,
     entries: Mutex<Vec<Arc<ReceiverStartInner>>>,
     settled: Mutex<Vec<SettledReceiverAttempt>>,
@@ -259,6 +264,8 @@ struct SettledReceiverAttempt {
     acknowledgement_replies: successor::AckReplies,
 }
 struct ReceiverStartInner {
+    channels: Mutex<Vec<Arc<SourceChannel>>>,
+    requests: join::Requests,
     intent: ReceiverSessionIntent,
     /// The viewer's own playback id from the retained request. B's Store and
     /// Source sessions use a per-session playback identity
@@ -995,6 +1002,8 @@ impl ReceiverStartRegistry {
         }
         let direct = peer_session.is_direct();
         let entry = Arc::new(ReceiverStartInner {
+            channels: Default::default(),
+            requests: Default::default(),
             intent,
             playback_id: playback_id.to_owned(),
             ordinal: self
@@ -1649,30 +1658,61 @@ impl ReceiverStartActor {
         }
         Ok(guard)
     }
-    pub(crate) async fn open_source_resource(
+    fn channel(&self, state: &AppState, received: &ReceivedSource) -> Arc<SourceChannel> {
+        use plurxd_app::sharing_client::PeerEgress;
+        let scope = &self.0.intent.scope;
+        let channel = state.sharing.receiver_starts.channels.get(
+            scope.import_id,
+            &received.endpoint,
+            plurx_core::sharing::SharingIdentity {
+                server_id: scope.source_server_id,
+                catalogue_epoch: scope.catalogue_epoch,
+                created_at_ms: 0,
+            },
+            state.sharing.peer_egress(),
+        );
+        let mut held = self.0.channels.lock().expect("session Source channels");
+        if !self.0.stop.is_cancelled() && !held.iter().any(|c| Arc::ptr_eq(c, &channel)) {
+            held.push(channel.clone());
+        }
+        channel
+    }
+    fn channel_request(
+        &self,
+        guard: Arc<dyn Send + Sync>,
+        deadline: Instant,
+    ) -> ChannelRequest<'_> {
+        ChannelRequest {
+            guard,
+            deadline,
+            stop: &self.0.stop,
+        }
+    }
+    async fn open_source_resource(
         &self,
         state: &AppState,
         resource: &plurx_core::sharing_resources::SharingHlsResource,
         range: Option<plurxd_app::sharing_client::ResourceRange>,
+        deadline: Instant,
     ) -> Result<(crate::sharing_client::SourcePeerResource, bool), ReceiverStartError> {
         let lifetime: Arc<dyn Send + Sync> = self.0.bodies.reserve()?;
         let actor = self.clone();
         let state = state.clone();
+        let key = (resource.as_str().to_owned(), range);
         let resource = resource.clone();
-        // A cancelled HTTP waiter cannot cancel a sent Source request or
-        // release custody of its nested dial/body jobs. The bounded counted
-        // task owns the entire open until completion and its actual driver
-        // retains the same guard through subsequent socket closure.
-        tokio::spawn(async move {
-            let custody = lifetime.clone();
-            let result = actor
-                .open_source_resource_owned(&state, &resource, range, lifetime)
-                .await;
-            drop(custody);
-            result
-        })
-        .await
-        .map_err(|_| ReceiverStartError::Unresolved)?
+        self.0
+            .requests
+            .media
+            .open(key, deadline, async move {
+                actor
+                    .open_source_resource_owned(&state, &resource, range, lifetime, deadline)
+                    .await
+            })
+            .await
+            .map(|(head, body)| {
+                let supports_range = head.supports_range;
+                (head.with_body(body), supports_range)
+            })
     }
     async fn open_source_resource_owned(
         &self,
@@ -1680,42 +1720,34 @@ impl ReceiverStartActor {
         resource: &plurx_core::sharing_resources::SharingHlsResource,
         range: Option<plurxd_app::sharing_client::ResourceRange>,
         lifetime: Arc<dyn Send + Sync>,
-    ) -> Result<(crate::sharing_client::SourcePeerResource, bool), ReceiverStartError> {
+        deadline: Instant,
+    ) -> Result<
+        (
+            plurxd_app::sharing_client::SourceResourceHead,
+            axum::body::Body,
+        ),
+        ReceiverStartError,
+    > {
         let (_, _, received) = self.current_delivery_attachment(state).await?;
-        self.current_source_status_owned(state, lifetime.clone())
-            .await?;
-        let expected = plurx_core::sharing::SharingIdentity {
-            server_id: self.0.intent.scope.source_server_id,
-            catalogue_epoch: self.0.intent.scope.catalogue_epoch,
-            created_at_ms: 0,
-        };
-        let (peer, identity) = crate::sharing_client::PeerConnection::verified_with_lifetime(
-            &state.sharing,
-            std::slice::from_ref(&received.endpoint),
-            &expected,
-            lifetime,
-        )
-        .await
-        .map_err(peer_failure)?;
         let known = received
             .lineage()
             .map_err(|_| ReceiverStartError::Unresolved)?;
-        let supports_range = identity.supports(plurxd_app::sharing_client::RESOURCE_RANGE_FEATURE)
-            && plurxd_app::sharing_client::ResourceRange::allowed(resource);
-        let opened = peer
-            .file_resource_range(
-                &received.credential,
-                &received.viewer_hash,
-                &self.0.peer_session,
-                &known,
+        let opened = self
+            .channel(state, &received)
+            .resource(ChannelResource {
+                request: self.channel_request(lifetime, deadline),
+                credential: &received.credential,
+                viewer: &received.viewer_hash,
+                session: &self.0.peer_session,
+                known: &known,
                 resource,
-                range.filter(|_| supports_range),
-            )
+                range,
+            })
             .await;
         // Source IO can park. Reobserve the original B login, exact route,
         // current binding and delivery grant before returning bytes or retry.
         self.current_delivery_attachment(state).await?;
-        opened.map(|opened| (opened, supports_range)).map_err(|error| match error {
+        opened.map_err(|error| match error {
             crate::sharing_client::PeerError::Busy { retry_after_secs } => {
                 ReceiverStartError::ResourceBusy { retry_after_secs }
             }
@@ -1773,35 +1805,32 @@ impl ReceiverStartActor {
             .inspect_err(|_| {
                 tracing::warn!(target: "plurx::sharing", stage = "retained_received", error_class = "absent", operation = "status", "receiver Source exchange refused");
             })?;
-        let expected = plurx_core::sharing::SharingIdentity {
-            server_id: self.0.intent.scope.source_server_id,
-            catalogue_epoch: self.0.intent.scope.catalogue_epoch,
-            created_at_ms: 0,
-        };
-        let (mut peer, _) = crate::sharing_client::PeerConnection::verified_with_lifetime(
-            &state.sharing,
-            std::slice::from_ref(&received.endpoint),
-            &expected,
-            lifetime,
-        )
-        .await
-        .map_err(|error| {
-            log_source_status_peer_failure("verified_peer", error);
-            peer_failure(error)
-        })?;
+        let deadline = Instant::now() + forwarding::CONTROL_BUDGET;
+        let mut peer = self
+            .channel(state, &received)
+            .status(self.channel_request(lifetime, deadline))
+            .await
+            .map_err(|error| {
+                log_source_status_peer_failure("verified_peer", error);
+                peer_failure(error)
+            })?;
         let known = received
             .lineage()
             .map_err(|_| {
                 tracing::warn!(target: "plurx::sharing", stage = "lineage", error_class = "invalid", operation = "status", "receiver Source exchange refused");
                 ReceiverStartError::from(ReceiverStartReason::SourceAnswerInvalid)
             })?;
-        peer.file_status(
-            &received.credential,
-            &received.viewer_hash,
-            &self.0.peer_session,
-            &known,
+        tokio::time::timeout_at(
+            deadline.into(),
+            peer.file_status(
+                &received.credential,
+                &received.viewer_hash,
+                &self.0.peer_session,
+                &known,
+            ),
         )
         .await
+        .map_err(|_| ReceiverStartError::PeerUnavailable)?
         .map_err(|error| {
             log_source_status_peer_failure("status_exchange", error);
             #[cfg(test)]
@@ -2664,6 +2693,15 @@ pub(crate) async fn receiver_media(
     if session_id.to_string() != session {
         return next.run(request).await;
     }
+    if !suffix.is_empty() {
+        let cap = if matches!(suffix, "control" | "status") {
+            budget::CONTROL
+        } else {
+            budget::MEDIA
+        };
+        let clock = Budget::viewer(request.headers(), request.extensions(), cap);
+        request.extensions_mut().insert(clock);
+    }
     // The same pieces `hls::segment` marks, answered here for a shared title.
     let piece = [".m4s", ".mp4", ".ts"]
         .iter()
@@ -2861,6 +2899,14 @@ pub(super) async fn receiver_media_actor(
         response::IntoResponse,
     };
     use futures_util::StreamExt;
+    let deadline = request
+        .extensions()
+        .get::<forwarding::ReceiverForwardContext>()
+        .map(|context| context.deadline)
+        .or_else(|| request.extensions().get::<Budget>().map(|clock| clock.0))
+        .unwrap_or_else(|| {
+            Budget::viewer(request.headers(), request.extensions(), budget::MEDIA).0
+        });
     let session_id = actor
         .0
         .state
@@ -2948,10 +2994,11 @@ pub(super) async fn receiver_media_actor(
         let state = Arc::new(state);
         return match (suffix, &method, control_body) {
             ("status", &Method::GET, _) => {
-                control::receiver_status(actor, state, &connection).await
+                control::receiver_status(actor, state, &connection, deadline).await
             }
             ("control", &Method::POST, Some(bytes)) => {
-                control::receiver_control(actor, state, &connection, bytes, forwarded).await
+                control::receiver_control(actor, state, &connection, bytes, forwarded, deadline)
+                    .await
             }
             _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
         };
@@ -2998,7 +3045,7 @@ pub(super) async fn receiver_media_actor(
         .map(relay_log::bounded_range);
     let requested = client_resource_range(request.headers(), &resource);
     let (opened, supports_range) = match actor
-        .open_source_resource(&state, &resource, requested)
+        .open_source_resource(&state, &resource, requested, deadline)
         .await
         .inspect_err(|error| {
             relay_log::refused(suffix, range.as_deref(), relay_started.elapsed(), error);
@@ -3044,7 +3091,14 @@ pub(super) async fn receiver_media_actor(
             let resource = resource.clone();
             async move {
                 actor
-                    .open_source_resource(&state, &resource, Some(range))
+                    // A reopen follows an already delivered head. Bound its
+                    // new request within the body idle window.
+                    .open_source_resource(
+                        &state,
+                        &resource,
+                        Some(range),
+                        Instant::now() + budget::MEDIA,
+                    )
                     .await
                     .map(|(opened, _)| opened)
             }

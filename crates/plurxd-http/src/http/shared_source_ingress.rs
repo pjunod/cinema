@@ -19,7 +19,10 @@ pub(super) struct LocalCustody {
 /// Dropping its waiter releases scheduling custody, never a common ambiguous
 /// reservation. Every wait inherits the caller's absolute request deadline.
 #[derive(Default)]
-pub(super) struct RegistrationGate(tokio::sync::Mutex<()>);
+pub(super) struct RegistrationGate(
+    tokio::sync::Mutex<()>,
+    #[cfg(test)] pub(super) std::sync::atomic::AtomicUsize,
+);
 impl RegistrationGate {
     pub(super) async fn acquire(
         &self,
@@ -51,6 +54,11 @@ async fn repair_local(
             .accepted_drivers
             .reconcile_guard(&held.obligation)
             .await;
+        #[cfg(test)]
+        entry
+            .registration_gate
+            .1
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let result = state
             .store
             .acknowledge_source_ingress_custody(value, &held.registration, receipt.confirmation())
@@ -1044,6 +1052,10 @@ async fn register_local_locked(
         let ack_deadline = Instant::now() + std::time::Duration::from_secs(60);
         let future = async {
             let _registration = ack_gate.acquire(ack_deadline).await?;
+            #[cfg(test)]
+            ack_gate
+                .1
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let result = ack_state
                 .store
                 .acknowledge_source_ingress_custody(
@@ -1082,6 +1094,11 @@ async fn register_local_locked(
             registration: reg.clone(),
             obligation: obligation.clone(),
         });
+    #[cfg(test)]
+    entry
+        .registration_gate
+        .1
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let result = state
         .store
         .register_source_ingress_custody(value, &reg, &members)

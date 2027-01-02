@@ -113,6 +113,7 @@ pub(crate) mod shared_receiver_ingress;
 #[allow(dead_code)] // Owner remains unregistered until relay/control qualify.
 pub(crate) mod shared_receiver_playback;
 pub(crate) mod shared_receiver_refusal;
+mod shared_request_budget;
 pub(crate) mod shared_source_assets;
 pub(crate) mod shared_source_playback;
 pub(crate) mod shared_start_qualifier;

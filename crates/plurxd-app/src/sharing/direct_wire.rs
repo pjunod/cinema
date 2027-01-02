@@ -215,7 +215,7 @@ fn single<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 
 /// A Source direct response head that B has verified against its own plan:
 /// the exact Local status and header set for this request and this file.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct SourceDirectHead {
     pub status: StatusCode,
     pub headers: Vec<(HeaderName, String)>,

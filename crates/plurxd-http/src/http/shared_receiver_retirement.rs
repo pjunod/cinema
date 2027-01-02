@@ -381,6 +381,13 @@ impl ReceiverStartActor {
         }
     }
     async fn retire_owned(self, state: Arc<AppState>, reason: ReceiverRetirementReason) {
+        // Dispatch is closed. A sibling may still use the same transport.
+        // Join only this session's in-flight streams and single-use sockets.
+        self.0
+            .channels
+            .lock()
+            .expect("session Source channels")
+            .clear();
         let mut budget = RetirementBudget::new(state.shutdown.clone());
         let Err(stall) = self.retire_exact(&state, reason, &mut budget).await else {
             return;
