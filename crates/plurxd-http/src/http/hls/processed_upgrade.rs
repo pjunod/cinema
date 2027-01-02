@@ -986,6 +986,17 @@ impl UpgradeRun {
         private_runway_lead_ms(self.memory().late_runways)
     }
 
+    /// A peer must still rendezvous under its original preparation grant.
+    /// Split the client's permitted overlap across the bounded retries and
+    /// leave one share for staging. The first request keeps its old position.
+    #[cfg(any(target_os = "linux", test))]
+    fn peer_lead_ms(&self, remaining_ms: i64) -> i64 {
+        let late = self.memory().late_runways.min(MAX_LATE_RUNWAYS);
+        let extra = SUCCESSOR_MAX_HEAD_START_MS.saturating_mul(i64::from(late))
+            / (1 + i64::from(MAX_LATE_RUNWAYS));
+        remaining_ms.saturating_add(extra)
+    }
+
     /// Only displacement is retryable. A real staging refusal remains a
     /// terminal skip even if another task cancels the token after that refusal.
     pub(super) fn finish_staging(
@@ -2369,6 +2380,12 @@ where
                             return "not_staged";
                         }
                         Err(error) => {
+                            if matches!(error, DeferredFelPeerFailure::ViewerMoved) {
+                                return run.viewer_moved();
+                            }
+                            if matches!(error, DeferredFelPeerFailure::RunwayLate) {
+                                return run.runway_late();
+                            }
                             if let DeferredFelPeerFailure::RecoveryDeadline(reason) = error {
                                 return AdmissionFailure::RecoveryDeadline(reason).finish(run);
                             }
@@ -2701,11 +2718,21 @@ pub(in crate::http::hls) enum DeferredFelPeerFailure {
     EarlierAttemptOpen,
     /// The coordinator timed out reading its own playback evidence.
     RecoveryDeadline(String),
+    /// The verified entry was already behind the viewer at rendezvous.
+    RunwayLate,
+    ViewerMoved,
     AdmissionRefused(String),
     Unverified(String),
 }
 
 impl DeferredFelPeerFailure {
+    fn counts_against_worker(&self) -> bool {
+        !matches!(
+            self,
+            Self::RecoveryDeadline(_) | Self::RunwayLate | Self::ViewerMoved
+        )
+    }
+
     fn explanation(&self) -> (&'static str, &str) {
         match self {
             Self::NotEvaluated(detail) => (
@@ -2727,6 +2754,14 @@ impl DeferredFelPeerFailure {
             Self::EarlierAttemptOpen => (
                 "An earlier attempt at a peer has not finished closing.",
                 "the previous deferred FEL request is neither closed nor expired",
+            ),
+            Self::ViewerMoved => (
+                "The viewer sought ahead of the verified entry.",
+                "the viewer sought past the peer switch",
+            ),
+            Self::RunwayLate => (
+                "Playback passed the verified entry.",
+                "the peer missed the prepared switch",
             ),
             Self::RecoveryDeadline(detail) => ("Recovery evidence will be checked again.", detail),
             Self::AdmissionRefused(detail) => {
@@ -2920,7 +2955,7 @@ async fn ask_peers(
         .await;
     if answer
         .as_ref()
-        .is_err_and(|error| !matches!(error, DeferredFelPeerFailure::RecoveryDeadline(_)))
+        .is_err_and(DeferredFelPeerFailure::counts_against_worker)
         && !pending.cancelled()
     {
         run.peers_failed(&workers);
@@ -2990,13 +3025,17 @@ async fn stage_remote_fel_after_capacity_refusal(
         return Err("the deferred FEL source, settings or original cutoff changed".into());
     }
     let viewer_ms = viewer_film_time_ms(state, intent, run).await;
+    let observed = (viewer_ms, tokio::time::Instant::now());
     let remaining_ms = i64::try_from(
         deadline
             .saturating_duration_since(tokio::time::Instant::now())
             .as_millis(),
     )
     .unwrap_or(i64::MAX);
-    let requested_ms = bounded_film_ms(viewer_ms.saturating_add(remaining_ms), source.duration_ms);
+    let requested_ms = bounded_film_ms(
+        viewer_ms.saturating_add(run.peer_lead_ms(remaining_ms)),
+        source.duration_ms,
+    );
     let root_id = uuid::Uuid::new_v4().to_string();
     let claim_id = format!("deferred-fel:{root_id}");
     let mut request = intent.request.clone();
@@ -3149,14 +3188,13 @@ async fn stage_remote_fel_after_capacity_refusal(
                     owner,
                     *worker,
                     prepared,
+                    observed,
                     requested_ms,
                     deadline,
                 )
                 .await
                 .inspect_err(|error| {
-                    if !pending.cancelled()
-                        && !matches!(error, DeferredFelPeerFailure::RecoveryDeadline(_))
-                    {
+                    if !pending.cancelled() && error.counts_against_worker() {
                         run.peer_failed(peer);
                     }
                 });
@@ -3190,6 +3228,7 @@ async fn stage_verified_remote_fel(
     owner: &str,
     worker: uuid::Uuid,
     prepared: super::create::AdaptiveOriginPrepared,
+    observed: (i64, tokio::time::Instant),
     requested_ms: i64,
     deadline: tokio::time::Instant,
 ) -> Result<super::preparation::PreparationStageOutcome, DeferredFelPeerFailure> {
@@ -3253,11 +3292,19 @@ async fn stage_verified_remote_fel(
         )
         .await
         .map_err(|_| "the original deferred FEL rendezvous cutoff expired")??;
-        if pending.cancelled()
-            || tokio::time::Instant::now() >= deadline
-            || rendezvous_ms != requested_ms
-        {
-            return Err("the viewer moved past the original deferred FEL opportunity".into());
+        if pending.cancelled() || tokio::time::Instant::now() >= deadline {
+            return Err("the original deferred FEL opportunity ended".into());
+        }
+        // The claim and its verified start are immutable. Cancel the old
+        // origin before asking again at a new position on a later exchange.
+        if rendezvous_ms != requested_ms {
+            return Err(
+                if viewer_sought_forward(observed.0, rendezvous_ms, observed.1.elapsed()) {
+                    DeferredFelPeerFailure::ViewerMoved
+                } else {
+                    DeferredFelPeerFailure::RunwayLate
+                },
+            );
         }
         let cancellation_key = crate::media_sessions::bounded_adaptive_digest(&prepared.claim.key)?;
         let duration_ms = prepared

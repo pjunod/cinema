@@ -1568,6 +1568,23 @@ async fn a_recovery_read_deadline_leaves_the_same_peer_eligible_on_the_next_exch
     super::processed_upgrade::cancel_for_session(&node.session);
 }
 
+#[tokio::test]
+async fn a_peer_that_missed_the_switch_has_only_the_two_runway_retries() {
+    use super::processed_upgrade::tests::PeerAnswer;
+    let dir = crate::test_tempdir().expect("state dir");
+    let node = FullNode::new(dir.path(), "peer-late-runway").await;
+    node.advertise("a-peer", uuid::Uuid::new_v4(), 0).await;
+    node.play_to(30_000).await;
+    for _ in 0..2 {
+        assert_eq!(node.exchange(PeerAnswer::RunwayLate).await, Some("runway_late"));
+        assert!(super::processed_upgrade::is_waiting(&node.session));
+    }
+    assert_eq!(node.exchange(PeerAnswer::RunwayLate).await, Some("not_staged"));
+    assert_eq!(node.asked(), [["a-peer"], ["a-peer"], ["a-peer"]]);
+    assert!(!super::processed_upgrade::is_waiting(&node.session));
+    super::processed_upgrade::cancel_for_session(&node.session);
+}
+
 /// The node is out of threads. The upgrade waits while every peer is busy,
 /// spends no second trial on that, and goes to the peer that becomes free;
 /// the viewer's status follows.

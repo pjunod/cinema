@@ -821,6 +821,7 @@ pub(in crate::http::hls) enum PeerAnswer {
     /// The worker ran the trial and could not produce the recipe.
     RecipeUnverified,
     RecoveryDeadline,
+    RunwayLate,
     /// The worker had no room after all.
     Refused,
     /// The attempt failed and its close was never confirmed.
@@ -845,6 +846,7 @@ impl PeerStage for AnsweringPeers<'_> {
             .push(workers.iter().map(|peer| peer.node_id.clone()).collect());
         match &self.answer {
             PeerAnswer::Staged => Ok(super::super::preparation::PreparationStageOutcome::Staged),
+            PeerAnswer::RunwayLate => Err(DeferredFelPeerFailure::RunwayLate),
             PeerAnswer::RecoveryDeadline => Err(DeferredFelPeerFailure::RecoveryDeadline(
                 "deadline_route_read".into(),
             )),
@@ -1289,15 +1291,27 @@ fn a_late_runway_is_prepared_again_with_a_longer_head_start() {
     use super::super::preparation::{PreparationStageOutcome, PreparationStageRefusal};
     let late = PreparationStageOutcome::Refused(PreparationStageRefusal::FelRunwayLate);
     let (_, session, incarnation) = waiting(75);
+    let mut previous_peer_lead = None;
     for lead_ms in [12_000, 20_000] {
         let (intent, run) = take_on_rendering(75, &session, &incarnation).expect("playing");
         assert_eq!(run.private_runway_lead_ms(), lead_ms);
+        let peer_lead = run.peer_lead_ms(8_000);
+        assert!(peer_lead < 8_000 + SUCCESSOR_MAX_HEAD_START_MS);
+        if let Some(previous) = previous_peer_lead {
+            assert!(peer_lead > previous);
+        } else {
+            assert_eq!(peer_lead, 8_000);
+        }
+        previous_peer_lead = Some(peer_lead);
         let outcome = run.finish_staging(late);
         assert_eq!(finish_upgrade_run(intent, run, outcome), "displaced");
         assert!(is_waiting(&session));
         assert!(processing_skip(&session, &incarnation).is_none());
     }
     let (intent, run) = take_on_rendering(75, &session, &incarnation).expect("the last attempt");
+    let last_peer_lead = run.peer_lead_ms(8_000);
+    assert!(last_peer_lead > previous_peer_lead.expect("earlier peer attempt"));
+    assert!(last_peer_lead < 8_000 + SUCCESSOR_MAX_HEAD_START_MS);
     let longest = run.private_runway_lead_ms();
     assert_eq!(longest, 28_000);
     assert!(
