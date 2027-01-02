@@ -423,6 +423,7 @@ struct RecentItemRow {
     item: ItemRow,
     show_title: Option<String>,
     season_poster: Option<String>,
+    show_backdrop: Option<String>,
 }
 
 struct HomePreviewRow {
@@ -445,6 +446,7 @@ impl From<&mut Row<'_>> for RecentItemRow {
             item: ItemRow::from(&mut *row),
             show_title: row.get("rail_show_title"),
             season_poster: row.get("rail_season_poster"),
+            show_backdrop: row.get("rail_show_backdrop"),
         }
     }
 }
@@ -473,6 +475,7 @@ impl TryFrom<RecentItemRow> for RecentItem {
             item: row.item.try_into()?,
             show_title: row.show_title,
             season_poster: row.season_poster,
+            show_backdrop: row.show_backdrop,
         })
     }
 }
@@ -925,6 +928,7 @@ struct InProgressRow {
     item: ItemRow,
     show_title: Option<String>,
     season_poster: Option<String>,
+    show_backdrop: Option<String>,
     state: WatchRow,
 }
 
@@ -934,6 +938,7 @@ impl From<&mut Row<'_>> for InProgressRow {
             item: ItemRow::from(&mut *row),
             show_title: row.get("rail_show_title"),
             season_poster: row.get("rail_season_poster"),
+            show_backdrop: row.get("rail_show_backdrop"),
             state: WatchRow {
                 position_ms: row.get("watch_position_ms"),
                 duration_ms: row.get("watch_duration_ms"),
@@ -952,6 +957,7 @@ impl TryFrom<InProgressRow> for InProgressItem {
             item: row.item.try_into()?,
             show_title: row.show_title,
             season_poster: row.season_poster,
+            show_backdrop: row.show_backdrop,
             state: row.state.into(),
         })
     }
@@ -3014,7 +3020,8 @@ impl MediaStore for HiqliteAuthStore {
         // table instead would hide it from both branches.
         let sql = format!(
             "WITH hits AS MATERIALIZED (SELECT rowid,rank AS score FROM items_fts WHERE items_fts MATCH $1 AND NOT EXISTS (SELECT 1 FROM classification_fts c WHERE c.rowid = items_fts.rowid) UNION ALL SELECT rowid,rank AS score FROM classification_fts WHERE classification_fts MATCH $1) SELECT {i}, show.title AS rail_show_title, \
-                    season.poster_path AS rail_season_poster \
+                    season.poster_path AS rail_season_poster, \
+                    show.backdrop_path AS rail_show_backdrop \
              FROM (SELECT rowid,min(score) AS score FROM hits GROUP BY rowid) f JOIN items i ON i.id = f.rowid \
              LEFT JOIN items season ON season.id = i.parent_id AND i.kind = 'episode' \
              LEFT JOIN items show ON show.id = season.parent_id \
@@ -6326,6 +6333,7 @@ impl HiqliteAuthStore {
         let sql = format!(
             "SELECT {i}, show.title AS rail_show_title, \
                     season.poster_path AS rail_season_poster, \
+                    show.backdrop_path AS rail_show_backdrop, \
                     w.position_ms AS watch_position_ms, \
                     w.duration_ms AS watch_duration_ms, \
                     w.watched AS watch_watched, w.updated_at AS watch_updated_at \

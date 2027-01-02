@@ -126,6 +126,12 @@ pub struct ItemDto {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub poster_sizes: Option<[&'static str; 3]>,
     pub backdrop: Option<String>,
+    /// For an episode on a Home row or in search: its show's backdrop, for a
+    /// page that features the episode full-width. Kept apart from `backdrop`,
+    /// which clients prefer over the season poster on ordinary cards. Absent
+    /// for every other kind and when the show has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub show_backdrop: Option<String>,
     /// The title's own artwork logo, a PNG with transparency, to show in place
     /// of its text title. Only for a movie or show, on its own detail response
     /// and on the Home rows, and absent when there is none.
@@ -267,6 +273,7 @@ impl From<Item> for ItemDto {
             poster: image_url(&item.poster_path, item.updated_at),
             poster_sizes,
             backdrop: image_url(&item.backdrop_path, item.updated_at),
+            show_backdrop: None,
             logo: None,
             resolution: None,
             media: None,
@@ -302,6 +309,11 @@ impl ItemDto {
         if season_poster.is_some() {
             self.poster = image_url(&season_poster, self.updated_at);
         }
+        self
+    }
+
+    pub fn with_show_backdrop(mut self, show_backdrop: Option<String>) -> Self {
+        self.show_backdrop = image_url(&show_backdrop, self.updated_at);
         self
     }
 
@@ -347,6 +359,7 @@ pub fn recent_dto(recent: RecentItem, watch: Option<WatchState>) -> ItemDto {
     ItemDto::from(recent.item)
         .with_show_title(recent.show_title)
         .with_season_poster(recent.season_poster)
+        .with_show_backdrop(recent.show_backdrop)
         .with_watch(watch)
 }
 
@@ -354,6 +367,7 @@ pub fn in_progress_dto(item: InProgressItem) -> ItemDto {
     ItemDto::from(item.item)
         .with_show_title(item.show_title)
         .with_season_poster(item.season_poster)
+        .with_show_backdrop(item.show_backdrop)
         .with_watch(Some(item.state))
 }
 
