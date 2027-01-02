@@ -1846,7 +1846,7 @@ async fn decision_for_file(
     let mut shared_link_bound = false;
     let mut shared_indexed = None;
     let mut shared_probe = None;
-    if let Some(link) = source_link {
+    if source_link.is_some() {
         let probe = state.store.get_file_probe_json(id).await?;
         let video = plurx_core::transcode::CopyVideoOptions::from_probe(
             &file,
