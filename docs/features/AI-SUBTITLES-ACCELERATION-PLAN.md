@@ -139,12 +139,11 @@ operation's live work on a node.
   worker then becomes the only path, in its own change.
 
 **Whether this is worth building is decided by §7's cold-versus-warm
-numbers, and the first numbers say probably not.** On Apple silicon (§7.1)
-whisper reports 0.11–0.36 s to load a model, and a new process per window
-costs about 0.2 s more than a warm one. Against an 8 s first range on media1
-that is noise: the time is inference, not start-up. The worker is built only
-if row A shows Vulkan start-up (device and pipeline creation) is expensive
-per process. Until then it is not on the work list, and the detection pass
+numbers, and they say no.** Loading the model and starting the process took
+0.7 s of a 14.5 s window on Intel Arc (`large-v3-q5_0`, 30 windows,
+2027-01-01), and a new process costs about 0.2 s more than a warm one on Apple
+silicon (§7.1). The time is inference. NVIDIA spends 0.8 of 2.2 s, but is not
+used. The worker is not on the work list, and the detection pass
 is better removed by reusing its result (as #2805's provisional head does)
 than by keeping a process alive.
 
@@ -411,8 +410,8 @@ Loading the model is 0.15 s of a 1.3 s slice on a Mac. The wait was the
 source track: 29 s and 50 s to read two of them, in 554 and 665 small reads
 of about 50 ms, and a third failed after 148 s in the disk's queue. The lines
 around the playhead are now read and translated first, and a queued track is
-asked for again instead of failing. Not yet
-measured near dialogue.
+asked for again instead of failing. On 2027-01-01 the first lines came after
+8.3, 7.6 and 7.6 s on three new titles; the whole track took 34.5, 32.3, 30.1.
 
 **The other two nodes** (2027-01-01, one run per title, nobody watching): 8.8
 and 12.8 s on one, 4.7 and 7.8 s on the other, where someone was speaking.
