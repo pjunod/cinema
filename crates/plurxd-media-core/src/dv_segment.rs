@@ -1664,7 +1664,7 @@ async fn launch_streaming(
                     .map(window_run::RunOutput::directory)
                     .chain([Arc::clone(&directory)])
                     .collect(),
-                launch.owners.clone(),
+                &launch.owners,
             );
             let Ok(registration) = registration.await else {
                 helper_cancel.cancel();

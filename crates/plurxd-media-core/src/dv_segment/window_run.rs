@@ -204,7 +204,6 @@ pub(crate) struct RunHelper {
     /// Pre-started encoders that may still read the source and are not yet a
     /// window's registered encoder ([`LiveReader`]).
     prestarts: Arc<watch::Sender<usize>>,
-    owners: RunOwners,
 }
 
 impl RunHelper {
@@ -231,7 +230,7 @@ pub(crate) fn spawn_helper(
     stage_stop: CancellationToken,
     input: Arc<SourceInputLease>,
     directories: Vec<Arc<tempfile::TempDir>>,
-    owners: RunOwners,
+    owners: &RunOwners,
 ) -> RunHelper {
     let (exit_sender, exit) = watch::channel(None);
     let (settled_sender, settled) = watch::channel(false);
@@ -282,7 +281,6 @@ pub(crate) fn spawn_helper(
         settled,
         idle,
         prestarts,
-        owners,
     }
 }
 
@@ -757,6 +755,8 @@ impl RunOwner {
 /// A live run, owned by its recipe between windows. Dropping it kills the
 /// helper; [`Self::kill`] also waits until its resources are released.
 pub(crate) struct WindowRun {
+    /// The recipe tracks cleanup even after this run leaves its slot.
+    owners: RunOwners,
     key: Vec<String>,
     frame_cap: u8,
     windows: u8,
@@ -907,6 +907,7 @@ impl WindowRun {
         registration: ProducerRegistration,
     ) -> Self {
         Self {
+            owners: launch.owners,
             key: launch.key,
             frame_cap,
             windows: u8::try_from(outputs.len() + 1).unwrap_or(u8::MAX),
@@ -1025,7 +1026,7 @@ impl WindowRun {
             directory,
             held,
             LiveReader::new(&self.helper.prestarts),
-            self.helper.owners.start(),
+            self.owners.start(),
         );
         self.prestart = Some(PreStart {
             at,
@@ -1142,7 +1143,7 @@ impl WindowRun {
                 self.input.adopt_observer_publication(&own).await?;
                 // The outer close will find an empty lease even if this
                 // first close failed. Only this attempt can prove it joined.
-                let reader = self.helper.owners.start();
+                let reader = self.owners.start();
                 own.close_and_wait()
                     .await
                     .map_err(|error| format!("DV unused window source close: {error}"))?;
@@ -1298,7 +1299,7 @@ impl WindowRun {
             held,
             output,
         } = handover
-            .verify_source(&request.source, &self.helper.owners)
+            .verify_source(&request.source, &self.owners)
             .await?;
         // The encoder started before this window was asked for.
         stages.mark_at(WindowStage::EncoderSpawned, spawned);
@@ -1659,7 +1660,6 @@ mod tests {
             settled: settled_receiver,
             idle,
             prestarts: Arc::new(watch::channel(0_usize).0),
-            owners: RunOwners::default(),
         };
         let (input, source) =
             crate::source_input::SourceInput::qualification_fixture(b"source").await;
@@ -1868,7 +1868,7 @@ mod tests {
     async fn source_drift_after_handover_reaps_the_unregistered_encoder() {
         let mut f = fixture().await;
         let mut run = f.run.take().expect("run");
-        let owners = run.helper.owners.clone();
+        let owners = run.owners.clone();
         let claim = f.family.clone().try_claim_worker().expect("claim");
         run.start_prestart(prestart_request(f.cache.path(), 1), claim);
         let writer = helper_writer(&f);
@@ -1915,7 +1915,7 @@ mod tests {
         let slot = WindowRunSlot::default();
         let mut f = fixture().await;
         let mut run = f.run.take().expect("run");
-        run.helper.owners = slot.owners.clone();
+        run.owners = slot.owners.clone();
         let helper = slot.owners.start();
         let claim = f.family.clone().try_claim_worker().expect("claim");
         run.start_prestart(prestart_request(f.cache.path(), 1), claim);
