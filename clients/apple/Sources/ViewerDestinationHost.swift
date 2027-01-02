@@ -765,8 +765,20 @@ struct SwiftUIViewerDestinationHost: View {
         #endif
     }
 
+    /// The tab on screen. A selected tab whose feature goes away leaves the tab
+    /// view one update before the selection moves on. Where only the selected
+    /// tab has an entry, that update had none, and UIKit throws when the next
+    /// selection is not among its tabs.
+    private var shown: HomeTab {
+        #if os(iOS)
+        visibleTabs.contains(selection) ? selection : .home
+        #else
+        selection
+        #endif
+    }
+
     private var tabs: some View {
-        TabView(selection: Binding(get: { selection }, set: selectionChanged)) {
+        TabView(selection: Binding(get: { shown }, set: selectionChanged)) {
             ForEach(visibleTabs, id: \.self) { tab in
                 Tab(tabTitle(tab), systemImage: tab.symbol, value: tab) {
                     root(tab)
@@ -781,7 +793,7 @@ struct SwiftUIViewerDestinationHost: View {
                 .badge(tab == .recordings ? recordingsAttention : 0)
                 // Hide only native tab entries; SwiftUI retains their content
                 // state while Meridian supplies its own destination controls.
-                .hidden(((layout == .meridian || layout == .encore) && tab != selection) || offPhoneBar(tab))
+                .hidden(((layout == .meridian || layout == .encore) && tab != shown) || offPhoneBar(tab))
                 #endif
             }
         }
