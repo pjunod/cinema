@@ -1319,11 +1319,12 @@ impl MediaStore for SqliteStore {
                 let mut cut = false;
                 let items = stmt
                     .query_map(params![library_id, window_offset, limit], |row| {
-                        cut = row.get::<_, bool>(ITEM_COL_COUNT + 2)?;
+                        cut = row.get::<_, bool>(ITEM_COL_COUNT + 3)?;
                         Ok(RecentItem {
                             item: item_from_row(row, 0)?,
                             show_title: row.get(ITEM_COL_COUNT)?,
                             season_poster: row.get(ITEM_COL_COUNT + 1)?,
+                            show_backdrop: row.get(ITEM_COL_COUNT + 2)?,
                         })
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1350,7 +1351,7 @@ impl MediaStore for SqliteStore {
             // title is found through `items_fts`; testing the classification
             // table instead would hide it from both branches.
             let sql = format!(
-                "WITH hits AS MATERIALIZED (SELECT rowid,rank AS score FROM items_fts WHERE items_fts MATCH ?1 AND NOT EXISTS (SELECT 1 FROM classification_fts c WHERE c.rowid = items_fts.rowid) UNION ALL SELECT rowid,rank AS score FROM classification_fts WHERE classification_fts MATCH ?1) SELECT {i}, show.title, season.poster_path
+                "WITH hits AS MATERIALIZED (SELECT rowid,rank AS score FROM items_fts WHERE items_fts MATCH ?1 AND NOT EXISTS (SELECT 1 FROM classification_fts c WHERE c.rowid = items_fts.rowid) UNION ALL SELECT rowid,rank AS score FROM classification_fts WHERE classification_fts MATCH ?1) SELECT {i}, show.title, season.poster_path, show.backdrop_path
                  FROM (SELECT rowid,min(score) AS score FROM hits GROUP BY rowid) f
                  JOIN items i ON i.id = f.rowid
                  LEFT JOIN items season
@@ -1368,6 +1369,7 @@ impl MediaStore for SqliteStore {
                         item: item_from_row(row, 0)?,
                         show_title: row.get(ITEM_COL_COUNT)?,
                         season_poster: row.get(ITEM_COL_COUNT + 1)?,
+                        show_backdrop: row.get(ITEM_COL_COUNT + 2)?,
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;

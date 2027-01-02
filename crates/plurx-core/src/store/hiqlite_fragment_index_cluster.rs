@@ -2206,8 +2206,10 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
                      AND legacy.source_mtime = $4 AND legacy.component = $5
                      AND legacy.video_identity = ''
                      -- See the SQLite twin: a blank force displaces an ordinary
-                     -- blank request and not another blank force.
-                     AND ($7 <> '' OR legacy.force_rebuild = 1)
+                     -- blank request and not another blank force, and a force
+                     -- that names an identity yields only to active blank rows.
+                     AND (($7 <> '' AND legacy.state <> 'ready')
+                       OR ($7 = '' AND legacy.force_rebuild = 1))
                      AND legacy.state IN ('queued','running','submitted','ready')))
                 AND ($11 = 1 OR (
                   NOT EXISTS (SELECT 1 FROM analysis_requests
@@ -2457,7 +2459,7 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
         for _ in 0..8 {
             let capacity =
                 super::fragment_index_cluster::analysis_source_capacity_clause("$3", "$1");
-            let file_turn = super::fragment_index_cluster::analysis_file_turn_clause("$3");
+            let file_turn = super::fragment_index_cluster::analysis_file_turn_clause("$3", "$1");
             let viewer = if viewer_only {
                 super::fragment_index_cluster::analysis_live_viewer_clause("$3")
             } else {

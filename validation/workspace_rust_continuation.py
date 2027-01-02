@@ -68,7 +68,8 @@ CI_IMAGE = b'0bceeb18293884dc3dd0fb4a8b1516d8083f69bdde97f7ad779c81d2945b34bc'
 HISTORICAL_JOBS = (ORIGINAL_JOB, PRE_NONVOTER_JOB, NONVOTER_JOB, CGROUP_PARSE_JOB, TIMEOUT_180_JOB,
                    IMAGE_6A989B4D_JOB, STACK_8M_JOB, ROOT_STEP_RETIRED_JOB, CURRENT_JOB)
 PROTECTED = {'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'Makefile'}
-NATIVE_ACTIONS = ('.cargo/', '.github/actions/rust-native-deps/', '.github/actions/ffmpeg/',
+NATIVE_ACTIONS = ('.cargo/', '.github/actions/rust-native-deps/', '.github/actions/rust-toolchain/',
+                  '.github/actions/ffmpeg/',
                   '.github/actions/cargo-cache/', '.github/actions/cargo-cache-finalize/')
 POLICY = 'workspace-rust-continuation-v1'
 

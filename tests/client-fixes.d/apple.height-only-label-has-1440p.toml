@@ -1,8 +1,0 @@
-# A 1440p title's card said 1080p on Apple: the height-only label had no 1440p step.
-[[fixes]]
-id = "apple.height-only-label-has-1440p"
-commits = ["a3c48eedb22051c761ad6d21dba32b110d9924b6"]
-source = "clients/apple/Sources/Components.swift"
-source_anchor = "resolutionLabel(width: nil, height: height)"
-test = "clients/apple/Tests/AppleClientTests.swift"
-test_anchor = "XCTAssertEqual(resolutionLabel(1_440), \"1440p\")"

@@ -51,7 +51,8 @@ async fn queue(store: &dyn Store, kind: JobKind, file_id: i64, not_before_ms: i6
             source_generation: format!("source:{id}"),
             source_size: 10_000,
             source_mtime: 1,
-            source_sha256: "d".repeat(64),
+            // Bytes of its own: builds of the same ones wait for one read.
+            source_sha256: format!("{:x}", sha2::Sha256::digest(id.as_bytes())),
             cache_key: "c".repeat(64),
             pipeline_digest: "a".repeat(64),
         },

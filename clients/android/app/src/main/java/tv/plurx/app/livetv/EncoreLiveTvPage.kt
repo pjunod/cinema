@@ -10,6 +10,7 @@ import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -45,15 +46,20 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
@@ -68,6 +74,9 @@ import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.launch
+import tv.plurx.app.data.SettingsStore
 import tv.plurx.app.ui.EncoreButton
 import tv.plurx.app.ui.EncoreIconButton
 import tv.plurx.app.ui.EncoreMessage
@@ -286,6 +295,79 @@ internal fun EncoreGuideBar(title: String, size: EncoreGuideSize?, modifier: Mod
     }
 }
 
+/** Whether the guide or the list has the page: one choice for Live TV and Channels, kept on the device. */
+@Stable
+internal class EncoreGuideExpansion(private val keep: (Boolean) -> Unit) {
+    var expanded by mutableStateOf(false)
+        private set
+
+    /** Saving a choice sends it back here, and an earlier one can arrive after the viewer's next. */
+    private var chosen = false
+
+    fun adopt(kept: Boolean) { if (!chosen) expanded = kept }
+    fun choose(expanded: Boolean) { chosen = true; this.expanded = expanded; keep(expanded) }
+}
+
+@Composable
+internal fun rememberEncoreGuideExpansion(settings: SettingsStore): EncoreGuideExpansion {
+    val scope = rememberCoroutineScope()
+    val kept by settings.liveTvGuideExpanded.collectAsStateWithLifecycle(initialValue = null)
+    val expansion = remember(settings) { EncoreGuideExpansion { scope.launch { settings.saveLiveTvGuideExpanded(it) } } }
+    LaunchedEffect(kept) { kept?.let(expansion::adopt) }
+    return expansion
+}
+
+/** How Live TV's page and Channels' divide the room they have under their own toolbar. */
+internal class EncorePageForm(
+    /** A phone held upright. */
+    compact: Boolean,
+    width: Dp,
+    height: Dp,
+    /** A channel is playing or on its way. */
+    holds: Boolean,
+    /** The page is a list of channels, which a low page has beside the picture. */
+    list: Boolean,
+    expanded: Boolean,
+    /** What else is on the page leaves the picture a strip in any case. */
+    stripOnly: Boolean = false,
+) {
+    /** A phone on its side has no height for a list under a picture. */
+    val low = !compact && height < 480.dp
+    val listBeside = low && holds && list
+    /** The bar can give the picture's room to what stands under it, and back. */
+    val sized = holds && !stripOnly && !listBeside
+    val strip = stripOnly || expanded && sized
+    val stage = when {
+        strip -> EncoreStageForm.Strip
+        compact || listBeside -> EncoreStageForm.Under
+        low || width >= 720.dp && width > height -> EncoreStageForm.Beside
+        else -> EncoreStageForm.Under
+    }
+    /** Another programme is read in the place of what is on. */
+    val readsBeside = stage == EncoreStageForm.Beside && holds && !low
+    /** The most of the page the picture takes. */
+    val tallest = if (listBeside) height else height * 0.45f
+    /** What the guide leaves: it keeps its bar, its times and two rows, and on a phone the views over it. */
+    val room = (height - (if (compact) 256.dp else 192.dp)).coerceAtLeast(160.dp)
+}
+
+/** The picture's own box on the page: a tap on it is Full screen. */
+@Composable
+internal fun EncoreStagePicture(
+    name: String,
+    /** Runs to the edges of the page or of its strip. */
+    square: Boolean,
+    /** There is a picture to fill the screen with. */
+    fills: Boolean,
+    onFullscreen: () -> Unit,
+    content: @Composable BoxScope.() -> Unit,
+) = Box(
+    Modifier.testTag("live-picture").clip(if (square) RectangleShape else encoreCorner(16.dp)).background(Color.Black)
+        .semantics { contentDescription = name }
+        .clickable(enabled = fills, onClickLabel = "Full screen", role = Role.Button, onClick = onFullscreen),
+    contentAlignment = Alignment.Center, content = content,
+)
+
 /** How much of the programme is behind, and what is left of it. */
 @Composable
 private fun EncoreAirBar(airing: LiveTvAiring, now: Long, modifier: Modifier = Modifier, left: Boolean = true) {
@@ -308,12 +390,14 @@ private fun EncoreOnAirLine(text: String, lines: Int = 1) =
 
 /** What is on, in the words each form of the page has room for. */
 @Composable
-private fun EncoreOnAir(
+internal fun EncoreOnAir(
     form: EncoreStageForm, channel: LiveTvChannel?, airing: LiveTvAiring, now: Long, recording: String?,
     /** What the strip says in the line's place while a channel is on its way. */
     waiting: String?,
     /** A page with no height for more than what it is and when. */
     brief: Boolean,
+    /** Something to tell, in the line's place. */
+    note: String? = null,
     onNext: (LiveTvProgramme) -> Unit,
 ) {
     val programme = airing.now
@@ -323,7 +407,7 @@ private fun EncoreOnAir(
     when (form) {
         EncoreStageForm.Strip -> Column(Modifier.padding(vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             EncoreOnAirTitle(title, 17)
-            EncoreOnAirLine(waiting ?: listOfNotNull(name?.let { encoreAiringLine(it, programme, now) }, recording).joinToString(" · "))
+            EncoreOnAirLine(waiting ?: note ?: listOfNotNull(name?.let { encoreAiringLine(it, programme, now) }, recording).joinToString(" · "))
             EncoreAirBar(airing, now, Modifier.padding(top = 4.dp), left = false)
         }
         EncoreStageForm.Under -> {
@@ -333,7 +417,7 @@ private fun EncoreOnAir(
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(20.dp)) {
                     Column(Modifier.weight(1f)) {
                         EncoreOnAirTitle(title, 22)
-                        EncoreOnAirLine((listOfNotNull(name) + facts).joinToString(" · "))
+                        EncoreOnAirLine(note ?: (listOfNotNull(name) + facts).joinToString(" · "), lines = if (note == null) 1 else 2)
                     }
                     if (roomy) EncoreAirBar(airing, now, Modifier.width(250.dp))
                 }
@@ -347,7 +431,8 @@ private fun EncoreOnAir(
             )
             EncoreOnAirTitle(title, 24)
             val left = programme?.takeIf { brief && it.end > now }?.let { "${encoreDuration((it.end - now) * 1000)} left" }
-            if (facts.isNotEmpty()) EncoreOnAirLine((facts + listOfNotNull(left)).joinToString(" · "))
+            if (note != null) EncoreOnAirLine(note, lines = 2)
+            else if (facts.isNotEmpty()) EncoreOnAirLine((facts + listOfNotNull(left)).joinToString(" · "))
             if (brief) return@Column
             EncoreAirBar(airing, now, Modifier.fillMaxWidth(0.7f))
             programme?.synopsis?.let { Text(it, color = OnBg, fontSize = 14.sp, lineHeight = 20.sp, maxLines = 2, overflow = TextOverflow.Ellipsis) }
@@ -361,7 +446,31 @@ private fun EncoreOnAir(
     }
 }
 
-/** The picture's place with nothing playing: that nothing is, why, and the way back to what was. */
+/** The picture's place with nothing playing: that nothing is, why, and what can be done about it. */
+@Composable
+internal fun EncoreIdleStrip(
+    text: String,
+    controls: List<EncoreControl>,
+    modifier: Modifier = Modifier,
+    title: String = "Nothing is playing",
+    icon: ImageVector = Icons.Filled.Tv,
+) = EncoreLiveStage(
+    EncoreStageForm.Strip, room = 240.dp, tallest = StripPicture, modifier = modifier,
+    picture = {
+        Box(contentAlignment = Alignment.Center) {
+            Box(Modifier.size(48.dp).border(1.dp, Outline, CircleShape), contentAlignment = Alignment.Center) { Icon(icon, contentDescription = null, tint = OnBg, modifier = Modifier.size(24.dp)) }
+        }
+    },
+    words = {
+        Column(Modifier.padding(vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            EncoreOnAirTitle(title, 17)
+            Text(text, color = Muted, fontSize = 14.sp, lineHeight = 20.sp)
+        }
+    },
+    controls = { if (controls.isNotEmpty()) EncoreControlLines(controls) },
+)
+
+/** [EncoreIdleStrip] for Live TV: what was stopped, whether its tuner is free, and the way back to it. */
 @Composable
 internal fun EncoreNothingPlaying(
     state: LiveTvPlayerState,
@@ -373,34 +482,18 @@ internal fun EncoreNothingPlaying(
 ) {
     val stopped = state.stopped
     val cleanup = state.message.contains("leanup")
-    EncoreLiveStage(
-        EncoreStageForm.Strip, room = 240.dp, tallest = StripPicture, modifier = modifier,
-        picture = {
-            Box(contentAlignment = Alignment.Center) {
-                Box(Modifier.size(48.dp).border(1.dp, Outline, CircleShape), contentAlignment = Alignment.Center) { Icon(Icons.Filled.Tv, contentDescription = null, tint = OnBg, modifier = Modifier.size(24.dp)) }
-            }
-        },
-        words = {
-            Column(Modifier.padding(vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                EncoreOnAirTitle("Nothing is playing", 17)
-                Text(
-                    if (stopped?.at == null || cleanup || state.busy) state.message
-                    else listOfNotNull(
-                        "You stopped ${"${stopped.channel.guide_number} ${stopped.channel.guide_name}".trim()} at ${liveTvTime(stopped.at)}.",
-                        "The tuner is free.".takeIf { stopped.released }, howTo,
-                    ).joinToString(" "),
-                    color = Muted, fontSize = 14.sp, lineHeight = 20.sp,
-                )
-            }
-        },
-        controls = {
-            val action = when {
-                cleanup -> EncoreControl(Icons.Filled.Stop, "Retry cleanup", primary = true, act = onCleanup)
-                stopped != null -> EncoreControl(Icons.Filled.PlayArrow, "Watch ${stopped.channel.guide_name} again", primary = true, enabled = !state.busy) { onAgain(stopped.channel) }
-                else -> null
-            }
-            action?.let { EncoreControlLines(listOf(it)) }
-        },
+    EncoreIdleStrip(
+        if (stopped?.at == null || cleanup || state.busy) state.message
+        else listOfNotNull(
+            "You stopped ${"${stopped.channel.guide_number} ${stopped.channel.guide_name}".trim()} at ${liveTvTime(stopped.at)}.",
+            "The tuner is free.".takeIf { stopped.released }, howTo,
+        ).joinToString(" "),
+        listOfNotNull(when {
+            cleanup -> EncoreControl(Icons.Filled.Stop, "Retry cleanup", primary = true, act = onCleanup)
+            stopped != null -> EncoreControl(Icons.Filled.PlayArrow, "Watch ${stopped.channel.guide_name} again", primary = true, enabled = !state.busy) { onAgain(stopped.channel) }
+            else -> null
+        }),
+        modifier,
     )
 }
 
@@ -486,21 +579,16 @@ internal fun EncoreLiveTvPage(
         }
         BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
             val pageHeight = maxHeight
-            // A phone on its side has no height for a list under a picture.
-            val low = !compact && pageHeight < 480.dp
-            val listBeside = low && holds && !recordingsOpen && browse == LiveTvBrowseView.List
-            val sized = holds && !recordingsOpen && !listBeside
-            val strip = recordingsOpen || expanded && sized
-            val form = when {
-                strip -> EncoreStageForm.Strip
-                compact || listBeside -> EncoreStageForm.Under
-                low || maxWidth >= 720.dp && maxWidth > pageHeight -> EncoreStageForm.Beside
-                else -> EncoreStageForm.Under
-            }
+            val page = EncorePageForm(compact, maxWidth, pageHeight, holds, list = !recordingsOpen && browse == LiveTvBrowseView.List, expanded = expanded, stripOnly = recordingsOpen)
+            val low = page.low
+            val listBeside = page.listBeside
+            val sized = page.sized
+            val strip = page.strip
+            val form = page.stage
             val channel = state.watching
             val airing = channel?.let { controller.airing(it, now) } ?: LiveTvAiring()
             val recording = channel?.let { dvrRecordingContext(dvr, it, airing.now, now) }
-            val readsBeside = form == EncoreStageForm.Beside && holds && !low
+            val readsBeside = page.readsBeside
             val inspectedChannel = channels.firstOrNull { readsBeside && it.id == inspected?.channelId }
             val listing = inspectedChannel?.let { read -> LiveTvGuideReducer.channel(state.guide, read.id)?.programmes?.firstOrNull { it.start == inspected?.programmeStart } }
             fun read(target: LiveTvChannel, programme: LiveTvProgramme) {
@@ -511,15 +599,10 @@ internal fun EncoreLiveTvPage(
 
             val stage: @Composable (Modifier, Dp) -> Unit = { at, room ->
                 EncoreLiveStage(
-                    form, room, tallest = if (listBeside) pageHeight else pageHeight * 0.45f,
+                    form, room, tallest = page.tallest,
                     modifier = if (strip) at.padding(horizontal = side) else at, inset = side, wordsLast = listBeside,
                     picture = {
-                        Box(
-                            Modifier.testTag("live-picture").clip(if (compact || strip) RectangleShape else encoreCorner(16.dp)).background(Color.Black)
-                                .semantics { contentDescription = "Live picture" }
-                                .clickable(enabled = state.playing, onClickLabel = "Full screen", role = Role.Button, onClick = actions.onFullscreen),
-                            contentAlignment = Alignment.Center,
-                        ) {
+                        EncoreStagePicture("Live picture", square = compact || strip, fills = state.playing, onFullscreen = actions.onFullscreen) {
                             if (state.playing) {
                                 playerSurface()
                                 EncoreLiveBadge(state.paused, inset = if (strip) 8.dp else 16.dp)
@@ -578,9 +661,7 @@ internal fun EncoreLiveTvPage(
                 return@BoxWithConstraints
             }
             Column(Modifier.fillMaxSize()) {
-                // What the guide keeps: its bar, its times and two rows, and on a phone the views over it.
-                val room = (pageHeight - (if (compact) 256.dp else 192.dp)).coerceAtLeast(160.dp)
-                if (holds) stage(Modifier.padding(bottom = if (compact) 0.dp else 16.dp), room)
+                if (holds) stage(Modifier.padding(bottom = if (compact) 0.dp else 16.dp), page.room)
                 else if (state.channels.isNotEmpty() && !recordingsOpen) EncoreNothingPlaying(
                     state, howTo = if (!compact && browse == LiveTvBrowseView.List) "Press play beside any channel to watch." else "Pick any channel below to watch.",
                     onAgain = actions.onWatch, onCleanup = { controller.stop() }, modifier = Modifier.padding(horizontal = side).padding(bottom = if (compact) 0.dp else 16.dp),

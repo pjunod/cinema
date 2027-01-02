@@ -2090,6 +2090,7 @@ async fn rolling_native_split_authorizes_both_renditions_and_holds_unpublished_v
             ("init", format!("{id}.mp4"), init),
             ("segment", "0.m4s".into(), bytes),
         ] {
+            let name = format!("{role}/{kind}/{object}");
             let response = child_segment(
                 State(fixture.state.clone()),
                 AxPath((
@@ -2103,6 +2104,9 @@ async fn rolling_native_split_authorizes_both_renditions_and_holds_unpublished_v
             )
             .await
             .expect("authenticate split media object");
+            let (piece, _) = super::super::slow_delivery::marked(&response)
+                .expect("a split object is a watched video piece");
+            assert_eq!(piece, name);
             assert_eq!(
                 axum::body::to_bytes(response.into_body(), 1024)
                     .await

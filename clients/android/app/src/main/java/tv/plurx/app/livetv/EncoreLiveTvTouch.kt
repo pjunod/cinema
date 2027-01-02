@@ -33,6 +33,9 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.disabled
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -41,7 +44,6 @@ import androidx.compose.ui.unit.sp
 import tv.plurx.app.remote.RemoteChoice
 import tv.plurx.app.remote.RemoteOutcome
 import tv.plurx.app.ui.EncoreChip
-import tv.plurx.app.ui.EncoreFitRow
 import tv.plurx.app.ui.EncoreSegments
 import tv.plurx.app.ui.LiveTvView
 import tv.plurx.app.ui.LocalLiveTvSwitcher
@@ -109,19 +111,15 @@ internal fun BoxScope.EncorePictureTitle(
     }
 }
 
-/** One button under a picture; [primary] is the page's one main action, in amber. [markOnly] shows its icon alone and is called by its label. */
+/**
+ * One button under a picture; [primary] is the page's one main action, in amber. [markOnly] shows its icon alone and is called by its label.
+ * One that [waits] is dimmed and does nothing, and keeps the focus it has.
+ */
 internal class EncoreControl(
-    val icon: ImageVector, val label: String, val primary: Boolean = false, val enabled: Boolean = true, val markOnly: Boolean = false, val act: () -> Unit,
+    val icon: ImageVector, val label: String, val primary: Boolean = false, val enabled: Boolean = true, val markOnly: Boolean = false, val waits: Boolean = false, val act: () -> Unit,
 )
 
-/** The buttons under a picture: the name under its mark on a phone, beside it on a tablet. */
-@Composable
-internal fun EncoreControlRow(controls: List<EncoreControl>, stacked: Boolean, modifier: Modifier = Modifier) {
-    EncoreFitRow(modifier.fillMaxWidth(), gap = if (stacked) 8.dp else 12.dp) {
-        controls.forEach { EncoreControlButton(it, stacked) }
-    }
-}
-
+/** The name stands under its mark on a phone, beside it on a tablet. */
 @Composable
 internal fun EncoreControlButton(control: EncoreControl, stacked: Boolean) {
     val shape = encoreCorner()
@@ -131,10 +129,17 @@ internal fun EncoreControlButton(control: EncoreControl, stacked: Boolean) {
     // Large text makes a taller button, never a cut word.
     val frame = Modifier.sizeIn(minWidth = 48.dp, minHeight = if (stacked) 56.dp else 48.dp).clip(shape).background(if (control.primary) Palette.accentFill else SurfaceHi)
         .then(if (control.primary) Modifier else Modifier.border(1.dp, Outline, shape))
-        .clickable(enabled = control.enabled, role = Role.Button, onClick = control.act).alpha(if (control.enabled) 1f else 0.45f)
+        .clickable(enabled = control.enabled, role = Role.Button, onClick = { if (!control.waits) control.act() })
+        .then(if (control.waits) Modifier.semantics { disabled() } else Modifier).alpha(if (control.enabled && !control.waits) 1f else 0.45f)
         .padding(horizontal = if (control.markOnly) 14.dp else if (under) 4.dp else if (control.primary && stacked) 22.dp else 10.dp)
     val mark = @Composable { Icon(control.icon, contentDescription = control.label.takeIf { control.markOnly }, tint = ink, modifier = Modifier.size(20.dp)) }
-    val text = @Composable { Text(control.label, color = ink, fontSize = if (under) 12.sp else 15.sp, fontWeight = if (control.primary) FontWeight.Bold else FontWeight.SemiBold, maxLines = 1) }
+    // A name can be longer than the page is wide; it is still said whole.
+    val text = @Composable {
+        Text(
+            control.label, Modifier.semantics { contentDescription = control.label }, color = ink, fontSize = if (under) 12.sp else 15.sp,
+            fontWeight = if (control.primary) FontWeight.Bold else FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis,
+        )
+    }
     if (control.markOnly) Box(frame, contentAlignment = Alignment.Center) { mark() }
     else if (under) Column(frame, horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterVertically)) { mark(); text() }
     else Row(frame, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally)) { mark(); text() }

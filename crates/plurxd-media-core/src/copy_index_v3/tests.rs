@@ -4,8 +4,8 @@ use plurx_core::segplan::{IndexRow, SourceIdentity};
 use plurx_core::store::{
     cluster_fragment_index_blob_sha256, cluster_fragment_index_output_identity,
     cluster_fragment_index_v3_key, copy_index_v3_source_key, encode_cluster_fragment_index_blob_v3,
-    BackgroundJobStore, FragmentIndexEngineProvenance, FragmentIndexStore, SettingsStore,
-    SqliteStore,
+    BackgroundJobStore, ClusterFragmentIndexStore, FragmentIndexEngineProvenance,
+    FragmentIndexStore, SettingsStore, SqliteStore,
 };
 use std::path::PathBuf;
 
@@ -868,4 +868,71 @@ async fn holder_race_selects_verified_bytes_after_a_fast_corrupt_answer() {
     };
     assert_eq!(refused, 1);
     assert_eq!(selected, blob);
+}
+
+/// Placement asks every node whether it could plan from an index. The answer
+/// must agree with what a start there would find, and must leave no trace.
+#[tokio::test]
+async fn listed_agrees_with_resolution_and_needs_this_nodes_own_receipt() {
+    let fixture = fixture().await;
+    let source_sha256 = hex64('a');
+    let (artifact, blob) = variant(
+        &fixture.namespace,
+        fixture.file.id,
+        &sealed_index(&source_sha256, true),
+        &source_sha256,
+    );
+    let listed = || async {
+        listed(
+            &fixture.store,
+            NODE,
+            &fixture.namespace,
+            &fixture.cache,
+            &fixture.file,
+            fixture.video,
+        )
+        .await
+        .expect("metadata answer")
+    };
+    assert!(!listed().await, "nothing is published");
+
+    // Another node's index, for a file this node has not read in full.
+    fixture.publish("node-two", "node-two-object", &artifact);
+    assert!(
+        !listed().await,
+        "a peer's index needs this node's own receipt"
+    );
+
+    fixture
+        .store
+        .record_fragment_index_source(&plurx_core::store::FragmentIndexSourceObservation {
+            node_id: NODE.into(),
+            file_id: fixture.file.id,
+            object_version: crate::fragment_index_cluster::full_copy_object_version(
+                &fixture.object_version,
+            ),
+            source_size: fixture.file.size,
+            source_mtime: fixture.file.mtime,
+            source_sha256: source_sha256.clone(),
+            observed_at_ms: NOW,
+        })
+        .await
+        .expect("receipt");
+    assert!(listed().await, "the receipt names the same bytes");
+    assert_eq!(
+        fixture.holders(&artifact).await,
+        ["node-two"],
+        "asking fetched and recorded nothing"
+    );
+    assert!(fixture.reported().is_empty());
+
+    fixture.install(&artifact, &blob).await;
+    assert!(fixture.resolve().await.is_some(), "a start there plans");
+
+    fixture.quarantine_own_head(&artifact);
+    assert!(
+        !listed().await,
+        "a blob this node quarantined is not offered"
+    );
+    assert!(fixture.resolve().await.is_none());
 }

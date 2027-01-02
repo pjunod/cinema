@@ -107,7 +107,11 @@ object Caps {
 
         val encodings = sinkEncodings(context)
         val sinkFacts = liveSinkFacts(context)
-        val audioSinks = audioSinkClaims(decoderMimes, encodings, sinkFacts.aacChannels, dtsPaths(context), flacDecoderChannels(codecs))
+        PassthroughRefusals.process.forgetOld()
+        val audioSinks = PassthroughRefusals.process.remaining(
+            soundOutputKey(context, encodings),
+            audioSinkClaims(decoderMimes, encodings, sinkFacts.aacChannels, dtsPaths(context), flacDecoderChannels(codecs)),
+        )
         val audio = audioCodecClaims(audioSinks)
 
         val hdrTypes = displayHdrTypes(context)
@@ -194,9 +198,26 @@ object Caps {
             } catch (_: Exception) {
                 emptyArray()
             }
-            audioSinkClaims(decoderMimes(codecs), sinkEncodings(context), liveSinkFacts(context).aacChannels, dtsPaths(context),
-                flacDecoderChannels(codecs))
+            val encodings = sinkEncodings(context)
+            PassthroughRefusals.process.remaining(
+                soundOutputKey(context, encodings),
+                audioSinkClaims(decoderMimes(codecs), encodings, liveSinkFacts(context).aacChannels, dtsPaths(context),
+                    flacDecoderChannels(codecs)),
+            )
         }
+
+    private fun soundOutputKey(context: Context, encodings: Set<Int>) = SoundOutputKey(
+        audioOutputRoute(context)?.devices.orEmpty().mapTo(mutableSetOf()) { it.type }, encodings,
+    )
+
+    /** The output in use would not play [codec]'s bitstream. False while an earlier refusal stands. */
+    internal fun notePassthroughRefused(context: Context, codec: String): Boolean =
+        PassthroughRefusals.process.refuse(soundOutputKey(context, sinkEncodings(context)), codec)
+
+    /** The formats the output in use refused and which are not claimed now. */
+    internal suspend fun refusedPassthrough(context: Context): Set<String> = withContext(Dispatchers.IO) {
+        PassthroughRefusals.process.standing(soundOutputKey(context, sinkEncodings(context)))
+    }
 
     // Require the active HDMI device and the actual player to agree on this
     // input. A Media3 fallback from DTS-HD to the core is not an MA path.
@@ -717,7 +738,16 @@ object Caps {
         currentDisplay(context)?.hdrCapabilities?.desiredMaxLuminance
     } catch (_: Exception) { null }
 
-    private fun currentDisplay(context: Context): Display? {
+    /** The current display mode as playback info words it, or null when it cannot be read. */
+    internal fun displayOutput(context: Context): String? = try {
+        currentDisplay(context)?.mode?.let {
+            tv.plurx.app.player.displayOutputLabel(it.physicalWidth, it.physicalHeight, it.refreshRate)
+        }
+    } catch (_: Exception) {
+        null
+    }
+
+    internal fun currentDisplay(context: Context): Display? {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             runCatching { context.display }.getOrNull()?.let { return it }
         }

@@ -24,6 +24,15 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import tv.plurx.app.data.Hubs
+import tv.plurx.app.data.shortcutTiles
+import tv.plurx.app.data.sharedTileKeys
+import tv.plurx.app.data.sharedRowKeys
+import tv.plurx.app.data.sharedKey
+import tv.plurx.app.data.homeSections
+import tv.plurx.app.data.HomeShortcut
+import tv.plurx.app.data.HomeRows
+import tv.plurx.app.data.HomeLayoutEntry
+import tv.plurx.app.data.Features
 import tv.plurx.app.data.Item
 import tv.plurx.app.data.SharedLibraryClient
 import tv.plurx.app.data.SharedServers
@@ -68,6 +77,24 @@ class EncoreSharedHomeTest {
         val before = read()
         servers["Juniper"].offline = true
         assertEquals(listOf("Night Ferry"), read(before).values.flatten().map { it.title })
+    }
+
+    @Test fun aSharedShortcutGetsItsTitlesAndNoRow() {
+        SharedTitles.signIn()
+        val library = servers["Juniper"].library
+        val key = sharedKey(library.import_id, library.library_id)
+        servers["Juniper"].titles = listOf(SharedServers.Title("1", "Paper Lanterns"))
+        val rows = HomeRows(
+            layout = listOf(HomeLayoutEntry("shortcuts", "shortcuts")),
+            shortcuts = listOf(HomeShortcut(key, "shared_library")),
+        )
+        val wanted = sharedRowKeys(rows) + sharedTileKeys(rows)
+        var home = HomeShared()
+        runBlocking { readHomeShared(SharedLibraryClient.forTest(servers.transport), wanted, wanted, home) { home = it } }
+        val tile = shortcutTiles(rows.shortcuts, emptyList(), home.names, Features(), sharedItems = home.items, hasArtwork = { true }).single()
+        assertEquals(listOf("Paper Lanterns"), tile.artwork.map { it.title })
+        assertEquals("From Juniper", tile.line)
+        assertEquals(listOf("shortcuts"), homeSections(rows, emptyList()).map { it.key })
     }
 
     private fun home() {

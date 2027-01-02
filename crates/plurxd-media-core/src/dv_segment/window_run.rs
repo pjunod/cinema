@@ -546,6 +546,7 @@ impl Drop for PreStart {
 /// encoder, cancellation kills and reaps it here.
 #[allow(clippy::too_many_arguments)]
 fn spawn_prestart(
+    graph: plurx_core::process::observation::GraphHandle,
     request: PreStartRequest,
     fifo: std::fs::File,
     url: String,
@@ -576,15 +577,17 @@ fn spawn_prestart(
             {
                 return Err("DV encoder pre-start cancelled before spawn".into());
             }
-            spawn_streaming_encoder(
-                &request.encoder,
-                &request.encoder_args,
-                &request.runtime_cache,
-                false,
-                &fifo,
-                None,
-                Some(url.as_str()),
-            )
+            graph.enter(|| {
+                spawn_streaming_encoder(
+                    &request.encoder,
+                    &request.encoder_args,
+                    &request.runtime_cache,
+                    false,
+                    &fifo,
+                    None,
+                    Some(url.as_str()),
+                )
+            })
         }
         .await;
         drop(fifo); // The encoder is this window's only reader.
@@ -709,6 +712,8 @@ pub(crate) struct WindowRun {
     registration: ProducerRegistration,
     /// The next window's encoder, when it was started ahead of its request.
     prestart: Option<PreStart>,
+    /// The run's process graph. Its later encoders start in other tasks.
+    graph: plurx_core::process::observation::GraphHandle,
 }
 
 /// The recipe's slot for its window run. Ending is sticky: a request to end
@@ -844,6 +849,7 @@ impl WindowRun {
             source,
             registration,
             prestart: None,
+            graph: plurx_core::process::observation::GraphHandle::current(),
         }
     }
     pub(crate) fn windows(&self) -> u8 {
@@ -939,6 +945,7 @@ impl WindowRun {
         let at = request.at;
         let encoder_args = request.encoder_args.clone();
         let (spawned, take, settled) = spawn_prestart(
+            self.graph,
             request,
             fifo,
             self.input.url.clone(),
@@ -1110,15 +1117,17 @@ impl WindowRun {
         if cancel.is_cancelled() || Instant::now() >= deadline {
             return Err("streaming segment cancelled before encoder".into());
         }
-        let encoded = spawn_streaming_encoder(
-            &request.encoder,
-            &request.encoder_args,
-            &request.runtime_cache,
-            stream.background,
-            &output.fifo,
-            None,
-            Some(self.input.url.as_str()),
-        )?;
+        let encoded = self.graph.enter(|| {
+            spawn_streaming_encoder(
+                &request.encoder,
+                &request.encoder_args,
+                &request.runtime_cache,
+                stream.background,
+                &output.fifo,
+                None,
+                Some(self.input.url.as_str()),
+            )
+        })?;
         drop(output.fifo); // The encoder is this window's only reader.
         stages.mark(WindowStage::EncoderSpawned);
         let (registration, writers) = reservation.attach_registered_job_owned(
@@ -1557,6 +1566,11 @@ mod tests {
     }
 
     async fn fixture() -> Fixture {
+        // A real run is built inside its launch's process graph.
+        plurx_core::process::observation::graph_scope(ungrouped_fixture()).await
+    }
+
+    async fn ungrouped_fixture() -> Fixture {
         let cache = crate::test_tempdir().expect("cache");
         let family = reservation();
         let (created, tail) = outputs(
@@ -1722,6 +1736,31 @@ mod tests {
             f.family.clone().try_claim_worker().is_some(),
             "killed, reaped and released"
         );
+        f.finish().await;
+    }
+
+    /// The encoder starts in a task of its own, long after the run's launch.
+    /// The process report must still count it with the run's helper.
+    #[tokio::test]
+    async fn a_prestarted_encoder_joins_the_process_graph_of_its_run() {
+        let mut f = fixture().await;
+        let mut run = f.run.take().expect("run");
+        let graph = run.graph.id().expect("the run's graph");
+        let members = |purpose| {
+            plurx_core::process::priority::running()
+                .into_iter()
+                .filter(|row| row.resource_graph == Some(graph) && row.purpose == purpose)
+                .count()
+        };
+        assert_eq!(members("DV run fixture helper"), 1);
+        let claim = f.family.clone().try_claim_worker().expect("claim");
+        run.start_prestart(prestart_request(f.cache.path(), 1), claim);
+        let writer = helper_writer(&f);
+        assert!(run.prestart.as_mut().expect("pre-start").spawned().await);
+        assert_eq!(members("DV streaming encoder"), 1);
+        drop(writer);
+        run.kill().await;
+        assert_eq!(members("DV streaming encoder"), 0);
         f.finish().await;
     }
 

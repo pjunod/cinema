@@ -22,7 +22,8 @@
 // browser never fans out by local library: every roster size is the same four
 // HTTP requests (/hubs, /home/previews, /coming-soon, and /home/rows for the
 // reader's order, library placement, Shortcuts and custom rows). Only a shared
-// library the reader chose to show is read on its own, from its Source.
+// library the reader chose to show, as a row or a tile, is read on its own, from
+// its Source.
 function buildHomeSections(batch){
   const previews=(batch&&batch.libraries)||[];
   return {libs:previews.map(preview=>preview.library),

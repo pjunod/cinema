@@ -86,6 +86,7 @@ import tv.plurx.app.data.ViewerLayout
 import tv.plurx.app.ui.components.PosterResolutionPlacement
 import tv.plurx.app.ui.components.RequestInitialFocus
 import tv.plurx.app.ui.components.safeDisplayInsets
+import tv.plurx.app.ui.components.tallArt
 import tv.plurx.app.ui.components.TvIconButton
 import tv.plurx.app.ui.components.imageUrl
 import tv.plurx.app.ui.components.itemResolutionFact
@@ -247,7 +248,15 @@ fun HomeScreen(
                 }
                 val libraryById = state.libraries.associateBy { it.id }
                 val tiles = sections.filterIsInstance<HomeSection.Shortcuts>().firstOrNull()
-                    ?.let { shortcutTiles(it.tiles, state.libraries, state.homeShared.names, features) }.orEmpty()
+                    ?.let {
+                        shortcutTiles(
+                            it.tiles, state.libraries, state.homeShared.names, features,
+                            libraryItems = state.libraryItems,
+                            rows = state.homeRows?.rows.orEmpty(),
+                            sharedItems = state.homeShared.items,
+                            hasArtwork = { item -> item.tallArt != null },
+                        )
+                    }.orEmpty()
                 // A shared library's row is its server's first page; none while that server is away.
                 fun sharedItems(key: String): List<Item> =
                     if (features.shared_libraries) state.homeShared.items[key].orEmpty() else emptyList()
@@ -397,6 +406,7 @@ fun HomeScreen(
                                 Shelf(SHORTCUTS_KEY) {
                                     ShortcutRow(
                                         tiles,
+                                        cardWidth = shortcutCardWidth(formFactor, stills, posterWidth),
                                         rowFocusRequester = shelfFocus[SHORTCUTS_KEY],
                                         previousRowFocusRequester = previousShelf(SHORTCUTS_KEY),
                                         nextRowFocusRequester = nextShelf(SHORTCUTS_KEY),

@@ -882,6 +882,8 @@ pub struct TranscodeManager {
     /// FFprobe build rather than to a mutable pathname.
     decode_facts: Arc<crate::decode_facts::DecodeFactCache>,
     decode_probe_identity: crate::system_info::DecodeProbeBinding,
+    /// Scan checks still running, shared by every start of the same source.
+    source_scans: manager_source_scans::SourceScans,
     candidate_production_proofs: Arc<crate::vodencode::CandidateProductionProofs>,
     /// Whole-track packet censuses this process has already proved.
     #[cfg(unix)]
@@ -1401,6 +1403,7 @@ pub use manager_create::{
 };
 #[path = "transcode/manager/describe.rs"]
 mod manager_describe;
+pub(crate) use manager_describe::CapacityLimits;
 #[path = "transcode/manager/maintenance.rs"]
 mod manager_maintenance;
 #[cfg(target_os = "linux")]
@@ -1409,6 +1412,9 @@ mod manager_native_cra_resume;
 #[cfg(target_os = "linux")]
 #[path = "transcode/manager/native_fel.rs"]
 mod manager_native_fel;
+#[cfg(any(target_os = "linux", test))]
+#[path = "transcode/manager/object_render_opening.rs"]
+mod manager_object_render_opening;
 #[path = "transcode/manager/plan.rs"]
 mod manager_plan;
 #[path = "transcode/manager/produce.rs"]
@@ -1417,6 +1423,8 @@ mod manager_produce;
 mod manager_publication;
 #[path = "transcode/manager/rolling_retained.rs"]
 mod manager_rolling_retained;
+#[path = "transcode/manager/source_scans.rs"]
+mod manager_source_scans;
 #[path = "transcode/manager/start.rs"]
 mod manager_start;
 // split: end manager

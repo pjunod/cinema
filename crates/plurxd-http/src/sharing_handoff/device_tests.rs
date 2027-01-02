@@ -82,6 +82,32 @@ async fn a_new_holder_deletes_the_device_a_departed_member_gave_the_old_one() {
 }
 
 #[tokio::test]
+async fn the_last_server_deletes_the_devices_of_the_others() {
+    let cluster = Cluster::new().await;
+    let a = cluster.node("last-a", true);
+    authorize(&a, KEY_A).await.expect("holder");
+    put(&a, "last-b", &owned("n33")).await.expect("recorded");
+    cluster.calls();
+    prune_departed(&a).await;
+    let kept = load(&a).await.expect("records")["last-b"].clone();
+    assert_eq!(kept, owned("n33"), "an empty roster shows nothing");
+
+    a.sharing.network_fixture.lock().expect("fixture").alone = true;
+    prune_departed(&a).await;
+    let marked = load(&a).await.expect("records")["last-b"].clone();
+    let since = marked.absent_since_ms.expect("missing from the roster");
+    assert!(cluster.calls().is_empty(), "the grace period");
+    let expired = Record {
+        absent_since_ms: Some(since - DEPARTED_GRACE_MS),
+        ..marked
+    };
+    put(&a, "last-b", &expired).await.expect("time passes");
+    prune_departed(&a).await;
+    assert_eq!(cluster.calls(), ["remove n33"]);
+    assert!(load(&a).await.expect("records").is_empty());
+}
+
+#[tokio::test]
 async fn a_member_rejoining_through_a_new_holder_loses_its_earlier_device_first() {
     let cluster = Cluster::new().await;
     let a = cluster.node("rejoin-a", true);

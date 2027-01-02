@@ -40,6 +40,7 @@ class EncoreTouchSettingsTest {
     private lateinit var vm: AppViewModel
     private var left = 0
     private var diagnostics = 0
+    private var setupChecks = 0
 
     private fun settings() {
         vm = rig.viewModel { name, given ->
@@ -51,7 +52,7 @@ class EncoreTouchSettingsTest {
             }
         }
         vm.setPosterSize(PosterSize.Medium)
-        rig.host(touch = true) { SettingsScreen(vm, onBack = { left++ }, onOpenDiagnostics = { diagnostics++ }) }
+        rig.host(touch = true) { SettingsScreen(vm, onBack = { left++ }, onOpenDiagnostics = { diagnostics++ }, onOpenSetupCheck = { setupChecks++ }) }
         rig.settle()
     }
 
@@ -93,6 +94,8 @@ class EncoreTouchSettingsTest {
         rig.tap("Help")
         rig.tap("Diagnostics")
         assertEquals(1, diagnostics)
+        rig.tap("Setup check")
+        assertEquals(1, setupChecks)
     }
 
     @Test @Config(qualifiers = TABLET) fun aTabletKeepsTheListBesideThePane() {

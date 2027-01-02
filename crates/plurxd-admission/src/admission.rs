@@ -406,6 +406,79 @@ pub struct PoolSnapshot {
     pub yielding: usize,
 }
 
+/// Which rule refused a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefusalCause {
+    /// The request itself is malformed or larger than the limits allow.
+    Request,
+    /// A playback trial has the pool to itself.
+    PlaybackTrial,
+    /// A continuous presentation larger than the budget has the pool to itself.
+    Family,
+    /// Background work still holds a permit that it was asked to give back.
+    BackgroundYielding,
+    /// Other work goes first, whatever is free.
+    Turn,
+    /// Not enough is free. Each flag says whether that resource is short.
+    Capacity { hardware: bool, software: bool },
+}
+
+/// One refusal, with the figures read under the lock that decided it. A caller
+/// that waits returns its last refusal, so its figures are from that attempt.
+/// The used figures leave out a reservation that the refused caller itself held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BundleRefusal {
+    pub cause: RefusalCause,
+    pub hardware_needed: usize,
+    pub hardware_used: usize,
+    pub hardware_limit: usize,
+    pub software_needed: usize,
+    pub software_used: usize,
+    pub software_budget: usize,
+}
+
+impl std::fmt::Display for BundleRefusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (hardware, software) = match self.cause {
+            RefusalCause::Request => {
+                return formatter.write_str("the request does not fit this server's limits")
+            }
+            RefusalCause::PlaybackTrial => {
+                return formatter.write_str("a playback trial is using this server alone")
+            }
+            RefusalCause::Family => {
+                return formatter
+                    .write_str("a playback larger than the CPU budget is running alone")
+            }
+            RefusalCause::BackgroundYielding => {
+                return formatter.write_str("background work has not made room yet")
+            }
+            RefusalCause::Turn => return formatter.write_str("other work goes first"),
+            RefusalCause::Capacity { hardware, software } => (hardware, software),
+        };
+        if hardware && self.hardware_limit == 0 {
+            formatter.write_str("hardware encoding is turned off")?;
+        } else if hardware {
+            write!(
+                formatter,
+                "{} of {} GPU sessions are in use",
+                self.hardware_used, self.hardware_limit
+            )?;
+        }
+        if hardware && software {
+            formatter.write_str(" and ")?;
+        }
+        if software {
+            write!(
+                formatter,
+                "{} of {} CPU threads are in use",
+                self.software_used, self.software_budget
+            )?;
+        }
+        Ok(())
+    }
+}
+
 /// A held hardware slot. Releases on drop — which is what keeps the count
 /// honest across every way a session can end, including the ones nobody
 /// remembers to write a branch for.
@@ -1313,14 +1386,27 @@ impl Admissions {
         priority: Priority,
         claim: Option<u64>,
     ) -> Option<TranscodePermit> {
-        self.try_admit_bundles_claiming(
+        self.admit_bundle_claiming(hardware_max, software_budget, estimate, priority, claim)
+            .ok()
+    }
+
+    /// [`Self::try_admit_bundle_claiming`], saying why it refused.
+    pub fn admit_bundle_claiming(
+        &self,
+        hardware_max: usize,
+        software_budget: usize,
+        estimate: &TranscodeResourceEstimate,
+        priority: Priority,
+        claim: Option<u64>,
+    ) -> Result<TranscodePermit, BundleRefusal> {
+        self.admit_bundles_noting(
             hardware_max,
             software_budget,
             std::slice::from_ref(estimate),
             priority,
             claim,
-        )?
-        .pop()
+        )
+        .map(|mut permits| permits.pop().expect("one estimate admits one permit"))
     }
 
     /// Reserve a bounded producer group in one pool transition. The caller
@@ -1335,9 +1421,21 @@ impl Admissions {
         priority: Priority,
         claim: Option<u64>,
     ) -> Option<Vec<TranscodePermit>> {
+        self.admit_bundles_noting(hardware_max, software_budget, estimates, priority, claim)
+            .ok()
+    }
+
+    fn admit_bundles_noting(
+        &self,
+        hardware_max: usize,
+        software_budget: usize,
+        estimates: &[TranscodeResourceEstimate],
+        priority: Priority,
+        claim: Option<u64>,
+    ) -> Result<Vec<TranscodePermit>, BundleRefusal> {
         let admitted =
             self.admit_bundles_once(hardware_max, software_budget, estimates, priority, claim);
-        if admitted.is_none() {
+        if admitted.is_err() {
             self.note_refusal(priority);
         }
         admitted
@@ -1350,32 +1448,49 @@ impl Admissions {
         estimates: &[TranscodeResourceEstimate],
         priority: Priority,
         claim: Option<u64>,
-    ) -> Option<Vec<TranscodePermit>> {
+    ) -> Result<Vec<TranscodePermit>, BundleRefusal> {
+        let mut refusal = BundleRefusal {
+            cause: RefusalCause::Request,
+            hardware_needed: 0,
+            hardware_used: 0,
+            hardware_limit: hardware_max,
+            software_needed: 0,
+            software_used: 0,
+            software_budget,
+        };
         if estimates.is_empty() || estimates.len() > 3 {
-            return None;
+            return Err(refusal);
         }
         let hardware_needed = estimates
             .iter()
             .filter(|estimate| estimate.hardware_slot)
             .count();
-        let software_needed = estimates.iter().try_fold(0_usize, |sum, estimate| {
-            sum.checked_add(estimate.cpu_threads)
-        })?;
+        let software_needed = estimates
+            .iter()
+            .try_fold(0_usize, |sum, estimate| {
+                sum.checked_add(estimate.cpu_threads)
+            })
+            .ok_or(refusal)?;
+        refusal.hardware_needed = hardware_needed;
+        refusal.software_needed = software_needed;
         if (estimates.len() > 1 || priority == Priority::Companion)
             && software_needed > software_budget
         {
-            return None;
+            return Err(refusal);
         }
         let mut permits = self
             .permits
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        refusal.hardware_used = permits.hardware_used();
+        refusal.software_used = permits.software_used();
+        let refuse = |cause| Err(BundleRefusal { cause, ..refusal });
         #[cfg(target_os = "linux")]
         if permits.blocks_playback_trial(priority == Priority::Live) {
-            return None;
+            return refuse(RefusalCause::PlaybackTrial);
         }
         if permits.family_blocked(None) {
-            return None;
+            return refuse(RefusalCause::Family);
         }
         permits.prune();
         let claim = claim.filter(|token| {
@@ -1383,37 +1498,43 @@ impl Admissions {
                 && permits.holds_reservation(*token)
         });
         match priority {
-            Priority::Live if permits.preempting_background_active() => return None,
+            Priority::Live if permits.preempting_background_active() => {
+                return refuse(RefusalCause::BackgroundYielding)
+            }
             Priority::Background
                 if permits.background_blocked()
                     || (software_needed > 0 && permits.excludes_other_background()) =>
             {
-                return None
+                return refuse(RefusalCause::Turn)
             }
-            Priority::Companion if permits.companion_blocked() => return None,
+            Priority::Companion if permits.companion_blocked() => {
+                return refuse(RefusalCause::Turn)
+            }
             Priority::Speculative
                 if (permits.live_waiting > 0 && claim.is_none())
                     || permits.preempting_background_active() =>
             {
-                return None;
+                return refuse(RefusalCause::Turn);
             }
             _ => {}
         }
-        if hardware_needed > 0
-            && permits
-                .hardware_used_except(claim)
-                .checked_add(hardware_needed)?
-                > hardware_max
-        {
-            return None;
-        }
-        if software_needed > 0 {
-            let used = permits.software_used_except(claim);
-            if (used > 0 || estimates.len() > 1)
-                && used.checked_add(software_needed)? > software_budget
-            {
-                return None;
-            }
+        // Both resources are judged, so a refusal names each one that is short.
+        let hardware_used = permits.hardware_used_except(claim);
+        let software_used = permits.software_used_except(claim);
+        let exceeds = |used: usize, needed: usize, limit: usize| {
+            used.checked_add(needed).is_none_or(|total| total > limit)
+        };
+        let hardware = hardware_needed > 0 && exceeds(hardware_used, hardware_needed, hardware_max);
+        let software = software_needed > 0
+            && (software_used > 0 || estimates.len() > 1)
+            && exceeds(software_used, software_needed, software_budget);
+        if hardware || software {
+            return Err(BundleRefusal {
+                cause: RefusalCause::Capacity { hardware, software },
+                hardware_used,
+                software_used,
+                ..refusal
+            });
         }
         if let Some(token) = claim {
             permits
@@ -1432,26 +1553,24 @@ impl Admissions {
             }
         }
         drop(permits);
-        Some(
-            estimates
-                .iter()
-                .map(|estimate| TranscodePermit {
-                    hardware: estimate.hardware_slot.then(|| HwSlot {
-                        permits: Arc::clone(&self.permits),
-                        owner: priority.into(),
-                        family: AtomicU64::new(0),
-                    }),
-                    software: (estimate.cpu_threads > 0).then(|| SwPermit {
-                        permits: Arc::clone(&self.permits),
-                        owner: priority.into(),
-                        weight: estimate.cpu_threads,
-                        family: AtomicU64::new(0),
-                        headroom: false,
-                    }),
-                    exclusive: None,
-                })
-                .collect(),
-        )
+        Ok(estimates
+            .iter()
+            .map(|estimate| TranscodePermit {
+                hardware: estimate.hardware_slot.then(|| HwSlot {
+                    permits: Arc::clone(&self.permits),
+                    owner: priority.into(),
+                    family: AtomicU64::new(0),
+                }),
+                software: (estimate.cpu_threads > 0).then(|| SwPermit {
+                    permits: Arc::clone(&self.permits),
+                    owner: priority.into(),
+                    weight: estimate.cpu_threads,
+                    family: AtomicU64::new(0),
+                    headroom: false,
+                }),
+                exclusive: None,
+            })
+            .collect())
     }
 
     /// Admit one logical continuous presentation, adopting its retained roles.
@@ -2651,6 +2770,70 @@ impl CopyMemoryPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refusal_says_which_rule_or_resource_refused() {
+        let refusal = |cause| BundleRefusal {
+            cause,
+            hardware_needed: 1,
+            hardware_used: 2,
+            hardware_limit: 2,
+            software_needed: 5,
+            software_used: 7,
+            software_budget: 11,
+        };
+        for (cause, text) in [
+            (
+                RefusalCause::Request,
+                "the request does not fit this server's limits",
+            ),
+            (
+                RefusalCause::PlaybackTrial,
+                "a playback trial is using this server alone",
+            ),
+            (
+                RefusalCause::Family,
+                "a playback larger than the CPU budget is running alone",
+            ),
+            (
+                RefusalCause::BackgroundYielding,
+                "background work has not made room yet",
+            ),
+            (RefusalCause::Turn, "other work goes first"),
+            (
+                RefusalCause::Capacity {
+                    hardware: true,
+                    software: true,
+                },
+                "2 of 2 GPU sessions are in use and 7 of 11 CPU threads are in use",
+            ),
+        ] {
+            assert_eq!(refusal(cause).to_string(), text);
+        }
+
+        let threads = |cpu_threads| TranscodeResourceEstimate {
+            hardware_slot: false,
+            cpu_threads,
+            decoder_threads: None,
+        };
+        let pool = Admissions::new();
+        let cause = |cpu, priority| {
+            pool.admit_bundle_claiming(1, 4, &threads(cpu), priority, None)
+                .expect_err("refused")
+                .cause
+        };
+        assert_eq!(cause(5, Priority::Companion), RefusalCause::Request);
+        let _background = pool
+            .try_admit_bundle(1, 4, &threads(4), Priority::Background)
+            .expect("idle pool");
+        assert_eq!(
+            cause(1, Priority::Background),
+            RefusalCause::Capacity {
+                hardware: false,
+                software: true,
+            }
+        );
+    }
 
     #[test]
     fn exclusive_background_keeps_other_background_out_until_released() {

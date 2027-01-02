@@ -1086,6 +1086,10 @@ Three details, each load-bearing:
     larger than the bound returns every byte that was asked for, and is
     reported as a skipped inspection rather than as a truncated response.
 
+- **A piece that reaches a device slower than it plays is logged** with the
+  device's address and its connection's figures:
+  [SLOW-DELIVERY-LOG.md](performance/SLOW-DELIVERY-LOG.md).
+
 **Native startup and web bootstrap candidate (2026-10-02).** Native web HLS
 assigns its source only after bounded current master/selected-child readiness.
 Temporary HTTP publication failures retain the same preparation and do not

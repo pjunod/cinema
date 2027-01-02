@@ -1695,8 +1695,21 @@ impl super::TranscodeManager {
     ) -> Result<(), String> {
         lifecycle.begin_drain();
         loop {
-            self.vod.maintain().await;
-            self.reconcile_adaptive_attempt_tasks().await;
+            // Both passes wait for producers to retire; the caller's deadline
+            // covers those waits too. Cleanup they started keeps its owners,
+            // and what is still held below decides whether the drain failed.
+            if tokio::time::timeout_at(deadline.into(), async {
+                self.vod.maintain().await;
+                self.reconcile_adaptive_attempt_tasks().await;
+            })
+            .await
+            .is_err()
+            {
+                tracing::warn!(
+                    target: "plurxd::transcode",
+                    "media maintenance was still waiting at the attempt drain deadline"
+                );
+            }
             let held = self
                 .adaptive_attempts
                 .client
@@ -6211,6 +6224,32 @@ mod tests {
             !processed::deferred_fel_incumbent_unchanged(&previous, &envelope, candidate, contract),
             "a decoder that lost Dolby Vision is a different incumbent"
         );
+    }
+
+    #[tokio::test]
+    async fn the_attempt_drain_keeps_its_deadline_while_vod_maintenance_waits() {
+        let base = crate::test_tempdir().expect("work directory");
+        let store: Arc<dyn plurx_core::store::Store> =
+            Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
+        let manager = crate::transcode::TranscodeManager::new(
+            store,
+            base.path().join("work"),
+            plurx_core::transcode::EncoderCaps::default(),
+            plurx_core::transcode::Pipeline::Cpu,
+        );
+        let mut lifecycle = AttemptRootLifecycle::default();
+        let held = manager.vod.test_hold_sessions().await;
+        let drained = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            manager.shutdown_adaptive_attempt_root(
+                &mut lifecycle,
+                std::time::Instant::now() + std::time::Duration::from_millis(200),
+            ),
+        )
+        .await
+        .expect("the drain ends at its own deadline");
+        assert_eq!(drained, Ok(()), "no attempt is held, so none is owed");
+        drop(held);
     }
 
     #[tokio::test]

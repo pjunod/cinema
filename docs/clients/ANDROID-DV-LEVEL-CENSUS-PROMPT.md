@@ -87,6 +87,11 @@ whether it played, stalled or errored in the first 60 s.
 | Device (model, Android version, plurx versionCode) | Decoder | HW | Profiles → highest level | maxW×maxH · max bitrate · fps@4K | Display DV | 4K P7 title result |
 |---|---|---|---|---|---|---|
 | Lenovo TB322FC · 14 · 129 | `c2.dolby.decoder.hevc` | yes | P5 → ?, P8 → ? | | | |
+| Ugoos AM9 Pro (Amlogic S905X5) · 14 · 3067 | `c2.amlogic.dolby-vision.{dvhe,dvav,dav1}.decoder` | yes | P4, P5, P8, P10 → UHD60 (`0x100`) · P9 → FHD60 (`0x10`) · no P7 | not recorded | yes, with HDR10, HDR10+ and HLG | P7 is not claimed, so the server converts or strips it |
+
+The AM9 Pro (2026-12-31) meets the first rule below: UHD60 on Profile 8 needs
+no level check. Its one FHD level is Profile 9, which is AVC and which plurx
+does not claim. The census stays open for the devices without a full row.
 
 ## What decides it
 

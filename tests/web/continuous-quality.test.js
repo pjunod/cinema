@@ -317,6 +317,28 @@ test('primary-only continuous bootstrap retains work until its owner aborts or a
  }
 });
 
+test('a continuous start asked again repeats its first request even when the catalog has moved',async()=>{
+ const id=letter=>letter.repeat(32),posts=[],player={};let reads=0;
+ const catalogs=[['a','b'],['c','d']].map(([first,second])=>({version:1,
+  candidates:[{id:id(first),route:'encode',target_height:720}],
+  pairs:[{primary_candidate_id:id(first),companion_candidate_id:id(second)}]}));
+ const scope=vm.createContext({crypto:require('node:crypto').webcrypto,Hls:{isSupported:()=>true},window:{Hls:{}},
+  playbackControlSelection:()=>({quality:{mode:'manual',height:720}}),qualityMediaIntent:(p,selection)=>({selection}),
+  api:async(url,opts)=>{
+   if(url.endsWith('continuous-candidates'))return catalogs[Math.min(reads++,1)];
+   posts.push(clone(opts.body));
+   throw Object.assign(new Error('handoff pending'),{status:503,code:'media_session_handoff_pending'});
+  }});
+ vm.runInContext(fs.readFileSync('crates/plurxd/src/web/player/continuous-quality.js','utf8'),scope);
+ const ask=request_id=>assert.rejects(scope.openContinuousQualitySession(1,
+  {transport:'hlsjs',height:720,caps:{},request_id},player,new AbortController().signal),/handoff pending/);
+ await ask('one');await ask('one');
+ assert.equal(posts.length,2);assert.deepEqual(posts[1],posts[0]);
+ await ask('two');
+ assert.equal(posts[2].primary_candidate_id,id('c'),'another start reads the catalog for itself');
+ assert.notEqual(posts[2].family_generation,posts[0].family_generation);
+});
+
 test('bundled hls additive family levels retain incumbent indexes audio groups and media ownership',()=>{
  class Surface{addEventListener(){}removeEventListener(){}static isTypeSupported(){return true;}}
  const world={navigator:{userAgent:'fixture'},MediaSource:Surface,location:{href:'http://localhost/'},URL};

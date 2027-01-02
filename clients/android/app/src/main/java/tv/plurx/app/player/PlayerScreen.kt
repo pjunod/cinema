@@ -68,6 +68,7 @@ import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Replay
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.Tune
@@ -415,6 +416,8 @@ internal enum class RemoteTrackMenuKind(val wireName: String) {
 }
 
 internal enum class PlayerControlId {
+    /** "What was that?", the subtitle replay; televisions only. */
+    Replay,
     SkipBack30,
     SkipBack,
     PlayPause,
@@ -449,6 +452,7 @@ internal fun aboveTimeline(markerOffered: Boolean, enhancementPending: Boolean):
 }
 
 internal class PlayerControlFocus {
+    val replay = FocusRequester()
     val skipBack30 = FocusRequester()
     val skipBack = FocusRequester()
     val playPause = FocusRequester()
@@ -465,6 +469,7 @@ internal class PlayerControlFocus {
     val quality = FocusRequester()
 
     fun requester(control: PlayerControlId): FocusRequester = when (control) {
+        PlayerControlId.Replay -> replay
         PlayerControlId.SkipBack30 -> skipBack30
         PlayerControlId.SkipBack -> skipBack
         PlayerControlId.PlayPause -> playPause
@@ -624,6 +629,9 @@ fun PlayerScreen(
     val deviceCaptions = remember(itemId, fileId) { DeviceCaptionSession(captionScope) }
     DisposableEffect(deviceCaptions) { onDispose { deviceCaptions.retire() } }
     val subtitleTextIntent = remember(itemId, fileId) { SubtitleTextTranslationIntent() }
+    val replay = remember(itemId, fileId) { SubtitleReplaySession() }
+    val replayCues = remember(itemId, fileId) { SubtitleReplayCues(captionScope) }
+    DisposableEffect(replayCues) { onDispose { replayCues.cancel() } }
     // Identity and outstanding destination belong to the presentation. A
     // quality change replaces both the plan and Controller, but not the viewer
     // or the seek that caused the replacement.
@@ -654,7 +662,7 @@ fun PlayerScreen(
                 vm,
                 itemId,
                 fileId,
-                PreplayTracks(audio = playbackAudio, subtitle = playbackSubtitle),
+                PreplayTracks(audio = playbackAudio, subtitle = replay.shown(playbackSubtitle)),
                 requestedQuality = requestedQuality,
                 presentationTarget = measuredTarget,
                 audioOffsetMs = playbackAudioOffset,
@@ -727,11 +735,18 @@ fun PlayerScreen(
                 // and the HLS session body has to repeat exactly that.
                 retainedAudio = plan!!.deliveryAudio ?: playbackAudio,
                 onAudioChanged = { playbackAudio = it },
-                retainedSubtitle = playbackSubtitle,
+                retainedSubtitle = replay.shown(playbackSubtitle),
                 progressiveCaptionIntent = progressiveCaptionIntent,
                 subtitleTextIntent = subtitleTextIntent,
                 deviceCaptions = deviceCaptions,
-                onSubtitleChanged = { playbackSubtitle = it },
+                // Every choice the viewer makes of a server track, Off, AI or
+                // device captions is kept here, and a replay's own track never is.
+                onSubtitleChanged = {
+                    playbackSubtitle = it
+                    replay.viewerChangedSubtitles()
+                },
+                replay = replay,
+                replayCues = replayCues,
                 onStoredPlan = refresh@{ incumbent, choice, id, embeddedIndex ->
                     val previous = plan ?: return@refresh
                     val refreshed = loadPlan(vm, itemId, fileId, PreplayTracks(playbackAudio, SubtitleChoice(null)),
@@ -904,6 +919,8 @@ private fun PlayerContent(
     subtitleTextIntent: SubtitleTextTranslationIntent,
     deviceCaptions: DeviceCaptionSession,
     onSubtitleChanged: (SubtitleChoice) -> Unit,
+    replay: SubtitleReplaySession,
+    replayCues: SubtitleReplayCues,
     onStoredPlan: suspend (Controller, AISubtitlePlayback, String?, Long?) -> Unit,
     onReload: (Long, String, PlaybackQuality) -> Unit,
     onPlayNext: (PlaybackTarget) -> Unit,
@@ -997,10 +1014,13 @@ private fun PlayerContent(
     // HDMI hot-plug can change while this screen survives. Refresh display
     // truth for badges; decisionCaps and prepared successors remain immutable.
     var displayHdrTypes by remember(context) { mutableStateOf(Caps.displayHdrTypes(context)) }
+    // The mode in effect, for playback info: it follows a mode switch and its return.
+    var displayOutput by remember(context) { mutableStateOf(Caps.displayOutput(context)) }
     DisposableEffect(context) {
         val manager = context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
         fun refreshDisplay() {
             displayHdrTypes = Caps.displayHdrTypes(context)
+            displayOutput = Caps.displayOutput(context)
             Log.i("plurx-capabilities", "display changed: desiredMaxLuminance=" +
                 Caps.displayDesiredMaxLuminance(context) + "; applies to next playback")
         }
@@ -1010,6 +1030,8 @@ private fun PlayerContent(
             override fun onDisplayChanged(displayId: Int) = refreshDisplay()
         }
         manager?.registerDisplayListener(listener, Handler(Looper.getMainLooper()))
+        // A switch that landed before the listener was registered.
+        displayOutput = Caps.displayOutput(context)
         refreshDisplay()
         onDispose { manager?.unregisterDisplayListener(listener) }
     }
@@ -1186,6 +1208,23 @@ private fun PlayerContent(
         )
     }
 
+    // The hint after a skip back; the ticket restarts its window on another one.
+    var skippedBack by remember { mutableStateOf(false) }
+    var skipBackTicket by remember { mutableIntStateOf(0) }
+    LaunchedEffect(skipBackTicket, controlsVisible) {
+        if (controlsVisible && skippedBack) delay(CHIP_MS)
+        skippedBack = false
+    }
+
+    /** Where the viewer is, for the replay; its end puts back what was on before its own subtitles. */
+    fun observeReplay() {
+        if (replay.state == null) return
+        // At rest on the last frame there is nothing left of the replay to play.
+        val atEnd = controller.player.playbackState == Player.STATE_ENDED && playbackIntent.pendingSeek == null
+        val position = if (atEnd) Long.MAX_VALUE else controller.positionForPlaybackIntent()
+        replay.observe(position, controller.captionsOn)?.let(controller::endSubtitleReplay)
+    }
+
     fun seekWithMarkerUndo(targetMs: Long) {
         if (lastMarkerSkipEndMs > 0 &&
             targetMs < lastMarkerSkipEndMs - 1_000 &&
@@ -1199,6 +1238,52 @@ private fun PlayerContent(
             lastMarkerSkipEndMs = -1
         }
         controller.seekTo(targetMs)
+        // With the seek and not at the next sample: past the end point, the
+        // subtitles then go off in the same seek.
+        observeReplay()
+    }
+
+    /** Every skip by a fixed step, from the buttons and the remote's own keys. */
+    fun skip(deltaMs: Long, seek: () -> Unit) {
+        seek()
+        observeReplay()
+        poke()
+        if (television && deltaMs < 0) {
+            skippedBack = true
+            skipBackTicket += 1
+        }
+    }
+
+    fun hideControls() {
+        controlsVisible = false
+        focusAfterComposition = null
+    }
+
+    /**
+     * "What was that?" False when there is nothing to replay, which leaves a
+     * held Select the tap it otherwise is.
+     */
+    fun startSubtitleReplay(): Boolean {
+        // The Up next card has the viewer; its countdown would run on under a replay.
+        if (upNext != null) return false
+        // A fault waiting for an answer has the viewer too, and nothing can play under it.
+        if (blockingFault != null) return false
+        val candidate = controller.subtitleReplayCandidate()
+        val begun = replay.begin(
+            controller.positionForPlaybackIntent(), controller.captionsOn,
+            candidate, replayCues.timesFor(controller.subtitleReplayCuePath(candidate)), controller.subtitleChoice,
+        )
+        val start = begun.seekToMs ?: return false
+        pendingMs = null
+        // The seek first. The switch then takes over the destination it finds
+        // pending, so the two are one seek, or one reopen, at the start.
+        seekWithMarkerUndo(start)
+        if (begun.enableTrack != null && !controller.switchSubtitle(begun.enableTrack)) replay.enableFailed()
+        // For the next one: this replay is already on its way.
+        if (television) replayCues.request(controller.subtitleReplayCuePath())
+        if (!playbackIntent.playbackRequested) controller.playPause()
+        hideControls()
+        return true
     }
 
     /**
@@ -1337,14 +1422,14 @@ private fun PlayerContent(
                 poke()
                 true
             }
+            PlayerInputOutcome.Replay -> startSubtitleReplay()
             PlayerInputOutcome.Skip -> {
                 val delta = if (input == PlayerContractInput.SkipBack || input == PlayerContractInput.Left) {
                     -PlayerInputPolicy.SKIP_STEP_MS
                 } else {
                     PlayerInputPolicy.SKIP_STEP_MS
                 }
-                seekWithMarkerUndo(controller.realPosition() + delta)
-                poke()
+                skip(delta) { seekWithMarkerUndo(controller.realPosition() + delta) }
                 true
             }
             PlayerInputOutcome.Preview -> {
@@ -1402,8 +1487,7 @@ private fun PlayerContent(
                 true
             }
             PlayerInputOutcome.Hide -> {
-                controlsVisible = false
-                focusAfterComposition = null
+                hideControls()
                 true
             }
             PlayerInputOutcome.Exit, PlayerInputOutcome.ReturnBrowser -> {
@@ -1760,6 +1844,7 @@ private fun PlayerContent(
             if (pendingMs == null) positionMs = controller.realPosition()
             waitRunwayMs = (controller.player.bufferedPosition - controller.player.currentPosition)
                 .coerceAtLeast(0)
+            observeReplay()
             delay(500)
         }
     }
@@ -1904,6 +1989,7 @@ private fun PlayerContent(
             controller = controller,
             positionMs = positionMs,
             displayHdrTypes = displayHdrTypes,
+            displayOutput = displayOutput,
             phase = playerInfoPhase(
                 failed = blockingFault != null,
                 presented = controller.presentedFirstFrame,
@@ -2146,6 +2232,11 @@ private fun PlayerContent(
                 focus = controlFocus,
                 markerAvailable = skipOffered,
                 onMarkerSlot = { markerSlot = it },
+                replayHint = television && replayHintOnScreen(
+                    skippedBack, controlsVisible, panel, skipOffered, enhancementChip, replay.state != null, pendingMs != null,
+                ),
+                replaySpan = replay.state?.let { it.startMs..it.originMs },
+                onReplay = if (television) { { startSubtitleReplay() } } else null,
                 encoreBounds = encoreBounds,
                 about = PlayerAbout(aboutOpen, { aboutOpen = it }, onStartOver = { seekWithMarkerUndo(0L); poke() }, onTouched = ::poke, onHeld = { aboutHeld = it }),
                 lastFocusedControl = lastFocusedControl,
@@ -2190,10 +2281,10 @@ private fun PlayerContent(
                     }
                 },
                 onPlayPause = { controller.playPause(); poke() },
-                onSeekBack30 = { controller.seekBy(-30_000); poke() },
-                onSeekBack = { controller.seekBy(-10_000); poke() },
-                onSeekForward = { controller.seekBy(10_000); poke() },
-                onSeekForward30 = { controller.seekBy(30_000); poke() },
+                onSeekBack30 = { skip(-30_000) { controller.seekBy(-30_000) } },
+                onSeekBack = { skip(-10_000) { controller.seekBy(-10_000) } },
+                onSeekForward = { skip(10_000) { controller.seekBy(10_000) } },
+                onSeekForward30 = { skip(30_000) { controller.seekBy(30_000) } },
                 onScrub = { remoteNavigation?.physicalInput(); pendingMs = it.coerceIn(0L, plan.durationMs.coerceAtLeast(0L)) },
                 onScrubEnd = {
                     pendingMs?.let(::seekWithMarkerUndo)
@@ -2214,6 +2305,15 @@ private fun PlayerContent(
                 onPip = openPip,
             )
         }
+
+        // Under the title while the controls are up, and in its place while they are not.
+        if (television && !isInPip && blockingFault == null) ReplayPill(
+            replay.state,
+            Modifier.align(Alignment.TopStart).padding(
+                start = tv.plurx.app.ui.EncoreTvEdge,
+                top = tv.plurx.app.ui.EncoreTvBottom + if (controlsVisible || panel != null) 100.dp else 0.dp,
+            ),
+        )
 
         // After the transport, so its scrim and buttons never paint over the
         // chip. Not while a panel is open: like the transport row, the chip
@@ -2597,6 +2697,12 @@ internal fun Controls(
     markerAvailable: Boolean = false,
     /** Where the overlay transport keeps the chip, in root coordinates. */
     onMarkerSlot: (ComposeRect) -> Unit = {},
+    /** The hint after a skip back, in the skip chip's row; never with that chip. */
+    replayHint: Boolean = false,
+    /** What a subtitle replay is replaying, marked on the timeline. */
+    replaySpan: LongRange? = null,
+    /** "What was that?"; null where there is no subtitle replay, and then no button. */
+    onReplay: (() -> Unit)? = null,
     focus: PlayerControlFocus? = null,
     lastFocusedControl: PlayerControlId = PlayerControlId.PlayPause,
     onControlFocused: (PlayerControlId) -> Unit = {},
@@ -2637,6 +2743,7 @@ internal fun Controls(
     var transportCompact by remember { mutableStateOf(false) }
     RemoteOrder(buildList {
         if (durationMs > 0) add("player:Timeline")
+        if (onReplay != null) add("player:Replay")
         addAll(
             (if (transportCompact) listOf("SkipBack", "PlayPause", "SkipForward")
             else listOf("SkipBack30", "SkipBack", "PlayPause", "SkipForward", "SkipForward30")).map { "player:$it" },
@@ -2763,6 +2870,7 @@ internal fun Controls(
                 previews = previews,
                 tip = stage !is PlayerStage.Tabletop,
                 countsDown = LocalEncoreTv.current || LocalEncoreTouch.current,
+                marked = replaySpan,
                 modifier = modifier.remoteAction("player:Timeline", "Playback timeline") { RemoteOutcome.Unsupported },
             )
         }
@@ -2780,6 +2888,7 @@ internal fun Controls(
             below = belowTransport,
             focus = resolvedFocus,
             onFocused = onControlFocused,
+            onReplay = onReplay,
             onPlayPause = onPlayPause,
             onSeekBack30 = onSeekBack30,
             onSeekBack = onSeekBack,
@@ -2797,7 +2906,7 @@ internal fun Controls(
         EncorePlayerChrome(
             title = title, subtitle = subtitle, releaseDate = releaseDate, durationMs = durationMs,
             facts = mediaFacts, method = playbackMethod, reasons = playbackReasons, enhancement = enhancementStatus?.chipWord, from = from,
-            markerAvailable = markerAvailable, onMarkerSlot = onMarkerSlot,
+            markerAvailable = markerAvailable, onMarkerSlot = onMarkerSlot, replayHint = replayHint,
             timeline = { Timeline(24.dp) }, buttons = { Buttons() },
             aboutOpen = about?.open == true,
             about = if (about != null && aboutWords != null) ({
@@ -2979,15 +3088,16 @@ internal fun Controls(
                 // an offer made with the controls hidden knows where to go.
                 // Not before the timeline exists: the place would be its own.
                 val density = LocalDensity.current
-                Spacer(
+                Box(
                     Modifier
                         .fillMaxWidth()
-                        .height(if (markerAvailable) MarkerChipHeight else 0.dp)
+                        .height(if (markerAvailable || replayHint) MarkerChipHeight else 0.dp)
                         .onGloballyPositioned {
                             if (durationMs > 0L) onMarkerSlot(markerSlotAbove(it.positionInRoot(), it.size, with(density) { MarkerChipHeight.toPx() }))
                         }
                         .testTag("marker-slot"),
-                )
+                    contentAlignment = Alignment.CenterEnd,
+                ) { if (replayHint) ReplayHint() }
                 Timeline(24.dp, Modifier.padding(top = 4.dp))
             }
 
@@ -3099,6 +3209,8 @@ private fun TransportButtons(
     below: FocusRequester = FocusRequester.Default,
     focus: PlayerControlFocus,
     onFocused: (PlayerControlId) -> Unit,
+    /** First in the row, whatever the width; null draws none. */
+    onReplay: (() -> Unit)? = null,
     onPlayPause: () -> Unit,
     onSeekBack30: () -> Unit,
     onSeekBack: () -> Unit,
@@ -3106,9 +3218,10 @@ private fun TransportButtons(
     onSeekForward30: () -> Unit,
 ) {
     @Composable
-    fun modifier(control: PlayerControlId, size: Dp, standsIn: PlayerControlId? = null): Modifier = Modifier
-        .remoteAction("player:${control.name}", when (control) { PlayerControlId.SkipBack30 -> "Back 30 seconds"; PlayerControlId.SkipBack -> "Back 10 seconds"; PlayerControlId.PlayPause -> if (isPlaying) "Pause" else "Play"; PlayerControlId.SkipForward -> "Forward 10 seconds"; PlayerControlId.SkipForward30 -> "Forward 30 seconds"; else -> "Playback control" }) {
+    fun modifier(control: PlayerControlId, size: Dp?, standsIn: PlayerControlId? = null): Modifier = Modifier
+        .remoteAction("player:${control.name}", when (control) { PlayerControlId.Replay -> SUBTITLE_REPLAY_BUTTON_LABEL; PlayerControlId.SkipBack30 -> "Back 30 seconds"; PlayerControlId.SkipBack -> "Back 10 seconds"; PlayerControlId.PlayPause -> if (isPlaying) "Pause" else "Play"; PlayerControlId.SkipForward -> "Forward 10 seconds"; PlayerControlId.SkipForward30 -> "Forward 30 seconds"; else -> "Playback control" }) {
             when (control) {
+                PlayerControlId.Replay -> onReplay?.invoke() ?: return@remoteAction RemoteOutcome.Unsupported
                 PlayerControlId.SkipBack30 -> onSeekBack30()
                 PlayerControlId.SkipBack -> onSeekBack()
                 PlayerControlId.PlayPause -> onPlayPause()
@@ -3118,11 +3231,17 @@ private fun TransportButtons(
             }
             RemoteOutcome.Applied
         }
-        .size(size)
+        .then(size?.let { Modifier.size(it) } ?: Modifier)
         .focusRequester(focus.requester(control))
         .then(standsIn?.let { Modifier.focusRequester(focus.requester(it)) } ?: Modifier)
         .focusProperties { up = above; down = below }
         .onFocusChanged { if (it.isFocused) onFocused(control) }
+
+    // The row ends here, so Left stops on it.
+    @Composable
+    fun replayModifier(size: Dp?) = modifier(PlayerControlId.Replay, size)
+        .focusProperties { left = FocusRequester.Cancel }
+        .testTag("player-replay")
 
     val touch = LocalEncoreTouch.current
     if (LocalEncoreTv.current || touch) {
@@ -3130,6 +3249,7 @@ private fun TransportButtons(
             @Composable
             fun skip(control: PlayerControlId, text: String, spoken: String, act: () -> Unit) =
                 EncorePlayerButton(text, act, modifier(control, if (touch) 48.dp else EncorePlayerButtonSize).semantics { contentDescription = spoken }, round = true)
+            onReplay?.let { EncorePlayerButton(SUBTITLE_REPLAY_BUTTON_LABEL, it, replayModifier(null), icon = Icons.Filled.Replay) }
             skip(PlayerControlId.SkipBack30, "-30", "Back 30 seconds", onSeekBack30)
             skip(PlayerControlId.SkipBack, "-10", "Back 10 seconds", onSeekBack)
             EncorePlayerButton(
@@ -3147,6 +3267,11 @@ private fun TransportButtons(
         horizontalArrangement = Arrangement.spacedBy(8.dp * scale),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        onReplay?.let {
+            TvIconButton(onClick = it, modifier = replayModifier(skip)) {
+                Icon(Icons.Filled.Replay, contentDescription = SUBTITLE_REPLAY_BUTTON_LABEL, tint = Color.White, modifier = Modifier.size(arrows))
+            }
+        }
         if (!compact) TvIconButton(onClick = onSeekBack30, modifier = modifier(PlayerControlId.SkipBack30, skip)) {
             SeekArrows(
                 count = 3,
@@ -3292,6 +3417,7 @@ private fun playerPlaybackInfo(
     controller: Controller,
     positionMs: Long,
     displayHdrTypes: Set<Int>,
+    displayOutput: String?,
     phase: InfoPhase,
     startingElapsedMs: Long?,
     waitingFor: String?,
@@ -3386,6 +3512,7 @@ private fun playerPlaybackInfo(
                 range = sourceDynamicRange(it) ?: it.hdr?.takeIf { hdr -> hdr.equals("sdr", ignoreCase = true) }?.let { "sdr" },
                 hdr10plus = it.hdr_format.equals("HDR10+", ignoreCase = true),
                 dolbyVisionProfile = it.dv_profile,
+                dolbyVisionLevel = it.dv_level,
                 bitrateBps = it.bitrate?.takeIf { rate -> rate > 0 },
                 container = it.container,
                 frameRate = plan.sourceFrameRate,
@@ -3422,8 +3549,14 @@ private fun playerPlaybackInfo(
             controller.deliveredRange,
         ),
         hdr10plusRow = tv.plurx.app.ui.components.hdr10plusInfoRow(controller.hdr10plus),
-        decoder = listOfNotNull(controller.selectedVideoDecoderName, videoFormat?.codecs ?: videoFormat?.sampleMimeType)
-            .joinToString(" · ").ifEmpty { null },
+        decoder = decoderReading(
+            controller.selectedVideoDecoderName,
+            controller.selectedVideoDecoderHardware,
+            videoFormat?.codecs ?: videoFormat?.sampleMimeType,
+        ),
+        tunneled = controller.currentTunneling,
+        displayOutput = displayOutput,
+        displayHdr = displayHdrLabel(displayHdrTypes),
         stalls = controller.playbackStallCount,
         finding = if (controller.framesKeepDropping) {
             FrameDropReading(lowerQualityOffered(qualityOptions(plan.ladder, controller.originalRefused), player.videoSize.height))

@@ -110,8 +110,9 @@ Firecracker VMs of the `ci-fleet-plurx-heavy-v1` label class (a 4 vCPU /
 cgroup check pin a 4-CPU / 20 GiB box. The archive's container on the compile
 pool names no CPUs: its runner's slice does, so two builds of one host need not
 share four. The fast gate of `main-fast-lane.yml`,
-the image `probe`, `check`, `cluster_daemon`, `worker_control_proof` and `web_layout` pin
-16 GiB instead, in an 18 GiB guest. The static carriers of the pool are lab1, jump1, x1e, intelmac and lab3 (the plurx learner). `gha-lab5-plurx-compile-01` (lab5 is a nonvoter) is rostered but
+the image `probe` and `check` pin 14 GiB instead, in a 16 GiB guest; `cluster_daemon` and
+`web_layout` pin 10 GiB, and `worker_control_proof` 4
+([measured use](RUST-GATE-IMAGE.md#memory)). The static carriers of the pool are lab1, jump1, x1e, intelmac and lab3 (the plurx learner). `gha-lab5-plurx-compile-01` (lab5 is a nonvoter) is rostered but
 paused; see its row in `validation/runner-fleet.toml`. Host-mode and package jobs
 and `vod_web` (its Cargo cache demands 45 GB free, more than the class's 40 GiB guest disk) stay on the heavy test pool `ci-nonvoter-heavy-amd64`; publish and release-image jobs use
 the dedicated `ci-nonvoter-release-amd64` pool. lab5 shares 30 GiB and cores 0-3 with other runners
@@ -140,7 +141,8 @@ Keep the pinned CI image, `make ci-rust-gate`, test profile, two Rust test
 threads and 180-minute full-unit timeout unchanged (raised from 120 on
 2026-11-11: run 7243 measured ~175 minutes for the full suite on the four-CPU
 nonvoter). Compilation uses one
-Cargo job. Full run 5991 exhausted a 12 GiB cgroup during daemon test code
+Cargo job, except for Clippy
+([why](RUST-GATE-IMAGE.md#cargo-jobs-of-full-cis-other-compiles)). Full run 5991 exhausted a 12 GiB cgroup during daemon test code
 generation; an unchanged source-only control peaked at 15.74 GiB under the
 former 16/18 GiB envelope. A later native test compile also exceeded 12 GiB
 and passed with a 13.09 GiB peak under a 24 GiB diagnostic cap. Neither

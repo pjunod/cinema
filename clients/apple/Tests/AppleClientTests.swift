@@ -5081,6 +5081,16 @@ final class AppleClientTests: XCTestCase {
             XCTAssertFalse(playerView.contains(property), "\(property) belongs to PlayerChrome")
             XCTAssertTrue(chrome.contains(property), "\(property) belongs to PlayerChrome")
         }
+        // "What was that?" leads the ten-foot row, and only that row.
+        XCTAssertTrue(chrome.contains("""
+                HStack(spacing: 8) {
+                    #if os(tvOS)
+                    SubtitleReplayButton(replay: startReplay, focus: $focusedControl)
+                    #endif
+                    skipBack30Button
+        """))
+        XCTAssertTrue(PlayerControl.replay.isTransportControl)
+        XCTAssertTrue(PlayerControl.replay.isChromeControl, "focus returns to it when the chrome does")
         XCTAssertTrue(chrome.contains("@ObservedObject var controller: PlayerController"))
         XCTAssertTrue(chrome.contains("@ObservedObject var model: AppModel"))
         XCTAssertTrue(chrome.contains("@FocusState.Binding var focusedControl: PlayerControl?"))
@@ -5138,10 +5148,45 @@ final class AppleClientTests: XCTestCase {
 
     func testTheLockScreenRoutesThroughTheContract() throws {
         let source = try playerControllerSource()
-        for input in ["routeRemote(.playPause)", "routeRemote(.skipBack)", "routeRemote(.skipForward)"] {
+        for input in [
+            "routeRemote(.playPause)",
+            "routeRemote(.skipBack, skipSeconds: seconds)",
+            "routeRemote(.skipForward, skipSeconds: seconds)",
+        ] {
             XCTAssertTrue(source.contains(input), "\(input) must go through the reducer")
         }
-        XCTAssertTrue(try playerViewSource().contains("controller.remoteInput = { input in"))
+        XCTAssertTrue(try playerViewSource().contains("controller.remoteInput = { input, skipSeconds in"))
+    }
+
+    func testASystemSkipMovesByTheIntervalItAskedFor() throws {
+        // "Rewind 30 seconds" is a skip command carrying 30. Both targets used
+        // to ignore the event and move a fixed 10.
+        XCTAssertEqual(RemoteSkipInterval.seconds(requested: 30), 30)
+        XCTAssertEqual(RemoteSkipInterval.seconds(requested: 120), 120)
+        XCTAssertEqual(RemoteSkipInterval.seconds(requested: nil), 10)
+        XCTAssertEqual(RemoteSkipInterval.seconds(requested: 0), 10)
+        XCTAssertEqual(RemoteSkipInterval.seconds(requested: -5), 10)
+        XCTAssertEqual(RemoteSkipInterval.seconds(requested: .nan), 10)
+        XCTAssertEqual(RemoteSkipInterval.seconds(requested: .infinity), 10)
+        XCTAssertEqual(RemoteSkipInterval.seconds(requested: 1e18), 86_400, "an absurd distance cannot overflow the film clock")
+
+        let source = try playerControllerSource()
+        for command in ["commands.skipBackwardCommand.addTarget", "commands.skipForwardCommand.addTarget"] {
+            let target = try XCTUnwrap(source.range(of: command), "remote command vanished: \(command)")
+            let targetEnd = try XCTUnwrap(
+                source.range(of: "remoteTargets.append", range: target.upperBound..<source.endIndex)
+            )
+            let slice = String(source[target.upperBound..<targetEnd.lowerBound])
+            XCTAssertTrue(
+                slice.contains("(event as? MPSkipIntervalCommandEvent)?.interval"),
+                "\(command) no longer reads the interval the command carries"
+            )
+            XCTAssertFalse(slice.contains("seconds: 10") || slice.contains("seconds: -10"),
+                           "\(command) moves a fixed distance again")
+        }
+        // The lock screen's route keeps the table's verdict and takes the distance.
+        let view = try playerViewSource()
+        XCTAssertTrue(view.contains("let seconds = skipSeconds ?? RemoteSkipInterval.buttonSeconds"))
     }
 
     func testTheServerStatusRowReadsServerStateRatherThanStalls() throws {
@@ -9642,7 +9687,7 @@ final class AppleClientTests: XCTestCase {
                 source: source, delivered: "dolby_vision",
                 displayHDR: true, reasons: [reason]
             ),
-            "Dolby Vision (rendering)"
+            "Dolby Vision (delivered)"
         )
         XCTAssertEqual(
             PlayerView.dynamicRangeSummary(

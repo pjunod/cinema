@@ -109,9 +109,11 @@ struct Shared {
     drain_listener: Mutex<Option<std::net::TcpListener>>,
     grants: Option<WriteGrants>,
     closed: AtomicBool,
-    /// The producer has exited. Its remaining uploads are bytes it already
-    /// handed the kernel, bounded by socket buffers, and waiting on the
-    /// budget for them could only turn a complete title into a failed one.
+    /// The writing lane's producer has exited. Its remaining uploads are bytes
+    /// it already handed the kernel, bounded by socket buffers, and waiting on
+    /// the budget for them could only turn a complete title into a failed one.
+    /// This can be true before the lane's first request has been read: a short
+    /// title's whole output can still be queued when its producer exits.
     exited: AtomicBool,
     in_flight: AtomicUsize,
     idle: tokio::sync::Notify,
@@ -350,6 +352,7 @@ impl PutSink {
         &self,
     ) -> Option<plurx_core::output_measurement::CompleteOutputRates> {
         self.observed_complete_inventory()
+            .ok()
             .map(|(rates, _, _, _)| rates)
     }
 
@@ -364,22 +367,37 @@ impl PutSink {
             .unwrap_or_else(PoisonError::into_inner) = Some(collector);
     }
 
+    /// The exited producer's complete output, or why it is not complete.
     pub(crate) fn observed_complete_inventory(
         &self,
-    ) -> Option<crate::rolling_output::CompleteRollingInventory> {
-        if !self.shared.exited.load(Ordering::Acquire)
-            || self.shared.in_flight.load(Ordering::Acquire) != 0
-            || self.shared.is_closed()
-        {
-            return None;
+    ) -> Result<crate::rolling_output::CompleteRollingInventory, &'static str> {
+        if self.shared.is_closed() {
+            return Err("the upload endpoint closed");
+        }
+        if !self.shared.exited.load(Ordering::Acquire) {
+            return Err("the producer has not exited");
+        }
+        if self.shared.in_flight.load(Ordering::Acquire) != 0 {
+            return Err("an upload is still in flight");
         }
         let state = self.shared.lock();
-        if state.lane.is_none() || state.failure.is_some() || state.pending.is_some() {
-            return None;
+        if state.lane.is_none() {
+            return Err("the producer uploaded nothing");
         }
+        if state.failure.is_some() {
+            return Err("an upload failed");
+        }
+        if state.pending.is_some() {
+            return Err("the last playlist names an object that did not land");
+        }
+        let playlist = state
+            .measured_playlist
+            .as_deref()
+            .ok_or("no measurable playlist landed")?;
         state
             .measurement
-            .complete_inventory(state.measured_playlist.as_deref()?)
+            .complete_inventory(playlist)
+            .ok_or("the playlist and the uploaded objects do not match")
     }
 
     async fn drain_queued(&self) {
@@ -680,11 +698,17 @@ async fn enter_lane(shared: &Arc<Shared>, lane: u32) -> Result<(), Refused> {
         if state.lane == Some(lane) {
             None
         } else {
+            // Taking over from a lane that was writing means a new attempt,
+            // which is a running producer again. With no writing lane this is
+            // the current attempt's own first upload, and `drain` may already
+            // have recorded that attempt's exit: a fast producer can finish
+            // before any of its uploads is read. That exit still stands.
+            if state.lane.is_some() {
+                shared.exited.store(false, Ordering::Release);
+            }
             let pending = state.retire_lane();
             state.lane = Some(lane);
             state.floor = lane;
-            // A new attempt is a running producer again.
-            shared.exited.store(false, Ordering::Release);
             pending
         }
     };
@@ -1144,7 +1168,7 @@ async fn commit_object(
                     observed.clone(),
                 );
             } else {
-                collector.refuse();
+                collector.refuse("a retry replaced the first attempt");
             }
         }
         let pending = {
@@ -2089,6 +2113,64 @@ mod tests {
         assert!(put(&base, "seg00001.ts", b"x")
             .await
             .starts_with("HTTP/1.1 410"));
+        drop(fixture.permit);
+    }
+
+    /// A short title's producer can finish before the endpoint has read one
+    /// byte from it. The first upload then enters its lane after `drain` has
+    /// recorded the exit, and must not turn that exit back into a running
+    /// producer: nothing would record it again, so the finished output would
+    /// never count as complete. One thread makes the order certain, because
+    /// nothing here yields between the uploads and `drain`.
+    #[tokio::test(flavor = "current_thread")]
+    async fn scratch_put_a_first_upload_read_after_the_exit_leaves_the_producer_exited() {
+        use std::io::Write as _;
+        let fixture = fixture(64 << 20, 64 << 20);
+        for lane in 0..2 {
+            let base = fixture.sink.base_url(lane);
+            let (host, path) = host_path(&base);
+            let playlist: &[u8] = b"#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.000000,\nseg00000.ts\n#EXT-X-ENDLIST\n";
+            for (name, body) in [("seg00000.ts", &[7_u8; 1000][..]), ("index.m3u8", playlist)] {
+                let mut stream = std::net::TcpStream::connect(&host).expect("connect");
+                write!(
+                    stream,
+                    "PUT {path}/{name} HTTP/1.1\r\nHost: {host}\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                )
+                .expect("request head");
+                stream.write_all(body).expect("request body");
+            }
+            assert!(
+                !fixture.sink.committed("seg00000.ts"),
+                "nothing is read yet"
+            );
+            fixture.sink.drain().await;
+            assert!(fixture.sink.committed("index.m3u8"));
+            let inventory = fixture.sink.observed_complete_inventory();
+            assert!(
+                inventory.is_ok(),
+                "lane {lane} uploaded everything and exited: {:?}",
+                inventory.err()
+            );
+            // A retry is a running producer until its own exit, and then its
+            // fast exit counts the same way.
+            fixture.sink.retire_writing_lane().await;
+            assert_eq!(
+                fixture.sink.observed_complete_inventory().err(),
+                Some("the producer has not exited")
+            );
+        }
+        // So is an attempt that takes over from a drained lane directly.
+        for lane in 2..4 {
+            assert!(put(&fixture.sink.base_url(lane), "seg00000.ts", b"next")
+                .await
+                .starts_with("HTTP/1.1 201"));
+            assert_eq!(
+                fixture.sink.observed_complete_inventory().err(),
+                Some("the producer has not exited")
+            );
+            fixture.sink.drain().await;
+        }
         drop(fixture.permit);
     }
 

@@ -123,6 +123,11 @@ const ABORT_DEADLINE: Duration = plurx_core::cluster::timing::media::ABORT_DEADL
 /// gets this one bounded lifetime.
 pub const MAX_ADMITTED_MEDIA_BODY_LIFETIME: Duration =
     plurx_core::cluster::timing::media::MAX_ADMITTED_MEDIA_BODY_LIFETIME;
+/// How long a media response's bytes play for, in milliseconds. The node that
+/// holds the segment knows it; the node the device is connected to needs it to
+/// tell a slow delivery from a prompt one, and takes it off the answer.
+pub const PLAYING_TIME_HEADER: &str = "x-plurx-playing-time-ms";
+
 /// Bytes requested from storage per read while streaming a media body.
 ///
 /// Tokio's file reader performs one blocking-pool hop per read and caps an
@@ -3592,6 +3597,50 @@ fn is_zero_i64(value: &i64) -> bool {
 /// Select the prepared scalar VOD envelope on the existing playlist path.
 pub const PREPARED_VOD_NATIVE_MODE: u8 = 2;
 
+/// The playlist a prepared VOD successor is offered under. The client's
+/// platform and the incumbent's playlist choose it, so the origin decides and
+/// a remote owner can only check that it is one of these.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreparedVodPlaylist {
+    /// The bare media playlist.
+    Media,
+    /// A one-variant master, for a player that reads the frame rate there.
+    SingleVariant,
+    /// A native master with subtitles, anchored where the successor begins.
+    Subtitles { acquisition_start_ms: i64 },
+}
+
+impl PreparedVodPlaylist {
+    pub fn url(self, session_id: &str) -> String {
+        let playlist = format!("/api/v1/hls/{session_id}/index.m3u8");
+        let mode = PREPARED_VOD_NATIVE_MODE;
+        match self {
+            Self::Media => playlist,
+            Self::SingleVariant => format!("{playlist}?native={mode}"),
+            Self::Subtitles {
+                acquisition_start_ms,
+            } => format!(
+                "{playlist}?native={mode}&acquisition_start_ms={}",
+                acquisition_start_ms.max(0)
+            ),
+        }
+    }
+
+    /// Whether `url` offers exactly this session, and starts nowhere but at
+    /// `start_seconds` when it names a start.
+    pub fn offers(url: &str, session_id: &str, start_seconds: f64) -> bool {
+        [
+            Self::Media,
+            Self::SingleVariant,
+            Self::Subtitles {
+                acquisition_start_ms: (start_seconds * 1_000.0).round() as i64,
+            },
+        ]
+        .into_iter()
+        .any(|playlist| playlist.url(session_id) == url)
+    }
+}
+
 pub const PREPARED_VIDEO_RELAY_PREFIX: &str = "prepared-video-";
 
 /// Canonical, nonnegative milliseconds carried by the existing segment
@@ -6556,6 +6605,7 @@ fn relay_response_with_limits_observed(
         header::CONTENT_DISPOSITION,
         header::ACCESS_CONTROL_EXPOSE_HEADERS,
         HeaderName::from_static("x-plurx-producer-paced"),
+        HeaderName::from_static(PLAYING_TIME_HEADER),
         HeaderName::from_static("x-plurx-subtitle-complete"),
     ] {
         if let Some(value) = response.headers().get(name.as_str()) {

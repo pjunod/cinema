@@ -83,7 +83,7 @@ final class PlaybackInfoModelTests: XCTestCase {
         let document = PlaybackInfoModel.build(snapshot(.transcode, readings: ["decode_resolution", "dynamic_range"]))
         let rows = document.groups(.picture).flatMap(\.rows)
         XCTAssertEqual(rows.first { $0.id == "decode_resolution" }?.label, "Display size")
-        XCTAssertEqual(rows.first { $0.id == "dynamic_range" }?.label, "Rendered as")
+        XCTAssertEqual(rows.first { $0.id == "dynamic_range" }?.label, "Dynamic range")
         XCTAssertEqual(ApplePlaybackInfoField.named("decode_resolution")?.label, "Player display size")
     }
 

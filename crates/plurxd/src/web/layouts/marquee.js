@@ -249,7 +249,12 @@ function marqueeItemBody(page){
     anchor.after(line);after=line;
   }
   const overview=head.querySelector(":scope > p.overview");
-  if(overview&&after){after.after(overview);after=overview;}
+  if(overview&&after){
+    // The synopsis's More button travels with it (itemOverviewHtml).
+    const more=overview.nextElementSibling;
+    after.after(overview);after=overview;
+    if(more&&more.matches(".overview-more")){after.after(more);after=more;}
+  }
   if(versions.length){
     const details=document.createElement("details");details.className="mq-tech";
     details.innerHTML=`<summary>Technical details</summary>`;

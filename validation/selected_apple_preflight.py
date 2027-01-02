@@ -223,7 +223,7 @@ def mobile_proof(api, descriptor, scope, current, base, current_run):
     jobs = [job for job in api.pages(f'/actions/runs/{rid}/jobs') if job['name'] == 'Apple iOS + tvOS tests']
     r.require(len(jobs) == 1 and jobs[0]['id'] == job_id and jobs[0]['run_id'] == rid
               and jobs[0]['repo_id'] == repository and jobs[0]['attempt'] == 1
-              and jobs[0]['status'] == 'success' and jobs[0]['runs_on'] == native.RUNS_ON,
+              and jobs[0]['status'] == 'success' and jobs[0]['runs_on'] == native.CI_RUNS_ON,
               'Original Apple mobile job did not pass its native environment contract')
     log = api.bytes(f'/actions/jobs/{job_id}/logs')
     artifact_name = f'tv-navigation-{rid}-1'
@@ -307,7 +307,7 @@ def reader_build_proof(api, repository, binding, plan, run):
         return None
     jobs = [job for job in api.pages(f'/actions/runs/{run}/jobs') if job['name'] == 'Apple iOS + tvOS tests']
     r.require(len(jobs) == 1 and jobs[0]['run_id'] == run and jobs[0]['repo_id'] == repository
-              and jobs[0]['attempt'] == 1 and jobs[0]['status'] == 'success' and jobs[0]['runs_on'] == native.RUNS_ON,
+              and jobs[0]['attempt'] == 1 and jobs[0]['status'] == 'success' and jobs[0]['runs_on'] == native.CI_RUNS_ON,
               'Missing successful current iOS reader build job')
     job = r.positive(jobs[0]['id'])
     log = api.bytes(f'/actions/jobs/{job}/logs')

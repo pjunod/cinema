@@ -29,6 +29,7 @@ pub struct DiagnosticContracts {
     pub resource_cleanup_horizon_millis: u64,
     pub resource_sample_interval_millis: u64,
     pub resource_stable_samples: usize,
+    pub resource_thread_floor_samples: usize,
     pub thread_envelope_allowance: u64,
     pub socket_envelope_allowance: u64,
     pub owned_async_task_envelope_allowance: u64,
@@ -111,6 +112,8 @@ pub enum RecoveryDiagnosticEvent {
         counts: Vec<ResourceDiagnosticSample>,
         stable_samples: usize,
         required_stable_samples: usize,
+        alike_samples: usize,
+        required_alike_samples: usize,
     },
     TerminalObserved {
         outcome: DiagnosticOutcome,
@@ -399,8 +402,8 @@ impl RecoveryDiagnostics {
         cycle: u32,
         busy_nodes: &[u64],
         counts: &[(u64, ProcessResourceCount)],
-        stable_samples: usize,
-        required_stable_samples: usize,
+        [(stable_samples, required_stable_samples), (alike_samples, required_alike_samples)]: [(usize, usize);
+            2],
     ) -> Result<()> {
         self.record_event(RecoveryDiagnosticEvent::ResourceSample {
             cycle,
@@ -414,6 +417,8 @@ impl RecoveryDiagnostics {
                 .collect(),
             stable_samples,
             required_stable_samples,
+            alike_samples,
+            required_alike_samples,
         })
     }
 
@@ -940,6 +945,7 @@ mod tests {
             resource_cleanup_horizon_millis: 1,
             resource_sample_interval_millis: 1,
             resource_stable_samples: 2,
+            resource_thread_floor_samples: 5,
             thread_envelope_allowance: 2,
             socket_envelope_allowance: 0,
             owned_async_task_envelope_allowance: 0,
@@ -1025,8 +1031,7 @@ mod tests {
                         raft_streams_in_use: 0,
                     },
                 )],
-                0,
-                2,
+                [(0, 2), (0, 5)],
             )
             .expect("resource sample");
         diagnostics

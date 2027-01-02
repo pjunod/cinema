@@ -54,3 +54,4 @@ Two rounds of performance work, each with its plan, review, and response.
 | [PERF2-REVIEW-RESPONSE.md](PERF2-REVIEW-RESPONSE.md) | All eight findings accepted. | done |
 | [PERF2-IMPLEMENTATION-HANDOFF.md](PERF2-IMPLEMENTATION-HANDOFF.md) | How to build round two without breaking it. | open |
 | [CODE-QUALITY-PERFORMANCE-REVIEW.md](CODE-QUALITY-PERFORMANCE-REVIEW.md) | A strong data plane with lifecycle gaps. | done |
+| [SLOW-DELIVERY-LOG.md](SLOW-DELIVERY-LOG.md) | The log line for a video piece that reaches a device slower than it plays, and how to read its connection figures. | live |

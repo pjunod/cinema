@@ -185,8 +185,7 @@ fun LiveTvScreen(
     val persistedMobileGuide by settings.liveTvMobileGuide.collectAsStateWithLifecycle(initialValue = null)
     var browse by rememberEntryPresentation("live:browse", origin) { mutableStateOf(LiveTvBrowseView.List) }
     var tvLayout by remember { mutableStateOf(TvLiveLayout.GuidePreview) }
-    val persistedExpanded by settings.liveTvGuideExpanded.collectAsStateWithLifecycle(initialValue = null)
-    var guideExpanded by remember { mutableStateOf(false) }
+    val guideExpansion = rememberEncoreGuideExpansion(settings)
     var mobileGuideGrid by remember { mutableStateOf(false) }
     var scheduleChannelId by remember { mutableStateOf<String?>(null) }
     var guideWindowStart by rememberEntryPresentation("live:guideWindowStart", origin) {
@@ -204,7 +203,6 @@ fun LiveTvScreen(
         persistedView?.takeUnless { viewAsked[0] }?.let { browse = LiveTvBrowseView.fromStorage(it) }
     }
     LaunchedEffect(persistedLayout) { persistedLayout?.let { tvLayout = TvLiveLayout.fromStorage(it) } }
-    LaunchedEffect(persistedExpanded) { persistedExpanded?.let { guideExpanded = it } }
     LaunchedEffect(persistedMobileGuide) { persistedMobileGuide?.let { mobileGuideGrid = it == "grid" } }
     var favoritesOnly by rememberEntryPresentation("live:favoritesOnly", origin) { mutableStateOf(false) }
     var hideProtected by rememberEntryPresentation("live:hideProtected", origin) { mutableStateOf(false) }
@@ -829,7 +827,7 @@ fun LiveTvScreen(
             val switcher = LocalLiveTvSwitcher.current
             EncoreLiveTvPage(
                 state = state, controller = controller, channels = visible, now = now, dvr = dvrState, compact = !wideBrowser,
-                browse = browse, recordingsOpen = recordingsOpen, expanded = guideExpanded, search = search, favoritesOnly = favoritesOnly,
+                browse = browse, recordingsOpen = recordingsOpen, expanded = guideExpansion.expanded, search = search, favoritesOnly = favoritesOnly,
                 guideWindowStart = guideWindowStart, paging = paging, focusedChannelId = tvFocusedChannelId,
                 guideFocusTarget = guideFocusTarget, guideAnchorTime = guideAnchorTime, inspected = inspected,
                 actions = EncoreLiveTvActions(
@@ -843,10 +841,7 @@ fun LiveTvScreen(
                             }
                         }
                     },
-                    onExpanded = { expanded ->
-                        guideExpanded = expanded
-                        scope.launch { settings.saveLiveTvGuideExpanded(expanded) }
-                    },
+                    onExpanded = guideExpansion::choose,
                     onWatch = ::choose,
                     onFullscreen = showFullscreen,
                     onMore = { moreOpen = true },

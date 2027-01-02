@@ -623,6 +623,108 @@ impl VodServe {
             }))
     }
 
+    /// Whether a copy start of `file` on this node would plan from an index
+    /// it already has or can fetch, in the order the start looks: the shared
+    /// v3 index, the cluster index, this node's own. Placement asks every
+    /// node this, so it only reads: nothing is queued, fetched or hydrated,
+    /// and a source still owed a census answers no rather than running one.
+    pub(crate) async fn copy_index_usable(
+        &self,
+        file: &MediaFile,
+        copy: &crate::media_pool::CopyOffer,
+    ) -> Result<bool, String> {
+        let Some(node_id) = self.shared.cluster_node_id.as_deref() else {
+            return Ok(false);
+        };
+        if !crate::ffmpeg::fragment_index_engine_is_current().await {
+            return Ok(false);
+        }
+        let store = self.shared.store.as_ref();
+        let probe = store
+            .get_file_probe_json(file.id)
+            .await
+            .map_err(|error| format!("reading the file probe: {error}"))?;
+        if plurx_core::transcode::hevc_census::needs_census(file, probe.as_deref()) {
+            return Ok(false);
+        }
+        let video = copy_video_pipeline(
+            file,
+            probe.as_deref(),
+            crate::ffmpeg::has_dovi_rpu().await,
+            copy.preserve_dolby_vision,
+            copy.convert_dolby_vision,
+        );
+        let (video, _) = crate::dv_refit_serving::rendition_refit(
+            store,
+            file,
+            video,
+            copy.dv_refit_digest.as_deref(),
+        )
+        .await?;
+        let video = super::vod_serve_create::generated_copy_video(
+            store,
+            file,
+            video,
+            copy.generated_hdr10plus,
+        )
+        .await;
+        let namespace = self
+            .shared
+            .catalog_namespace
+            .get_or_try_init(|| async {
+                store
+                    .instance_id()
+                    .await
+                    .map_err(|error| format!("reading the catalogue namespace: {error}"))
+            })
+            .await?;
+        // The shared indexes cannot describe a copy carrying generated
+        // HDR10+; that one is chosen only where this node's own index is built.
+        if video.hdr10plus_generated().is_none()
+            && (crate::copy_index_v3::listed(
+                store,
+                node_id,
+                namespace,
+                &self.shared.runtime_cache,
+                file,
+                video,
+            )
+            .await?
+                || self.cluster_index_available(file, video).await?)
+        {
+            return Ok(true);
+        }
+        let Some(index) = store
+            .fragment_index(file.id, &crate::fragindex::identity_for(file, video))
+            .await
+            .map_err(|error| format!("reading the fragment index: {error}"))?
+        else {
+            return Ok(false);
+        };
+        if !matches!(file.video_codec.as_deref(), Some("hevc" | "h265"))
+            || video.retains_hevc_parameter_sets()
+        {
+            return Ok(true);
+        }
+        let current = crate::fragment_index_cluster::inspect_source(file).await?;
+        if index
+            .promotion
+            .hevc_configuration
+            .as_ref()
+            .is_some_and(|proof| proof.permits_on_node(&current, node_id))
+        {
+            return Ok(true);
+        }
+        let unverified = store
+            .get_setting(plurx_core::store::keys::HEVC_UNVERIFIED_COPY)
+            .await
+            .map_err(|error| format!("reading the HEVC copy setting: {error}"))?;
+        Ok(plurx_core::store::stored_switch(
+            unverified.as_deref(),
+            false,
+        ))
+    }
+
     /// Item detail's cluster-artifact fallback, batched. Each lookup names a
     /// file, a copy pipeline and the source object version taken from a stat
     /// the caller already made; the answer is [`Self::cluster_index_available`]'s

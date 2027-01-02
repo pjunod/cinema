@@ -124,6 +124,8 @@ matter. Rejected on the evidence, not on taste.
 **Relaxing the two-identical-samples rule — rejected.** The equality holds
 fine. It is the ceiling comparison that trips, so this changes nothing about
 the failure and costs the settling proof.
+(Since 2026-12-30 threads are the exception: see "Threads need not repeat
+exactly" in `TRANSPORT-RECOVERY-RESOURCE-CONTRACT-DECISION.md`.)
 
 **Baseline as the ceiling of two warmups.** Two warmup cycles, elementwise
 maximum, margins still zero. This removed the socket and owned-task failures

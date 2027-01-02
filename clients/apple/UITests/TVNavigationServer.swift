@@ -39,6 +39,9 @@ final class TVNavigationServer: @unchecked Sendable {
     /// Home's title is an episode that plays, with two audio tracks, two
     /// subtitles and a quality ladder.
     private let playableEpisode: Bool
+    /// Home starts with a Shortcuts row of four tiles: a film library with
+    /// posters, a clip library with backdrops only, Live TV and a custom row.
+    private let shortcutTiles: Bool
     private var failHome = false
     private var failConnection = false
     /// The other server refuses to start its title.
@@ -64,7 +67,8 @@ final class TVNavigationServer: @unchecked Sendable {
     var requests: [String] { queue.sync { requestCounts.keys.sorted() } }
     func requestCount(_ path: String) -> Int { queue.sync { requestCounts[path, default: 0] } }
 
-    init(itemCount: Int = 416, includeShows: Bool = false, failSearch: Bool = false, playableTitles: Bool = false, playableShared: Bool = false, sharedFilms: Bool = false, homeTitles: Bool = false, guideChannelCount: Int = 2, activeDvrRecording: Bool = false, titleBackdrop: Bool = false, titleLogo: Bool = false, showcase: Bool = false, fullHome: Bool = false, liveLineup: Bool = false, playableEpisode: Bool = false, channelLineup: ChannelLineup? = nil) throws {
+    init(itemCount: Int = 416, includeShows: Bool = false, failSearch: Bool = false, playableTitles: Bool = false, playableShared: Bool = false, sharedFilms: Bool = false, homeTitles: Bool = false, guideChannelCount: Int = 2, activeDvrRecording: Bool = false, titleBackdrop: Bool = false, titleLogo: Bool = false, showcase: Bool = false, fullHome: Bool = false, liveLineup: Bool = false, playableEpisode: Bool = false, channelLineup: ChannelLineup? = nil, shortcutTiles: Bool = false) throws {
+        self.shortcutTiles = shortcutTiles
         self.itemCount = itemCount
         self.includeShows = includeShows
         self.failSearch = failSearch
@@ -149,7 +153,7 @@ final class TVNavigationServer: @unchecked Sendable {
                 connection.send(content: response, completion: .contentProcessed { _ in connection.cancel() })
                 return
             }
-            if self.showcase, plainPath.hasPrefix("/api/v1/images/showcase-") {
+            if self.showcase || self.shortcutTiles, plainPath.hasPrefix("/api/v1/images/showcase-") {
                 let body = Self.showcaseImage(plainPath)
                 var response = Data("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n".utf8)
                 response.append(body)
@@ -285,6 +289,7 @@ final class TVNavigationServer: @unchecked Sendable {
         if channelLineup != nil, let body = channelLineupResponse(path, query: url.queryItems ?? [], requestBody: requestBody) {
             return try! JSONSerialization.data(withJSONObject: body)
         }
+        if shortcutTiles, let body = shortcutResponse(path) { return try! JSONSerialization.data(withJSONObject: body) }
         let value: Any
         switch path {
         case "/api/remote/v1/receivers":
@@ -468,6 +473,42 @@ final class TVNavigationServer: @unchecked Sendable {
         default: value = [:]
         }
         return try! JSONSerialization.data(withJSONObject: path == "/api/v1/items/1" ? withTitleArtwork(value) : value)
+    }
+
+    // MARK: The Shortcuts row
+
+    private func shortcutResponse(_ path: String) -> Any? {
+        func art(_ index: Int, _ shape: String) -> String { "/api/v1/images/showcase-\(index)-\(shape).png" }
+        let films = ["Harbor of Glass", "The Ninth Orchard", "Paper Lanterns"].enumerated().map { index, title in
+            ["id": 801 + index, "library_id": 1, "kind": "movie", "title": title, "year": 2025 - index,
+             "poster": art(index + 1, "poster"), "backdrop": art(index + 1, "backdrop")] as [String: Any]
+        }
+        let clips = ["Garden afternoon", "First snow"].enumerated().map { index, title in
+            ["id": 901 + index, "library_id": 3, "kind": "video", "title": title, "backdrop": art(index + 5, "backdrop")] as [String: Any]
+        }
+        // Five, so a card lies under every tile even after Encore lifts the
+        // first out of the row into its band.
+        let resume = [("Cold Meridian", 11), ("The Quiet Ferry", 14), ("Winter Radio", 16),
+                      ("Amber Tide", 18), ("Bell Weather", 21)].enumerated().map { index, entry in
+            ["id": 851 + index, "library_id": 1, "kind": "movie", "title": entry.0, "backdrop": art(entry.1, "backdrop"),
+             "watch": ["watched": false, "position_ms": 1_500_000, "duration_ms": 6_900_000]] as [String: Any]
+        }
+        switch path {
+        case "/api/v1/hubs": return ["continue_watching": resume, "next_up": [], "recently_added": []]
+        case "/api/v1/libraries":
+            return [["id": 1, "name": "Movies", "kind": "movie"], ["id": 3, "name": "Family clips", "kind": "home"]]
+        case "/api/v1/libraries/1/items": return ["items": films, "total": films.count]
+        case "/api/v1/libraries/3/items": return ["items": clips, "total": clips.count]
+        case "/api/v1/home/rows":
+            let picks = ["Salt and Copper", "North of Ember"].enumerated().map { index, title in
+                ["id": 861 + index, "library_id": 1, "kind": "movie", "title": title, "poster": art(index + 8, "poster")] as [String: Any]
+            }
+            return ["layout": [["key": "shortcuts"], ["key": "continue_watching"]],
+                    "shortcuts": [["key": "library:1", "library_id": 1], ["key": "library:3", "library_id": 3],
+                                  ["key": "dest:live_tv"], ["key": "row:7", "row_id": 7, "title": "Rainy day picks"]],
+                    "rows": ["7": ["title": "Rainy day picks", "total": picks.count, "items": picks] as [String: Any]]]
+        default: return nil
+        }
     }
 
     // MARK: Showcase titles: a series in progress, films, and their files

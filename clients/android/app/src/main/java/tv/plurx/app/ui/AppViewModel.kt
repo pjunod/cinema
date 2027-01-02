@@ -907,8 +907,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private fun loadHomeShared() {
         homeSharedJob?.cancel()
         val rows = _home.value.homeRows ?: return
-        val drawn = sharedRowKeys(rows)
-        val wanted = drawn + sharedTileKeys(rows)
+        val wanted = sharedRowKeys(rows) + sharedTileKeys(rows)
         if (wanted.isEmpty() || !features.value.shared_libraries) {
             _home.value = _home.value.copy(homeShared = HomeShared())
             return
@@ -916,7 +915,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         homeSharedJob = viewModelScope.launch {
             // A refusal from this server keeps the names last shown, never the titles.
             catchingUnlessCancelled {
-                readHomeShared(sharedClient(), wanted, drawn, _home.value.homeShared) {
+                readHomeShared(sharedClient(), wanted, wanted, _home.value.homeShared) {
                     _home.value = _home.value.copy(homeShared = it)
                 }
             }
@@ -1129,6 +1128,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun setPlayerCompanion(shown: Boolean) = updatePreferences { copy(playerCompanion = shown) }
     fun setPlayerTouchpad(on: Boolean) = updatePreferences { copy(playerTouchpad = on) }
     fun setCloseBehaviour(behaviour: tv.plurx.app.data.CloseBehaviour) = updatePreferences { copy(closeBehaviour = behaviour) }
+    fun setTabletNavigation(navigation: tv.plurx.app.data.TabletNavigation) = updatePreferences { copy(tabletNavigation = navigation) }
     fun setBedsideOnTent(remember: Boolean) = updatePreferences { copy(bedsideOnTent = remember) }
 
     /**

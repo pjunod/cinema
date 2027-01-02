@@ -11,7 +11,7 @@
 use hiqlite::{params, Client, Node, NodeConfig};
 use plurx_core::store::background_jobs::{
     BackgroundJobStore, CandidateQuery, ClaimBlock, ClaimJob, ClaimOutcome, ClaimPath, EnqueueJob,
-    JobKind, JobPayload, JobRequest, MAX_PAGE_SIZE,
+    JobKind, JobPayload, JobRequest, JobSettlement, JobToken, SettleJob, MAX_PAGE_SIZE,
 };
 use plurx_core::store::background_jobs_resources::SUBTITLE_PROMOTION_SLOT;
 use plurx_core::store::{HiqliteAuthStore, SqliteStore};
@@ -858,4 +858,234 @@ async fn a_scan_behind_a_held_reader_keeps_its_turn_and_wins_the_freed_slot() {
     tokio::time::timeout(Duration::from_secs(120), Box::pin(scan_turn(root.path())))
         .await
         .expect("bounded scenario");
+}
+
+/// One of a file's index builds: the same bytes, another pipeline.
+fn index_variant(file_id: i64, variant: char, source: char) -> EnqueueJob {
+    let mut job = fragment_job(file_id);
+    let JobPayload::FragmentIndexBuild {
+        source_sha256,
+        cache_key,
+        pipeline_digest,
+        ..
+    } = &mut job.payload
+    else {
+        unreachable!("fragment_job builds an index");
+    };
+    *source_sha256 = source.to_string().repeat(64);
+    *cache_key = format!("{source}{variant}").repeat(32);
+    *pipeline_digest = variant.to_string().repeat(64);
+    job.dedupe_key = format!("fragment:{file_id}:{source}{variant}");
+    job
+}
+
+/// `job` claimed by one process on both stores, or refused by both.
+async fn claimed_on_both(pair: &Pair, request: &ClaimJob) -> Vec<bool> {
+    let mut claimed = Vec::new();
+    for store in [
+        &pair.sqlite as &dyn BackgroundJobStore,
+        &pair.replica as &dyn BackgroundJobStore,
+    ] {
+        let attempt = store
+            .claim_job_attempt(request.clone())
+            .await
+            .expect("claim");
+        claimed.push(matches!(attempt.outcome, ClaimOutcome::Claimed { .. }));
+    }
+    claimed
+}
+
+async fn running_token(store: &dyn BackgroundJobStore, job: &str) -> JobToken {
+    store
+        .background_job(job)
+        .await
+        .expect("read")
+        .expect("job")
+        .token
+        .expect("running job")
+}
+
+/// Put running `job` back in the queue on both stores, an hour from now.
+async fn yield_on_both(pair: &Pair, job: &str) {
+    for store in [
+        &pair.sqlite as &dyn BackgroundJobStore,
+        &pair.replica as &dyn BackgroundJobStore,
+    ] {
+        store
+            .settle_job(SettleJob {
+                token: running_token(store, job).await,
+                settlement: JobSettlement::Yield {
+                    error_code: None,
+                    checkpoint: None,
+                    not_before_ms: NOW + 3_600_000,
+                },
+                now_ms: NOW,
+            })
+            .await
+            .expect("yield");
+    }
+}
+
+async fn one_reader_per_file(root: &Path) {
+    let pair = pair(root).await;
+    let fragment = JobKind::FragmentIndexBuild;
+    let film = pair.film().await;
+    let lead = pair.enqueue(index_variant(film, 'a', 'd')).await;
+    let sibling = pair.enqueue(index_variant(film, 'b', 'd')).await;
+    let last = pair.enqueue(index_variant(film, 'c', 'd')).await;
+    let spare = pair.enqueue(index_variant(film, 'f', 'd')).await;
+    let replaced = pair.enqueue(index_variant(film, 'a', 'e')).await;
+
+    let boots = ["boot-a", "boot-b", "boot-c"].map(|name| (name, uuid::Uuid::new_v4().to_string()));
+    let from = |job: &str, node: &str, boot: &str| ClaimJob {
+        node_id: node.into(),
+        boot_id: boots
+            .iter()
+            .find(|(name, _)| *name == boot)
+            .map(|(_, id)| id.clone())
+            .expect("a named boot"),
+        ..claim(job, 0, fragment)
+    };
+    assert_eq!(
+        claimed_on_both(&pair, &from(&lead, "node-b", "boot-b")).await,
+        [true, true]
+    );
+
+    // Another node, and another process on the lead's node, leave the file's
+    // other builds to the pass that is reading it.
+    pair.assert_blocked(&from(&sibling, "node-a", "boot-a"), ClaimBlock::SameFile)
+        .await;
+    pair.assert_blocked(&from(&sibling, "node-b", "boot-c"), ClaimBlock::SameFile)
+        .await;
+    // Other bytes under the same file row are another read: only the reader
+    // limit stands in their way.
+    pair.assert_blocked(
+        &from(&replaced, "node-a", "boot-a"),
+        ClaimBlock::MaintenanceReader,
+    )
+    .await;
+
+    // A worker looking for something to claim is not offered them, and they
+    // ask for no reader; the lead's pass still finds them.
+    let listed = |admissible_only| CandidateQuery {
+        node_id: "node-a".into(),
+        kinds: vec![fragment],
+        after: None,
+        now_ms: NOW,
+        limit: MAX_PAGE_SIZE,
+        admissible_only,
+    };
+    let ids = |page: plurx_core::store::background_jobs::CandidatePage| {
+        page.jobs.into_iter().map(|job| job.id).collect::<Vec<_>>()
+    };
+    pair.raw("UPDATE settings SET value='4' WHERE key='jobs.source_readers_per_root'")
+        .await;
+    let offered = ids(pair
+        .replica
+        .job_candidates(listed(true))
+        .await
+        .expect("admissible listing"));
+    assert_eq!(offered, std::slice::from_ref(&replaced));
+    let queued = ids(pair
+        .replica
+        .job_candidates(listed(false))
+        .await
+        .expect("listing"));
+    assert!(queued.contains(&sibling) && queued.contains(&last));
+    pair.raw("UPDATE settings SET value='1' WHERE key='jobs.source_readers_per_root'")
+        .await;
+    let wants = || -> i64 {
+        pair.db
+            .query_row("SELECT COUNT(*) FROM reader_turn_wants", [], |row| {
+                row.get(0)
+            })
+            .expect("wants")
+    };
+    pair.sqlite
+        .want_reader_for_jobs(std::slice::from_ref(&sibling), "node-a", NOW)
+        .await
+        .expect("ask for a held build");
+    assert_eq!(wants(), 0, "a held build asks for no reader");
+    pair.sqlite
+        .want_reader_for_jobs(std::slice::from_ref(&replaced), "node-a", NOW)
+        .await
+        .expect("ask for other bytes");
+    assert!(wants() > 0, "other bytes ask for one");
+    pair.raw("DELETE FROM reader_turn_wants").await;
+
+    // The process that read the file claims the next build before it settles
+    // the one it runs, though the disk's one maintenance reader is taken.
+    assert_eq!(
+        claimed_on_both(&pair, &from(&sibling, "node-b", "boot-b")).await,
+        [true, true]
+    );
+    // Both are charged until the lead, whose read is over, gives its reader
+    // back. Then a viewer's build of another read has the spare one again.
+    pair.raw(&format!(
+        "UPDATE background_job_waiters SET consumer_kind='playback_fragment', deadline_ms=NULL WHERE job_id='{replaced}'"
+    ))
+    .await;
+    let viewer = from(&replaced, "node-a", "boot-a");
+    pair.assert_blocked(&viewer, ClaimBlock::SourceHolders)
+        .await;
+    for store in [
+        &pair.sqlite as &dyn BackgroundJobStore,
+        &pair.replica as &dyn BackgroundJobStore,
+    ] {
+        assert!(store
+            .pause_background_source(running_token(store, &lead).await, NOW)
+            .await
+            .expect("give the lead's reader back"));
+    }
+    assert_eq!(claimed_on_both(&pair, &viewer).await, [true, true]);
+    yield_on_both(&pair, &replaced).await;
+    yield_on_both(&pair, &lead).await;
+    // The lead is gone and its sibling still holds the file.
+    pair.assert_blocked(&from(&last, "node-a", "boot-a"), ClaimBlock::SameFile)
+        .await;
+
+    // The hold is the running build's lease: a process that died with it lets
+    // the file go. Its reader stays charged through the lease's grace.
+    let later = NOW + 30_001;
+    pair.assert_blocked(
+        &ClaimJob {
+            now_ms: later,
+            dispatched_at_ms: later,
+            ..from(&last, "node-a", "boot-a")
+        },
+        ClaimBlock::MaintenanceReader,
+    )
+    .await;
+
+    // A viewer waiting for one of the builds is never held.
+    pair.raw(&format!(
+        "UPDATE background_job_waiters SET consumer_kind='playback_fragment', deadline_ms=NULL WHERE job_id='{last}'"
+    ))
+    .await;
+    assert_eq!(
+        claimed_on_both(&pair, &from(&last, "node-a", "boot-a")).await,
+        [true, true]
+    );
+
+    // Past every lease and its grace, any node may read the file again.
+    let free = NOW + 90_001;
+    assert_eq!(
+        claimed_on_both(
+            &pair,
+            &ClaimJob {
+                now_ms: free,
+                dispatched_at_ms: free,
+                ..from(&spare, "node-c", "boot-c")
+            }
+        )
+        .await,
+        [true, true]
+    );
+    shutdown(pair).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_process_reads_a_file_for_all_its_index_builds() {
+    let root = tempfile::tempdir().expect("fixture directory");
+    Box::pin(one_reader_per_file(root.path())).await;
 }

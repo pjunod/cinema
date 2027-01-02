@@ -409,7 +409,7 @@ fn first_emitted_source_time(source: &std::path::Path, requested: f64, format_st
 }
 
 #[cfg(test)]
-fn video_file(source: &std::path::Path) -> plurx_core::domain::MediaFile {
+pub(super) fn video_file(source: &std::path::Path) -> plurx_core::domain::MediaFile {
     let mut file = plurx_core::testfixtures::hevc_media_file(source.to_owned());
     file.video_codec = Some("h264".into());
     file.audio_streams.clear();

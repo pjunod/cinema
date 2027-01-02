@@ -11,6 +11,7 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import random
 import shlex
 import shutil
 import signal
@@ -18,14 +19,18 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import uuid
 
 
 OWNER_LABEL = "tv.plurx.unit-coverage.owner"
 CACHE_LABEL = "tv.plurx.unit-coverage.cache"
-# A runner can already route the first bridge. Keep both choices isolated
+# A runner can already route the first bridge. Keep every choice isolated
 # from existing routes and Docker allocations, including more specific prefixes.
-FIXTURE_SUBNETS = tuple(map(ipaddress.ip_network, ("100.127.250.0/24", "100.127.251.0/24")))
+# One host runs several coverage parts at once and each holds a subnet for its
+# whole run, so there must be more of these than any host has heavy runners.
+FIXTURE_SUBNETS = tuple(ipaddress.ip_network(f"100.127.{octet}.0/24") for octet in (250, 251, *range(240, 250)))
+FIXTURE_NETWORK_ATTEMPTS = 2 * len(FIXTURE_SUBNETS)
 RFC1918 = tuple(map(ipaddress.ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
 GIB = 1024**3
 PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -183,6 +188,26 @@ def select_fixture_subnet(routes, networks):
         if not any(subnet.overlaps(network) for network in occupied if network.version == 4):
             return subnet
     raise ValueError("all CGNAT fixture subnets overlap host routes or Docker networks")
+
+
+def create_fixture_network(docker, routes, network, labels):
+    """Create the fixture network on a free subnet; other parts may race for it.
+
+    Docker refuses an overlapping pool, so its refusal decides who owns a subnet.
+    A network another part removes between the listing and the inspection is
+    likewise only a stale listing. Anything else is a real failure.
+    """
+    for attempt in range(1, FIXTURE_NETWORK_ATTEMPTS + 1):
+        try:
+            identities = docker("network", "ls", "-q").split()
+            networks = json.loads(docker("network", "inspect", *identities)) if identities else []
+            subnet = select_fixture_subnet(routes(), networks)
+            return subnet, docker("network", "create", "--driver", "bridge", "--internal", "--subnet", str(subnet), "--gateway", str(subnet[1]), *labels, network).strip()
+        except RuntimeError as error:
+            raced = any(text in str(error).lower() for text in ("pool overlaps", "no such network", "not found"))
+            if not raced or attempt == FIXTURE_NETWORK_ATTEMPTS:
+                raise
+            time.sleep(random.uniform(0.1, 0.5))
 
 
 def coverage_memory_gib(qualification):
@@ -352,12 +377,10 @@ def execute(args):
             bound_cache()
             require_space(cache)
             require_space(root)
-            routes = json.loads(call(["ip", "-j", "-4", "route", "show", "table", "all"], env=env))
-            network_ids = docker("network", "ls", "-q").split()
-            networks = json.loads(docker("network", "inspect", *network_ids)) if network_ids else []
-            subnet = select_fixture_subnet(routes, networks)
-            fixture_ip = str(subnet[2])
-            record["fixture_ip"] = fixture_ip
+
+            def routes():
+                return json.loads(call(["ip", "-j", "-4", "route", "show", "table", "all"], env=env))
+
             name = f"plurx-unit-coverage-{owner}"
             network = name + "-cgnat"
             mounts = {"/workspace/noirr/plurx": str(source), "/opt/coverage-cache": str(cache), "/opt/coverage-output": str(root)}
@@ -373,7 +396,9 @@ def execute(args):
                 if image.get("Config", {}).get("Volumes"):
                     raise ValueError("coverage image must not create undeclared anonymous volumes")
                 record["image_id"] = image["Id"]
-                record["network_id"] = docker("network", "create", "--driver", "bridge", "--internal", "--subnet", str(subnet), "--gateway", str(subnet[1]), *labels, network).strip()
+                subnet, record["network_id"] = create_fixture_network(docker, routes, network, labels)
+                fixture_ip = str(subnet[2])
+                record["fixture_ip"] = fixture_ip
                 qualification = getattr(args, "qualification", False)
                 memory, combined = coverage_memory_gib(qualification)
                 command = ["create", "--name", name, *labels, "--network", "bridge", "--cpus", "3", "--memory", f"{memory}g", "--memory-swap", f"{combined}g", "--pids-limit", "4096", "--workdir", "/workspace/noirr/plurx", "--entrypoint", "/bin/sleep"]

@@ -23,6 +23,7 @@ import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -201,6 +202,17 @@ class RefusedCreateIncumbentTest {
         assertFalse("the change is a new attempt", established)
         refuse()
         assertTrue("the old stream is still the one playing", established)
+    }
+
+    /** A display mode switched for the start can change the sound output while the session is still being created. */
+    @Test fun aRouteThatChangedBeforeTheSessionArrivedIsReadOnceItHas() {
+        controller.startAt(0)
+        settle()
+        call("noteAudioRouteChange")
+        settle(AudioRouteReopenState.QUIET_MS + 50)
+        assertEquals("nothing is attached yet, so there is nothing to reopen", 1, creates.size)
+        accept("incumbent")
+        assertNotNull("the attached session's claim is compared", field("routeQuietJob").get(controller))
     }
 
     @Test fun aRefusedRouteReopenLeavesThePlayingStreamEstablished() {

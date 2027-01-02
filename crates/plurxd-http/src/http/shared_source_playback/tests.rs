@@ -1063,6 +1063,157 @@ async fn sharing_source_http_uninvoked_g0_cleanup_retains_failed_release_and_ret
         .expect("restore assignment");
     fixture.shutdown().await;
 }
+/// Run the owner's startup recovery until no Source binding is held.
+pub(super) async fn recover_held_bindings(
+    fixture: &RealSourceStartFixture,
+    restarted: &crate::state::AppState,
+    within: std::time::Duration,
+) -> bool {
+    assert!(
+        restarted.cluster.ingress_boot_watch().is_some(),
+        "without a watch the loop returns at once and proves nothing"
+    );
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let recovery = tokio::spawn(super::superseded::reconcile_loop(
+        restarted.clone(),
+        shutdown.clone(),
+    ));
+    let settled = tokio::time::timeout(within, async {
+        while fixture.held_source_bindings().await != 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .is_ok();
+    shutdown.cancel();
+    recovery.await.expect("recovery owner joined");
+    settled
+}
+/// The process died after its claim committed and before it assigned an
+/// owner. No later process had an entry for it, so its slot was spent for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_source_owner_restart_releases_a_claim_no_owner_was_assigned() {
+    Box::pin(unassigned_claim_across_restart(OrphanedClaim::Whole)).await;
+}
+/// The same claim after an older build's maintenance deleted its request row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_source_owner_restart_releases_an_unassigned_claim_without_its_request() {
+    Box::pin(unassigned_claim_across_restart(
+        OrphanedClaim::RequestDeleted,
+    ))
+    .await;
+}
+/// The same claim, made by a member that never came back and was removed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_source_owner_removal_releases_a_claim_no_owner_was_assigned() {
+    Box::pin(unassigned_claim_across_restart(OrphanedClaim::OwnerRemoved)).await;
+}
+#[derive(Clone, Copy, PartialEq)]
+enum OrphanedClaim {
+    Whole,
+    RequestDeleted,
+    OwnerRemoved,
+}
+async fn unassigned_claim_across_restart(case: OrphanedClaim) {
+    let fixture = real_source_start_fixture().await;
+    let client = fixture.selected.local_client().expect("actual voter");
+    // Neither the assignment nor the live process's own cleanup commits:
+    // what the Store holds is what a process that died there leaves.
+    client.execute("CREATE TRIGGER fixture_source_assignment_failure BEFORE UPDATE OF dispatch_generation ON sharing_source_session_bindings WHEN NEW.dispatch_generation=1 BEGIN SELECT RAISE(ABORT,'fixture assignment unavailable'); END", hiqlite::params![]).await.expect("actual failed assignment");
+    client.execute("CREATE TRIGGER fixture_source_g0_release_failure BEFORE UPDATE OF reservation_state ON sharing_source_session_bindings WHEN NEW.reservation_state='released' BEGIN SELECT RAISE(ABORT,'fixture release unavailable'); END", hiqlite::params![]).await.expect("actual failed cleanup");
+    let start = |state: crate::state::AppState| {
+        fixture_start(
+            axum::extract::State(state),
+            fixture.headers.clone(),
+            axum::extract::Path((
+                fixture.reference.item_id.as_str().to_owned(),
+                fixture.reference.file_id.as_str().to_owned(),
+            )),
+            axum::body::Body::from(fixture.request.clone()),
+        )
+    };
+    start((*fixture.state).clone())
+        .await
+        .expect_err("failed assignment");
+    for trigger in [
+        "DROP TRIGGER fixture_source_assignment_failure",
+        "DROP TRIGGER fixture_source_g0_release_failure",
+    ] {
+        client
+            .execute(trigger, hiqlite::params![])
+            .await
+            .expect("restore Store writes");
+    }
+    if case == OrphanedClaim::OwnerRemoved {
+        client.execute("UPDATE sharing_ingress_custody SET custody_json=json_set(custody_json,'$.source_routing.owner_node_id','departed')", hiqlite::params![]).await.expect("another member's claim");
+    }
+    if case == OrphanedClaim::RequestDeleted {
+        client
+            .execute("DELETE FROM media_session_requests", hiqlite::params![])
+            .await
+            .expect("an older member's maintenance");
+    }
+    // The claiming process is still the published one: its claim stays. The
+    // fixture's own State has no applied view, so its loop would never run.
+    let mut live = (*fixture.state).clone();
+    live.applied = fixture.selected.applied_view();
+    live.replace_membership(fixture.selected.membership_manager());
+    let membership = live.cluster.test_membership();
+    membership.set_ingress_custody_boot(Some(live.sharing.accepted_drivers.boot_id()));
+    membership
+        .publish_ingress_custody_boot()
+        .await
+        .expect("the live process's own boot");
+    assert!(
+        !recover_held_bindings(&fixture, &live, std::time::Duration::from_secs(1)).await,
+        "a live process keeps its own claim"
+    );
+    if case == OrphanedClaim::OwnerRemoved {
+        // The loop is already waiting when the removal commits; the next
+        // heartbeat wakes it.
+        let removal = async {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            // This member never joined, so its row skips the join guards.
+            for label in ["principal", "catalogue", "purpose_keys"] {
+                client
+                    .execute(
+                        format!("DROP TRIGGER cluster_sharing_{label}_node_insert_guard"),
+                        hiqlite::params![],
+                    )
+                    .await
+                    .expect("fixture member admission");
+            }
+            client.execute("INSERT INTO cluster_nodes(node_id,raft_id,raft_address,api_address,last_seen_at,removed_at) VALUES('departed',99,'departed:1','departed:2',1,2)", hiqlite::params![]).await.expect("removed member");
+            for guard in plurx_core::cluster::membership::sharing_member_admission_guard_schema() {
+                client
+                    .execute(guard, hiqlite::params![])
+                    .await
+                    .expect("restore member admission");
+            }
+            let membership = live.cluster.test_membership();
+            membership.heartbeat().await.expect("next heartbeat");
+        };
+        let (released, ()) = tokio::join!(
+            recover_held_bindings(&fixture, &live, std::time::Duration::from_secs(8)),
+            removal
+        );
+        assert!(released, "a remaining member releases the claim");
+        fixture.shutdown().await;
+        return;
+    }
+    let restarted = Box::pin(fixture.restarted_state()).await;
+    assert!(
+        recover_held_bindings(&fixture, &restarted, std::time::Duration::from_secs(8)).await,
+        "the replacement process releases the claim"
+    );
+    // Released is final: the same request never starts again.
+    start((*restarted).clone())
+        .await
+        .expect_err("a late Start of the released request");
+    assert_eq!(fixture.held_source_bindings().await, 0);
+    drop(restarted);
+    fixture.shutdown().await;
+}
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sharing_source_http_lost_start_end_uses_actual_assignment_without_inventing_session() {
     Box::pin(actual_lost_start_end()).await;

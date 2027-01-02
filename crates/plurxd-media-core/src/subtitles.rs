@@ -117,6 +117,9 @@ fn sidecar_pending_error(message: impl AsRef<str>) -> String {
     format!("{SIDECAR_PENDING_PREFIX}{}", message.as_ref())
 }
 
+/// The pending answer of a track whose job found no free disk reader.
+const JOB_STILL_QUEUED: &str = "its job is still queued after the foreground claim wait";
+
 pub fn is_sidecar_pending_error(error: &str) -> bool {
     error.starts_with(SIDECAR_PENDING_PREFIX)
 }
@@ -243,7 +246,8 @@ pub async fn sweep_orphaned_sidecars(
 /// How the whole-track sidecar for one track is doing, for the past-midpoint
 /// rule. Observation only, like [`sidecar_state`]: it starts nothing.
 ///
-/// Only a remembered failure counts as stalled. "Warming for longer than I
+/// Only a remembered failure counts as stalled, or a job that is still queued
+/// and so reads nothing a window could duplicate. "Warming for longer than I
 /// expected" deliberately does not, and the reason is that no clock here has
 /// any relationship to how long the extraction takes: a subtitle-only pass
 /// over a 40 GB remux on a network mount can legitimately run for minutes,
@@ -255,9 +259,10 @@ pub async fn sweep_orphaned_sidecars(
 /// bounds it at [`EXTRACTION_TIMEOUT`], and the timeout writes the memo that
 /// this function reads.
 pub async fn whole_track_progress(dir: &Path, file: &MediaFile, index: i64) -> WholeTrackProgress {
-    if remembered_failure(&vtt_path(dir, file, index))
-        .await
-        .is_some()
+    let memos = negative_memos().lock().await;
+    if memos
+        .get(&vtt_path(dir, file, index))
+        .is_some_and(|memo| memo.expires_at > tokio::time::Instant::now())
     {
         return WholeTrackProgress::Stalled;
     }
@@ -322,7 +327,8 @@ enum WindowExtractionOutcome {
     Aborted,
 }
 
-/// Why a cache key failed, and when that answer stops being reused.
+/// Why a cache key failed, and when that answer stops being reused. A pending
+/// answer is kept for [`whole_track_progress`] alone and refuses no retry.
 struct NegativeMemo {
     why: String,
     expires_at: tokio::time::Instant,
@@ -340,7 +346,7 @@ fn negative_memos() -> &'static NegativeMemos {
 async fn remembered_failure(cached: &Path) -> Option<String> {
     let memos = negative_memos().lock().await;
     let memo = memos.get(cached)?;
-    if memo.expires_at > tokio::time::Instant::now() {
+    if memo.expires_at > tokio::time::Instant::now() && !is_sidecar_pending_error(&memo.why) {
         Some(memo.why.clone())
     } else {
         None
@@ -732,10 +738,9 @@ async fn cluster_vtt_into(
                         .flatten()
                         .is_some_and(|latest| latest.state == "queued")
                 {
-                    return Err(
-                        "subtitle cluster job is still queued after the foreground claim wait"
-                            .to_owned(),
-                    );
+                    // Every reader of this disk is taken. That says nothing
+                    // about the track, so the caller asks again.
+                    return Err(sidecar_pending_error(JOB_STILL_QUEUED));
                 }
             }
             _ => {}
@@ -3159,7 +3164,7 @@ const FLIGHT_ADMISSION_WAIT: Duration = Duration::from_secs(5);
 /// The admission a flight's ffmpeg steps take their thread from, scoped by
 /// the flight's own task around its extractor. Task-local because the
 /// extractor closures are the callers' own. Whole-track flights, playhead
-/// windows and [`with_companion_steps`] scope it; elsewhere (tests, tools)
+/// windows, [`with_companion_steps`] and [`with_viewer_steps`] scope it; elsewhere (tests, tools)
 /// there is none and a step runs unadmitted.
 #[derive(Clone)]
 struct FlightThreads {
@@ -3182,12 +3187,31 @@ pub async fn with_companion_steps<T>(
     wait: Duration,
     work: impl Future<Output = T>,
 ) -> T {
+    with_steps(admission, wait, false, work).await
+}
+
+/// [`with_companion_steps`] for work a viewer is waiting for: background work
+/// gives way to it, and another viewer's wait does not shut it out.
+pub(crate) async fn with_viewer_steps<T>(
+    admission: crate::subtitle_source::FlightAdmission,
+    wait: Duration,
+    work: impl Future<Output = T>,
+) -> T {
+    with_steps(admission, wait, true, work).await
+}
+
+async fn with_steps<T>(
+    admission: crate::subtitle_source::FlightAdmission,
+    wait: Duration,
+    foreground: bool,
+    work: impl Future<Output = T>,
+) -> T {
     let threads = FlightThreads {
         claim: FlightClaim {
             admission,
-            foreground: false,
+            foreground,
         },
-        flight: Arc::new(Extraction::new(false)),
+        flight: Arc::new(Extraction::new(foreground)),
         wait,
     };
     FLIGHT_THREADS.scope(threads, work).await
@@ -3343,6 +3367,9 @@ where
                         why,
                         "subtitle extraction deferred; the next request retries"
                     );
+                    if why.ends_with(JOB_STILL_QUEUED) {
+                        remember_failure(&cached_for_task, why, limits.negative_ttl).await;
+                    }
                 }
                 Err(why) => {
                     tracing::warn!(

@@ -261,11 +261,7 @@ pub(crate) async fn resolve(
         else {
             continue;
         };
-        if variant
-            .readable()
-            .is_none_or(|artifact| artifact.source_sha256 != attested)
-            || (quarantined.is_some() && variant.head.blob_sha256.as_deref() == quarantined)
-        {
+        if !adoptable(&variant, &attested, quarantined) {
             continue;
         }
         if let Some(resolved) = consumer.plan_from(&variant, expected_key).await? {
@@ -278,7 +274,123 @@ pub(crate) async fn resolve(
     Ok(Resolution { index: None, own })
 }
 
+/// Whether another origin's variant describes the bytes this node attested,
+/// and is not the blob this node's own head was quarantined for.
+fn adoptable(variant: &CopyIndexV3Variant, attested: &str, quarantined: Option<&str>) -> bool {
+    variant
+        .readable()
+        .is_some_and(|artifact| artifact.source_sha256 == attested)
+        && (quarantined.is_none() || variant.head.blob_sha256.as_deref() != quarantined)
+}
+
+/// Whether [`resolve`] would find a head to plan `file`'s copy from on this
+/// node, answered from metadata: no blob is read, fetched or decoded, and no
+/// defect is reported. A blob that is then refused costs the caller only the
+/// preference it gave this node.
+pub(crate) async fn listed(
+    store: &dyn Store,
+    node_id: &str,
+    namespace: &str,
+    runtime_cache: &Path,
+    file: &MediaFile,
+    video: CopyVideoOptions,
+) -> Result<bool, String> {
+    let object_version = crate::fragment_index_cluster::inspect_source(file).await?;
+    let identity = crate::fragindex::identity_for(file, video);
+    let own = crate::copy_analysis::source_for_copy(
+        namespace,
+        file,
+        &identity.argv_fingerprint,
+        &object_version,
+        node_id,
+    )
+    .map_err(|error| format!("deriving the copy source: {error}"))?;
+    let own_key = plurx_core::store::copy_index_v3_source_key(namespace, &own)
+        .map_err(|error| format!("deriving the copy source key: {error}"))?;
+    let consumer = Consumer {
+        store,
+        calls: None,
+        directory: None,
+        node_id,
+        namespace,
+        root: crate::copy_analysis::v3_root(runtime_cache),
+        file,
+        identity,
+        needs_refit_proofs: video.dolby_vision_refit().is_some(),
+        object_version,
+        mode: ResolveMode::LocalOnly,
+        defects: None,
+    };
+    let own_variant = store
+        .copy_index_v3_variant(&own_key, node_id)
+        .await
+        .map_err(|error| format!("reading the copy index head: {error}"))?;
+    if let Some(variant) = &own_variant {
+        if consumer.obtainable(variant).await? {
+            return Ok(true);
+        }
+    }
+    let Some(attested) = consumer.attested_source_sha256().await? else {
+        return Ok(false);
+    };
+    let quarantined = own_variant
+        .as_ref()
+        .filter(|variant| variant.head.state == CopyIndexV3HeadState::Quarantined)
+        .and_then(|variant| variant.head.blob_sha256.as_deref());
+    for head in store
+        .copy_index_v3_healthy_heads(namespace, &own)
+        .await
+        .map_err(|error| format!("reading copy index heads: {error}"))?
+    {
+        if head.source_key == own_key {
+            continue;
+        }
+        let Some(variant) = store
+            .copy_index_v3_variant(&head.source_key, node_id)
+            .await
+            .map_err(|error| format!("reading the copy index variant: {error}"))?
+        else {
+            continue;
+        };
+        if adoptable(&variant, &attested, quarantined) && consumer.obtainable(&variant).await? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 impl Consumer<'_> {
+    /// The readable row of `variant` this node may plan from, and the
+    /// rendition key it plans under.
+    fn plannable<'v>(
+        &self,
+        variant: &'v CopyIndexV3Variant,
+    ) -> Option<(&'v CopyIndexV3Artifact, String)> {
+        let artifact = variant.readable().filter(|artifact| {
+            artifact.catalog_namespace == self.namespace
+                && artifact.file_id == self.file.id
+                && artifact.contract_version == variant.head.contract_version
+        })?;
+        let rendition_cache_key = format!("copy-index-v3:{}", artifact.contract_key);
+        (!refused_on_this_engine(&rendition_cache_key)).then_some((artifact, rendition_cache_key))
+    }
+
+    /// Whether `variant` is plannable and some node is listed as holding it.
+    async fn obtainable(&self, variant: &CopyIndexV3Variant) -> Result<bool, String> {
+        let Some((artifact, _)) = self.plannable(variant) else {
+            return Ok(false);
+        };
+        if variant.held {
+            return Ok(true);
+        }
+        Ok(!self
+            .store
+            .copy_index_v3_locations(&artifact.contract_key, &artifact.blob_sha256)
+            .await
+            .map_err(|error| format!("reading copy index holders: {error}"))?
+            .is_empty())
+    }
+
     /// Report a defect of the healthy head `variant` to the Analysis worker.
     fn report(&self, variant: &CopyIndexV3Variant, blob_sha256: &str, kind: CopyIndexDefectKind) {
         let Some(defects) = self.defects else { return };
@@ -306,19 +418,12 @@ impl Consumer<'_> {
         variant: &CopyIndexV3Variant,
         expected_key: Option<&str>,
     ) -> Result<Option<ResolvedCopyIndex>, String> {
-        let Some(artifact) = variant.readable().filter(|artifact| {
-            artifact.catalog_namespace == self.namespace
-                && artifact.file_id == self.file.id
-                && artifact.contract_version == variant.head.contract_version
-        }) else {
+        let Some((artifact, rendition_cache_key)) = self
+            .plannable(variant)
+            .filter(|(_, key)| expected_key.is_none_or(|expected| expected == key))
+        else {
             return Ok(None);
         };
-        let rendition_cache_key = format!("copy-index-v3:{}", artifact.contract_key);
-        if expected_key.is_some_and(|key| key != rendition_cache_key)
-            || refused_on_this_engine(&rendition_cache_key)
-        {
-            return Ok(None);
-        }
         let blob = match load_blob(
             self.store,
             self.calls,

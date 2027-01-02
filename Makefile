@@ -128,9 +128,14 @@ effort-rust-check: fmt-check spike-lock-check standalone-graph-check # Compile s
 # separate check pass the lane used to run first compiled the workspace twice.
 # The workspace pass turns on cluster-integration-tests, which includes cluster:
 # some Linux tests build only with it, and nothing else on a PR compiles them.
+# The standalone pass and the macOS type-check each compile three large crates
+# in a chain, so either alone keeps one CPU busy; they run at the same time, the
+# macOS one in its own target directory (docs/ci/RUST-GATE-IMAGE.md).
 .PHONY: fast-rust-gate
-fast-rust-gate: fmt-check spike-lock-check standalone-graph-check # Run Clippy for standalone, clustered workspace and vendored Hiqlite
-	$(CARGO) clippy --locked -p plurxd --all-targets -- -D warnings
+fast-rust-gate: fmt-check spike-lock-check standalone-graph-check # Run Clippy for standalone, clustered workspace and vendored Hiqlite, and the macOS type-check
+	scripts/run-together \
+	  "standalone Clippy" "$(CARGO) clippy --locked -p plurxd --all-targets -- -D warnings" \
+	  "macOS type-check" "CARGO='$(CARGO)' scripts/check-macos-cross"
 	$(CARGO) clippy --workspace --locked --all-targets --features plurxd/cluster-integration-tests -- -D warnings
 	$(MAKE) hiqlite-vendor-clippy
 
@@ -349,6 +354,14 @@ cluster-wal-check: # Run exact Hiqlite and WAL recovery regressions
 	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
 	  --no-default-features --features auto-heal,cache,macros,sqlite \
 	  network::management::applied_metrics_tests::a_membership_outcome_waits_for_metrics_that_show_it_applied \
+	  --lib -- --exact
+	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
+	  --no-default-features --features auto-heal,cache,macros,sqlite \
+	  network::management::interrupted_promotion_tests::a_retry_finishes_a_promotion_that_stopped_between_its_two_entries \
+	  --lib -- --exact
+	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
+	  --no-default-features --features auto-heal,cache,macros,sqlite \
+	  network::management::interrupted_promotion_tests::a_promotion_does_not_return_the_vote_an_interrupted_removal_took \
 	  --lib -- --exact
 	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
 	  --no-default-features --features auto-heal,cache,macros,sqlite \
@@ -1318,6 +1331,9 @@ cluster-wal-check: # Run exact Hiqlite and WAL recovery regressions
 	PLURX_EXPECT_TEST_COUNT=6 $(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
 	  --no-default-features --features auto-heal,cache,macros,sqlite \
 	  applied_mark::watch_tests --lib
+	PLURX_EXPECT_TEST_COUNT=3 $(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
+	  --no-default-features --features auto-heal,cache,macros,sqlite \
+	  store::state_machine::sqlite::checkpointer::tests --lib
 
 .PHONY: cluster-store-check
 # 8 MiB test threads: in a debug build, one poll of the hundred-step replicated
@@ -1370,7 +1386,7 @@ cluster-harness-check: # Run replicated growth and topology harness contracts
 .PHONY: cluster-transport-recovery-contracts
 cluster-transport-recovery-contracts: # Run transport recovery schemas, validators, and focused regressions
 	test "$$(uname -s)" = Linux
-	PLURX_EXPECT_TEST_COUNT=87 \
+	PLURX_EXPECT_TEST_COUNT=91 \
 	  PLURX_EXPECT_TEST_NAMES='transport_recovery::tests::writer_exit_after_readiness_fails_the_recovery_promptly,transport_recovery::tests::two_early_acknowledgements_cannot_hide_a_long_recovery_gap,transport_recovery::tests::writer_must_cover_the_end_of_recovery,transport_recovery::tests::whole_recovery_duration_cannot_exceed_the_absolute_deadline,transport_recovery::tests::worst_transfer_duration_covers_the_complete_source_series,transport_recovery::tests::artifact_publication_replaces_stale_bytes_without_exposing_a_partial_result,transport_recovery::tests::owned_async_task_growth_has_no_resource_slack' \
 	  scripts/require-test-count $(CARGO) test --locked \
 	  -p plurx-cluster-check transport_recovery --lib
@@ -1672,7 +1688,7 @@ cinema-remote-browser-check: # Run Cinema browser contracts with provisioned Pla
 	@export PLAYWRIGHT_MODULE="$${PLAYWRIGHT_MODULE:-$$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/package")')}"; \
 		node="$${PLAYWRIGHT_NODE:-$$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/node")')}"; \
 		if [ "$$(uname -s)" = Linux ]; then set -- xvfb-run -a "$$node"; else set -- "$$node"; fi; \
-		"$$@" --test tests/web/cinema-remote-direction.browser.cjs tests/web/cinema-remote.browser.cjs tests/web/cinema-remote-live.browser.cjs tests/web/cinema-remote-couch.browser.cjs tests/web/meridian.browser.cjs tests/web/marquee.browser.cjs tests/web/title-logo.browser.cjs
+		"$$@" --test tests/web/cinema-remote-direction.browser.cjs tests/web/cinema-remote.browser.cjs tests/web/cinema-remote-live.browser.cjs tests/web/cinema-remote-couch.browser.cjs tests/web/meridian.browser.cjs tests/web/marquee.browser.cjs tests/web/title-logo.browser.cjs tests/web/item-actions.browser.cjs tests/web/home-shortcuts.browser.cjs
 
 .PHONY: library-rows-browser-check
 library-rows-browser-check: # Test grouped library rows and the duplicate-show finder with provisioned Playwright
@@ -1879,6 +1895,7 @@ web-unit-check: ## Run every Node web and playback test (no browser)
 	@node --test tests/playback/current-main-effort-quality.test.js
 	@node --test tests/playback/frame-diagnostics.test.js
 	@node --test tests/playback/server-metrics.test.js
+	@node --test tests/playback/server-start.test.js
 	@node tests/playback/network-shaping.test.js
 	@node --test tests/playback/cq-native-shipping-evidence.test.js
 	@node --test tests/playback/preparation-measurement.test.js
@@ -1893,6 +1910,7 @@ web-unit-check: ## Run every Node web and playback test (no browser)
 	@node --test tests/web/hls-seek.test.js
 	@node --test tests/web/local-search.test.js
 	@node --test tests/web/title-logo.test.js
+	@node --test tests/web/theater-hero.test.js
 	@node --test tests/web/ui-baseline-capture-clamp.test.js
 	# The split shell is sixty-five plain scripts in one scope: the order they
 	# are served in is a load order. One reads them, one runs them.
@@ -2035,9 +2053,10 @@ docker-startup-budget-check: # Prove the resolved Compose startup budget before 
 # checkout is dirty, or an overlay pins its own image (the Pi runtime).
 # `shared-image turn` first makes hosts started together go one after another,
 # so the later ones find that image, and `settle` holds a cluster member's turn
-# until it is healthy. `turn` gets the build's variables because the preferred
-# builder compiles in there while its claim settles; the build below then finds
-# every layer cached. No step can fail the deploy.
+# until it is healthy, then removes this host's old `build-` images. `turn` gets
+# the build's variables because the preferred builder compiles in there while its
+# claim settles; the build below then finds every layer cached. No step can fail
+# the deploy.
 #
 # A signal exits the recipe's shell, not only the command it reached: Ctrl-C
 # during the push, whose own failure is ignored, must not go on to replace the

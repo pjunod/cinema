@@ -98,6 +98,10 @@ impl Endpoint {
         Ok(())
     }
 }
+/// Which Tailscale device is each node's own, by node ID: the key's holder
+/// deletes the device of a node that left. A restored copy has no claim to
+/// them, so the restore drops them.
+pub const NETWORK_DEVICE_PREFIX: &str = "sharing.network.device.";
 /// How many addresses a Cinema from before longer lists accepts. It refuses a
 /// longer list as a whole, so it is sent the first ones.
 pub const OLDER_CINEMA_ENDPOINTS: usize = 4;

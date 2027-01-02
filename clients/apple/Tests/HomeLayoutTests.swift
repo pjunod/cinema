@@ -146,6 +146,41 @@ final class HomeLayoutTests: XCTestCase {
         XCTAssertEqual(tiles.last?.target, .route(.customRow(12, title: "Date night")))
     }
 
+    private func title(_ id: Int, _ kind: String, poster: String? = nil, backdrop: String? = nil) -> Item {
+        Item(id: id, kind: kind, title: "Fixture \(id)", poster: poster, backdrop: backdrop)
+    }
+
+    func testATileShowsUpToThreePostersSkippingTitlesWithoutArtwork() {
+        let items = [title(1, "movie"), title(2, "movie", poster: ""), title(3, "show", poster: "/a"),
+                     title(4, "video", poster: "/v"), title(5, "book", backdrop: "/b"),
+                     title(6, "audiobook", poster: "/c"), title(7, "movie", poster: "/d")]
+        XCTAssertEqual(HomeTile.artwork(items).map(\.id), [3, 5, 6])
+        XCTAssertEqual(HomeTile.picture(of: items[4], poster: true), "/b")
+    }
+
+    func testATileShowsOnePictureWhenItsNewestIsNotPosterArt() {
+        for kind in ["video", "photo", "folder", "episode"] {
+            let items = [title(1, "movie"), title(2, kind, poster: "/p", backdrop: "/w"), title(3, "movie", poster: "/a")]
+            XCTAssertEqual(HomeTile.artwork(items).map(\.id), [2], kind)
+            XCTAssertEqual(HomeTile.picture(of: items[1], poster: false), "/w")
+        }
+        XCTAssertEqual(HomeTile.artwork([title(1, "movie")]), [])
+        XCTAssertEqual(HomeTile.artwork([]), [])
+    }
+
+    func testACustomRowTileCountsItsTitlesAndShowsTheirArtwork() {
+        let entry = HomeLayoutEntry(key: "row:12", kind: "row", rowId: 12, title: "Date night")
+        let tile = { (rows: [String: HomeRowBody]) in
+            HomeTile.tiles([entry], collections: [], shared: [:], features: .all, rows: rows).first
+        }
+        let films = [title(1, "movie", poster: "/a")]
+        XCTAssertEqual(tile(["12": HomeRowBody(total: 12, items: films)])?.detail, "12 titles")
+        XCTAssertEqual(tile(["12": HomeRowBody(total: 12, items: films)])?.artwork, films)
+        XCTAssertEqual(tile(["12": HomeRowBody(total: 1, items: films)])?.detail, "1 title")
+        XCTAssertNil(tile([:])?.detail)
+        XCTAssertEqual(tile([:])?.artwork, [])
+    }
+
     @MainActor
     func testOnlyAFailedReadDrawsEveryLocalLibraryAsARow() {
         let model = AppModel(startServices: false)

@@ -602,7 +602,25 @@ pub(super) fn playlist_error(session: &str, err: PlaylistError) -> ApiError {
         "HLS playlist request refused: {}",
         err.message()
     );
-    ApiError::typed(status, err.code(), err.message())
+    ApiError::typed(status, err.code(), public_playlist_message(&err))
+}
+
+/// The sentence a client reads for `err`. A session's recorded detail can hold
+/// a media tool's log or name one of the server's files. The detail sits inside
+/// the sentence, so the log is cut from the detail and not from the whole.
+pub(super) fn public_playlist_message(err: &PlaylistError) -> String {
+    let mut public = err.clone();
+    match &mut public {
+        PlaylistError::ProducerExited(detail)
+        | PlaylistError::ProducerEnded(detail)
+        | PlaylistError::SessionFailed(detail)
+        | PlaylistError::InsufficientCapacity(detail) => {
+            *detail = crate::transcode::without_helper_log(detail).to_owned();
+        }
+        PlaylistError::SessionGone | PlaylistError::StartupTimedOut(_) => {}
+    }
+    super::create::public_failure_text(&public.message(), super::segment::PRODUCER_FAILED_WITHHELD)
+        .to_owned()
 }
 
 pub(super) async fn admitted_playlist_error(

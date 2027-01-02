@@ -100,12 +100,46 @@ class HomeLayoutTest {
         val tiles = shortcutTiles(rows.shortcuts, libraries, named, Features(recordings = false))
         assertEquals(listOf("library:4", sharedNine, "dest:live_tv", "row:12"), tiles.map { it.key })
         assertEquals(listOf("On this server", "From Lakehouse", null, null), tiles.map { it.line })
+        // With the row's titles, its tile says how many it holds and pictures them.
+        val counted = shortcutTiles(rows.shortcuts, libraries, named, Features(), rows = rows.rows).single { it.key == "row:12" }
+        assertEquals("38 titles", counted.line)
+        assertEquals(emptyList<Item>(), counted.artwork)
+        val one = mapOf("12" to HomeRow("Date night", 1, listOf(Item(5, kind = "movie", title = "A", poster = "/p"))))
+        val single = shortcutTiles(rows.shortcuts, libraries, named, Features(), rows = one).single { it.key == "row:12" }
+        assertEquals("1 title", single.line)
+        assertEquals(listOf(5L), single.artwork.map { it.id })
         assertEquals(ShortcutTarget.Row(12, "Date night"), tiles.last().target)
         // Before the other server has said the library's name, the tile is the server's.
         val unnamed = shortcutTiles(rows.shortcuts, libraries, mapOf(sharedNine to SharedName("", "Lakehouse")), Features())
         assertEquals("Lakehouse", unnamed[1].title)
         assertNull(unnamed[1].line)
         assertTrue(shortcutTiles(rows.shortcuts, libraries, named, Features(shared_libraries = false)).none { it.key == sharedNine })
+    }
+
+    @Test fun aTilePicturesUpToThreePostersOrOneWidePicture() {
+        fun item(id: Long, kind: String, poster: String? = "/p$id", backdrop: String? = null) =
+            Item(id, kind = kind, title = "$id", poster = poster, backdrop = backdrop)
+        fun pictured(vararg items: Item) = shortcutArtwork(items.toList()).map { it.id }
+        // Titles without artwork are skipped; a backdrop counts.
+        assertEquals(
+            listOf(2L, 3L, 5L),
+            pictured(item(1, "movie", null), item(2, "movie"), item(3, "show", null, "/b"), item(4, "video"), item(5, "book"), item(6, "audiobook")),
+        )
+        assertEquals(listOf(2L), pictured(item(1, "video", null), item(2, "video"), item(3, "movie")))
+        assertEquals(listOf(1L), pictured(item(1, "folder"), item(2, "folder")))
+        assertEquals(listOf(1L), pictured(item(1, "photo")))
+        assertEquals(emptyList<Long>(), pictured(item(1, "movie", null)))
+        assertEquals(emptyList<Long>(), pictured())
+    }
+
+    @Test fun aShortcutOnlySharedLibraryIsNotARow() {
+        val rows = HomeRows(
+            layout = listOf(HomeLayoutEntry("shortcuts", "shortcuts")),
+            shortcuts = listOf(HomeShortcut(sharedNine, "shared_library")),
+        )
+        assertEquals(listOf("shortcuts"), homeSections(rows, emptyList()).map { it.key })
+        assertTrue(sharedRowKeys(rows).isEmpty())
+        assertEquals(setOf(sharedNine), sharedTileKeys(rows))
     }
 
     @Test fun aLibrarysPlaceFollowsFromShortcutsAndItsEntry() {

@@ -48,7 +48,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install the pinned Rust toolchain
-        uses: https://github.com/dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+        uses: ./.github/actions/rust-toolchain
       - name: Measure
         env:
           K08_MEASURE_OUT: ${{ runner.temp }}/k08-measure

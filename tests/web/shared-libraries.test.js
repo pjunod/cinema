@@ -22,7 +22,7 @@ function harness(read,absent=[]){
  for(const detailSource of detailSources)vm.runInContext(detailSource,context);
  vm.runInContext(hdrLabelSource,context);
  vm.runInContext(resumeSource,context);
- vm.runInContext(source+"\nthis.shared={id:sharedCatalogueId,key:sharedCatalogueGroupKey,href:sharedCatalogueHref,route:sharedCatalogueRoute,item:sharedCatalogueItemHtml,unreachable:sharedCatalogueUnreachableHtml,detail:sharedCatalogueDetailHtml,libbar:sharedCatalogueLibbarHtml,read:sharedCatalogueRead,view:viewSharedCatalogue,page:sharedCatalogueLoadPage};",context);
+ vm.runInContext(source+"\nthis.shared={id:sharedCatalogueId,key:sharedCatalogueGroupKey,href:sharedCatalogueHref,route:sharedCatalogueRoute,item:sharedCatalogueItemHtml,unreachable:sharedCatalogueUnreachableHtml,detail:sharedCatalogueDetailHtml,libbar:sharedCatalogueLibbarHtml,read:sharedCatalogueRead,view:viewSharedCatalogue,page:sharedCatalogueLoadPage,home:sharedCatalogueHome};",context);
  return {context,h:context.shared,elements,requests,capture(){return {generation:1,auth:1,token:"login-a",origin:"/api/v1",route:"#/shared"};}};
 }
 function reply(value){return new Response(JSON.stringify(value),{headers:{"content-type":"application/json"}});}
@@ -154,6 +154,18 @@ test("the index shows two assigned libraries from one Source, bounded to a row e
  assert.ok(fixture.requests.includes(`/shared/imports/${ref.import_id}/libraries/7/items?limit=12`));
  const rail=fixture.elements.get("shared-continue").innerHTML;
  assert.match(rail,/Library title 0/);assert.match(rail,/Library title 1/);assert.ok(!rail.includes("Local"));
+});
+test("Home reads the newest titles of a shared library that is only a Shortcuts tile",async()=>{
+ const tile={key:"shared:tile",kind:"shared_library",import_id:ref.import_id,library_id:ref.library_id};
+ const fixture=harness(shareSource(async path=>{
+  assert.equal(path,`/shared/imports/${ref.import_id}/libraries/${ref.library_id}/items?limit=12`);
+  return reply({...ref,items:[movie(ref,"Newest")],next_cursor:null,total:1});
+ }));
+ const found=[];
+ await fixture.h.home({layout:[],shortcuts:[tile]},fixture.capture(),(key,library)=>found.push([key,library]));
+ const last=found.at(-1);
+ assert.equal(last[0],"shared:tile");assert.equal(last[1].name,"Movies");
+ assert.equal(last[1].items.length,1,"the tile has a title to picture");assert.equal(last[1].total,1);
 });
 test("the index never lists a library the viewer is not assigned",async()=>{
  const fixture=harness(async path=>{

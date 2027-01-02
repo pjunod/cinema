@@ -94,6 +94,8 @@ function recomposeItemPresentation(page){
     if(replacement&&replacement!==node)replacement.replaceWith(node);
   }
   main.replaceChildren(template.content);
+  // The new layout may clamp a synopsis the old one showed whole, or not.
+  watchOverviewClamp(main);
   if(typeof aiCaptionBindPreplay==="function")aiCaptionBindPreplay(main,page);
   if(page.annotations&&page.item) paintAnnotationSlots(page.item.id,page.annotations);
   bingeRepaint(page);

@@ -335,6 +335,11 @@ Legacy and hosted jobs keep an ephemeral builder and the existing GitHub cache
 backend. Persistent jobs rely on the named builder's local state, avoiding a
 save/upload after every run.
 
+`docker/setup-buildx-action` gives a builder about 30 seconds to answer. On a
+slow disk a large state volume takes longer to open, so the action then waits
+up to 180 seconds more while the builder's container runs. A container that is
+not running, or never answers, fails the job with the builder's name.
+
 The builder passes an inline BuildKit config (`buildkitd-config-inline`)
 built from the `FLEET_REGISTRY` repository variable, which names the fleet
 registry's `host:port`:

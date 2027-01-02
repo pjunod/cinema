@@ -11,6 +11,10 @@ describes the state on the day it was written, and
 `tests/operations/test_status_pr_claims.py` keeps holding it to the same
 merged-pull-request rule it held in `STATUS.md`.
 
+## 2026-12-31 · Restart after a half-recorded join
+
+- **2026-12-31 · Restart after a half-recorded join:** Claude (E-7C3BD6EB9B). When a leader stopped, or its caller went away, after making a server a member but before releasing the record that guards the change, that server's roster row stayed frozen and it failed every later start. A restarting server now asks the leader to prove and release that record, and so does a repeated learner promotion. Landed in #3354. Two related gaps landed separately: a promotion that stopped halfway through the Raft voter switch is finished when that server asks again (#3377), and promoting one server no longer gives a half-removed one its vote back (#3404). A half-made removal otherwise still needs the removal repeated, and a server with its own leftover record cannot start until then. Next: none.
+
 ## 2026-12-28 · A leader with a full disk hands over
 
 - **2026-12-28 · A leader with a full disk hands over:** Claude (E-A7EC4CC907). A leader that cannot store a committed entry passes leadership to a healthy voter after 5 s, and entries behind it wait on disk instead of in memory. Landed 2026-12-29 in noirr/plurx#3174; nothing left to do. See [UNSTORABLE-ENTRIES.md](../cluster/UNSTORABLE-ENTRIES.md).

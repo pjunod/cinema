@@ -134,7 +134,9 @@ fn ready_native_fel_admission_is_limited_to_the_original_auto_copy() {
     assert_eq!(encode("flac", 2, "stereo", 48_000), (false, false));
     assert_eq!(encode("flac", 8, "7.1", 96_000), (false, false));
     assert_eq!(encode("alac", 6, "5.1", 48_000), (false, false));
-    assert_eq!(encode("pcm_s24le", 12, "7.1.4", 48_000), (false, false));
+    // The live render of TrueHD Atmos is spliced too; other PCM is not.
+    assert_eq!(encode("pcm_s24le", 12, "7.1.4", 48_000), (true, false));
+    assert_eq!(encode("pcm_s24le", 8, "7.1", 48_000), (false, false));
 
     let exclusions: [fn(&mut SessionRequest); 8] = [
         |req| req.vod_only = true,

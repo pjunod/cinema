@@ -443,6 +443,33 @@ fn flac_48khz_sample_entry_channels(init: &Init) -> Result<u16, Fmp4Error> {
     Ok(((format >> 9) & 7) as u16 + 1)
 }
 
+/// The channel count of a packed little-endian 24-bit `ipcm` entry (ISO/IEC
+/// 23003-5) that names each speaker of the object render, 7.1.4 in FFmpeg order.
+fn pcm_s24le_48khz_sample_entry_channels(init: &Init) -> Result<u16, Fmp4Error> {
+    let (kind, sample_rate, config) = audio_sample_entry(init)?;
+    if kind != *b"ipcm" || sample_rate != (48_000 << 16) || init.tracks[0].timescale != 48_000 {
+        return malformed("split PCM needs a 48 kHz sample entry and media clock");
+    }
+    // Version and flags, then format flags (1 = little-endian) and sample size.
+    let format = only_audio_box(&init.bytes, config.clone(), b"pcmC")?;
+    if init.bytes[format] != [0, 0, 0, 0, 1, 24] {
+        return malformed("split PCM is not 24-bit little-endian");
+    }
+    let layout = &init.bytes[only_audio_box(&init.bytes, config.clone(), b"chnl")?];
+    // Version 0, channel structured, no predefined layout.
+    const SPEAKERS_7_1_4: [u8; 12] = [0, 1, 2, 3, 8, 9, 4, 5, 17, 18, 20, 21];
+    if layout.strip_prefix(&[0, 0, 0, 0, 1, 0]) != Some(&SPEAKERS_7_1_4[..]) {
+        return malformed("split PCM does not name the 7.1.4 speakers");
+    }
+    // The entry's channel count sits 12 bytes before its child boxes.
+    let count = config.start - 12;
+    let channels = u16::from_be_bytes([init.bytes[count], init.bytes[count + 1]]);
+    if usize::from(channels) != SPEAKERS_7_1_4.len() {
+        return malformed("split PCM does not carry one channel for each speaker");
+    }
+    Ok(channels)
+}
+
 fn ec3_config_facts(config: &[u8]) -> Result<DolbyAudioSampleEntryFacts, Fmp4Error> {
     // An independent substream can carry a different audio service. Until the
     // rendition can name one explicitly, require a single service.
@@ -1287,11 +1314,13 @@ pub struct FragmentReader {
 
 mod bounded_reader;
 mod child_iter;
+mod empty_sample_table;
 mod init_view;
 mod memory;
 mod metadata_track;
 pub use bounded_reader::{BoundedFragmentReader, FragmentReaderBounds};
 use child_iter::iter_children;
+pub(crate) use empty_sample_table::clear_unused_sample_times;
 pub use init_view::BorrowedInit;
 
 impl FragmentReader {
@@ -2191,6 +2220,72 @@ where
     F: FnMut(&[u8]) -> Result<Vec<u8>, Fmp4Error>,
 {
     rewrite_timed_video_samples(fragment, tracks, video_track, |sample, _| rewrite(sample))
+}
+
+/// Drop the Dolby Vision RPU and enhancement-layer units (HEVC types 62 and
+/// 63) from one fragment. Every other unit keeps its bytes and its order, the
+/// in-band parameter sets included.
+///
+/// This is `dovi_rpu=strip=1,filter_units=remove_types=62-63` without the
+/// parse FFmpeg does for it.
+///
+/// One damaged picture must not end a film: FFmpeg's filter discards it and
+/// carries on. Here a sample whose lengths do not add up keeps the units before
+/// the damage, and the unreadable rest is dropped, since it could hold a layer.
+/// A sample left with nothing becomes an access unit delimiter, so its place in
+/// the timeline survives. Returns how many samples were damaged.
+///
+/// A sample that holds only layers means the layers were muxed as pictures of
+/// their own. `opening` refuses that as `Unsupported`, while FFmpeg's own HLS
+/// writer can still take over; later it is emptied like a damaged one.
+pub fn drop_dolby_vision_layers(
+    fragment: &mut Fragment,
+    tracks: &[Track],
+    video_track: u32,
+    nal_length_size: u8,
+    opening: bool,
+) -> Result<usize, Fmp4Error> {
+    const DELIMITER: [u8; 3] = [0x46, 0x01, 0x50];
+    let prefix = usize::from(nal_length_size);
+    if !(1..=4).contains(&prefix) {
+        return malformed("an HEVC track without a usable NAL length size");
+    }
+    let mut damaged = 0;
+    rewrite_video_samples(fragment, tracks, video_track, |sample| {
+        let mut kept = Vec::with_capacity(sample.len());
+        let mut rest = sample;
+        let mut whole = true;
+        while !rest.is_empty() {
+            let Some((length, body)) = rest.split_at_checked(prefix) else {
+                whole = false;
+                break;
+            };
+            let length = length
+                .iter()
+                .fold(0usize, |value, byte| (value << 8) | usize::from(*byte));
+            let Some(nal) = body.get(..length) else {
+                whole = false;
+                break;
+            };
+            if !matches!(hevc_nal_type(nal), Some(62 | 63)) {
+                kept.extend_from_slice(&rest[..prefix + length]);
+            }
+            rest = &body[length..];
+        }
+        damaged += usize::from(!whole);
+        if kept.is_empty() && !sample.is_empty() {
+            if whole && opening {
+                return Err(Fmp4Error::Unsupported(
+                    "an HEVC sample holds only Dolby Vision layers".into(),
+                ));
+            }
+            kept.resize(prefix - 1, 0);
+            kept.push(DELIMITER.len() as u8);
+            kept.extend_from_slice(&DELIMITER);
+        }
+        Ok(kept)
+    })?;
+    Ok(damaged)
 }
 
 /// When one video sample presents, in its track's timescale: the fragment's
