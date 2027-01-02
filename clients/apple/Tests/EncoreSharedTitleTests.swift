@@ -18,7 +18,10 @@ private final class SharedTitleHTTP: URLProtocol {
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
-        Self.lock.withLock { Self.asked.append("\(request.httpMethod ?? "GET") \(request.url?.path ?? "")") }
+        Self.lock.withLock {
+            let force = request.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) }?.queryItems?.first { $0.name == "force" }?.value
+            Self.asked.append("\(request.httpMethod ?? "GET") \(request.url?.path ?? "")" + (force == "original" ? "?force=original" : ""))
+        }
         do {
             let (status, type, body) = try Self.respond?(request) ?? (404, "application/json", Data("{}".utf8))
             client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil,
@@ -226,6 +229,13 @@ final class EncoreSharedTitleTests: XCTestCase {
             result["delivery"] = ["mode": "transcode", "url": base + "/stream.mp4", "sessions_url": base + "/hls/sessions"]
             result["source"] = ["height": 2160, "hdr": "hdr10", "hdr_format": "HDR10"]
             result["delivered_dynamic_range"] = "hdr10"
+            // The fixture contains fit facts. These are the catalogue’s
+            // additional encode rows, expressed in the normal Decision DTO.
+            if limitScene == "limited" || limitScene == "link_bound" {
+                result["ladder"] = [["height": 2160, "total_kbps": 25000, "peak_kbps": 31000],
+                                    ["height": 1080, "total_kbps": 12000, "peak_kbps": 15000],
+                                    ["height": 720, "total_kbps": 4000, "peak_kbps": 4800]]
+            }
             if limitScene == "limited" {
                 result["source"] = ["height": 2160, "hdr": "dolby_vision", "hdr_format": "Dolby Vision"]
             }
@@ -450,6 +460,40 @@ final class EncoreSharedTitleTests: XCTestCase {
         screen.window.rootViewController?.overrideUserInterfaceStyle = .light
         try await settle(0.45)
         try snapshot(screen, "sharing-limit-title-light")
+    }
+
+    func testRemoteOriginalOnlyPreparesUntilExplicitPlay() async throws {
+        try await checkOriginalSelect(layout: .encore)
+    }
+
+    func testStandardRemoteOriginalOnlyPreparesUntilExplicitPlay() async throws {
+        try await checkOriginalSelect(layout: .standard)
+    }
+
+    private func checkOriginalSelect(layout: ViewerLayout) async throws {
+        playbackPreview = ["fit": ["measured": true, "link_kbps": 38000, "delivered_kbps": 25000,
+                                   "original_kbps": 66000, "link_bound": true, "original_fits": false]]
+        let screen = try show(7, in: films, layout: layout)
+        try await wait("The remote has an Original action") { self.controls(screen)["shared:original"] != nil }
+        let nav = screen.navigation
+        let scope = nav.activeScope
+        // This isolated home host has no sign-in or PIN presentation.
+        nav.presentationBlocked = { false }
+        XCTAssertTrue(nav.focusControl(scope: scope, key: "shared:original"))
+        nav.nativeControlFocus(scope: scope, key: "shared:original", focused: true)
+        let entry = try XCTUnwrap(controls(screen)["shared:original"])
+        XCTAssertNil(entry.admission())
+        let before = nav.context
+        XCTAssertEqual(nav.dispatch(.select, context: before), .applied)
+        // The preplay path immediately locks admission, unlike the physical button.
+        XCTAssertEqual(entry.admission(), .staleContext)
+        XCTAssertNotEqual(nav.dispatch(.select, context: before), .applied)
+        try await wait("Remote preplay opens the shared player") { nav.activeScope.hasPrefix("playback:shared:") }
+        try await settle(0.4)
+        XCTAssertNotEqual(nav.dispatch(.select, context: before), .applied)
+        XCTAssertEqual(asked("force=original"), 1)
+        XCTAssertEqual(asked("/decision"), 2)
+        XCTAssertEqual(asked("/sessions") + asked("/hls/"), 0)
     }
 
     func testAnotherLayoutKeepsItsOwnPage() async throws {

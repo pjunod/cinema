@@ -1426,7 +1426,8 @@ struct SharedLibraryDetailView: View {
             }
             #endif
             if let file, detail.deliveryStatus == "available" {
-                SharedPlaybackPreview(start: start(file), server: SharedLibraryCopy.sourceName(library.sourceName), offerOriginal: $offerOriginal) { chosen in
+                SharedPlaybackPreview(start: start(file), server: SharedLibraryCopy.sourceName(library.sourceName), offerOriginal: $offerOriginal,
+                                      admission: { admission($0) }, prepare: { prepareRemote($0) }) { chosen in
                     Task { await play(chosen) }
                 }
             }

@@ -142,6 +142,34 @@ final class SharedLibraryTests: XCTestCase {
             "reference": ["item": try object(source.reference(item)), "file_id": "9007199254740993", "revision": revision], "container": "mkv", "video_codec": "hevc"]],
          "watch": ["position_ms": 12000, "watched": false, "sequence": 1, "updated_at_ms": 1], "delivery_status": "unavailable"]
     }
+    func testViewerLimitHeaderKeepsOlderSourceUnknownOnTheBrowseRoute() async throws {
+        for ceiling in [nil, 720] as [Int?] {
+            SharedBrowseHTTP.respond = { request in
+                if request.url!.path == "/api/v1/shared/libraries" {
+                    var entry = try self.assignment(self.first)
+                    entry["effective"] = ceiling.map { ["max_height": $0] } ?? [:]
+                    entry["source_limits"] = "unknown"
+                    return (200, ["libraries": [entry]])
+                }
+                guard request.url!.path == "/api/v1/shared/imports/\(self.first.importId)/libraries" else {
+                    XCTFail("Unexpected request while browsing")
+                    return (404, [:])
+                }
+                return (200, ["import_id": self.first.importId, "server_id": self.first.serverId,
+                              "catalogue_epoch": self.first.catalogueEpoch,
+                              "libraries": [["library_id": self.first.libraryId, "name": "Movies", "kind": "movie", "anime": false]]])
+            }
+            let api = try client()
+            let assigned = try await api.assignments()
+            let rows = try await api.libraries(assigned)
+            let policy = try XCTUnwrap(rows.first?.playbackLimits)
+            XCTAssertTrue(policy.summary.contains("unknown"))
+            XCTAssertEqual(policy.summary.contains("720p"), ceiling != nil)
+        }
+        XCTAssertEqual(SharedBrowseHTTP.requests.count, 4)
+        XCTAssertTrue(SharedBrowseHTTP.requests.allSatisfy { $0.url!.path.hasPrefix("/api/v1/shared/") })
+    }
+
     func testActualBOnlyBrowsePreservesPreciseIdsAndPerSourceFailure() async throws {
         SharedBrowseHTTP.respond = { request in
             XCTAssertEqual(request.url?.host, "b.test")

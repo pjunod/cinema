@@ -172,6 +172,10 @@ extension SharedPlaybackModelsTests {
         }
         let answer = SharedPlayVerdict.make(limited, server: "Maya’s Cinema")
         XCTAssertEqual(answer.title, "Plays in 1080p HDR10")
+        XCTAssertEqual(answer.role(at: 0), .replaced)
+        XCTAssertEqual(answer.role(at: 2), .replaced)
+        XCTAssertEqual(answer.comparison?.need, 12000)
+        XCTAssertEqual(answer.comparison?.link, 38000)
         XCTAssertTrue(answer.reason?.contains("Maya’s Cinema allows up to 1080p") == true)
         XCTAssertTrue(answer.reason?.contains("This server allows playback without Dolby Vision") == true)
         XCTAssertFalse(answer.canTryOriginal)
@@ -193,6 +197,10 @@ extension SharedPlaybackModelsTests {
         }
         let fits = SharedPlayVerdict.make(original, server: "Rob’s Cinema")
         XCTAssertEqual(fits.title, "Plays as the original")
+        XCTAssertEqual(fits.role(at: 0), .resolution)
+        XCTAssertEqual(fits.role(at: 1), .dynamicRange)
+        XCTAssertEqual(fits.role(at: 2), .bitrate)
+        XCTAssertEqual(fits.role(at: 3), .method)
         XCTAssertEqual(fits.formatChips, ["4K", "Dolby Vision", "52 Mb/s", "Direct Stream"])
         XCTAssertEqual(fits.rate, "Needs 52 Mb/s · Link to Rob’s Cinema: 84 Mb/s")
         let refused = SharedPlayVerdict.failure("sharing_limits_not_offered", server: "Dana’s Cinema")
@@ -201,12 +209,131 @@ extension SharedPlaybackModelsTests {
         XCTAssertNil(try decision().presentation.limits)
     }
 
+    func testViewerUnknownPolicyAndSingleRestrictionsAreNotUnlimited() throws {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let unknown = try decoder.decode(SharedSourcePolicy.self, from: Data(#""unknown""#.utf8))
+        let clear = try decoder.decode(SharedSourcePolicy.self, from: Data("{}".utf8))
+        let empty = SharedPlaybackLimits()
+        XCTAssertNotNil(clear.value)
+        XCTAssertNil(unknown.value)
+        XCTAssertEqual(empty.combined(with: clear.value).summary, "No limits")
+        XCTAssertTrue(empty.combined(with: unknown.value).summary.contains("unknown"))
+        let capped = SharedPlaybackLimits(maxHeight: 720).combined(with: unknown.value)
+        XCTAssertTrue(capped.summary.contains("720p"))
+        XCTAssertTrue(capped.summary.contains("unknown"))
+        let denial = SharedPlaybackLimits(allowDvProcessing: false)
+        XCTAssertEqual(denial.facts(), ["No DV processing"])
+        XCTAssertEqual(denial.combined(with: empty).summary, "No DV processing")
+        let streams = SharedPlaybackLimits(maxStreams: 2)
+        XCTAssertEqual(streams.summary, "2 streams at once")
+        XCTAssertNil(streams.combined(with: empty).maxStreams)
+        XCTAssertEqual(SharedPlaybackLimits(whenOverLimit: "dont_offer").facts(), ["Don’t offer over-limit titles"])
+    }
+
+    @MainActor func testDirectedVersionsUseMeasuredRungsAndLeavePlainOriginalAvailable() async throws {
+        Session.shared.setCredentials(origin: "https://b.test", token: "fixture-bearer")
+        let context = try await fetch(base)
+        let subject = SharedPlaybackSubject(context: context, title: "Harbour Lights", resumeMs: 0, watchSequence: 0)
+        let caps = Caps.snapshot(displayPeak: .auto).document
+        func plan(_ rates: [Int], _ changes: [String] = ["dv_processing"]) throws -> SharedPlaybackPlan {
+            let reply = try decision {
+                $0["method"] = "transcode"
+                $0["play_url"] = base + "/stream.mp4"
+                $0["delivery"] = ["mode": "transcode", "url": base + "/stream.mp4", "sessions_url": base + "/hls/sessions"]
+                $0["source"] = ["height": 2160, "hdr": "dolby_vision"]
+                $0["delivered_dynamic_range"] = "hdr10"
+                let heights = rates.map { ["height": 1080, "total_kbps": $0, "peak_kbps": $0 + 1000] }
+                $0["ladder"] = heights + [["height": 720, "total_kbps": 4000, "peak_kbps": 4800]]
+                var policy: [String: Any] = ["max_bitrate_kbps": 9000, "allow_dv_processing": false]
+                if changes.contains("resolution") { policy["max_height"] = 1080 }
+                $0["limits"] = ["effective": policy,
+                                "bound_by": ["max_height": "source", "max_bitrate_kbps": "source", "allow_dv_processing": "source",
+                                             "allow_dolby_vision": "source"], "reduced": changes]
+                $0["fit"] = ["measured": true, "link_kbps": 10000, "delivered_kbps": 4000,
+                             "link_bound": changes.isEmpty, "original_fits": false]
+            }
+            return try SharedPlaybackPlan.make(subject: subject, decision: reply, caps: caps, quality: .auto)
+        }
+        for order in [[12000, 8000], [8000, 12000]] {
+            let menu = try plan(order)
+            XCTAssertNil(menu.restriction(.original))
+            XCTAssertNil(menu.restriction(.p1080))
+            XCTAssertEqual(menu.qualityLabel(.p1080), "1080p · 8 Mb/s")
+            XCTAssertEqual(menu.qualityLabel(.auto), "Auto · 720p · 4 Mb/s")
+        }
+        let blocked = try plan([12000], ["dolby_vision"])
+        XCTAssertNotNil(blocked.restriction(.original))
+        XCTAssertNotNil(blocked.restriction(.p1080))
+        let reversed = try plan([12000, 8000], ["resolution"])
+        let bySharer = SharedPlayVerdict.make(reversed.decision, server: "Tom")
+        XCTAssertTrue(bySharer.title.contains("720p"))
+        XCTAssertFalse(bySharer.title.contains("1080p"))
+        XCTAssertEqual(bySharer.comparison?.need, 4000)
+        let constrained = try plan([12000, 8000], ["dv_processing"])
+        let qualityRows = constrained.sharedQualityChoices { _ in }
+        XCTAssertFalse(try XCTUnwrap(qualityRows.first { $0.id == PlaybackQuality.original.rawValue }).unavailable)
+        XCTAssertFalse(try XCTUnwrap(qualityRows.first { $0.id == PlaybackQuality.p1080.rawValue }).unavailable)
+        let unknown = try decision {
+            $0["method"] = "transcode"
+            $0["play_url"] = base + "/stream.mp4"
+            $0["delivery"] = ["mode": "transcode", "url": base + "/stream.mp4", "sessions_url": base + "/hls/sessions"]
+            $0["source"] = ["height": 2160, "hdr": "hdr10"]
+            $0["limits"] = ["effective": ["max_height": 1080], "bound_by": ["max_height": "source"], "reduced": ["resolution"]]
+            $0["fit"] = ["measured": false, "delivered_kbps": 13000, "link_bound": false]
+        }
+        let ambiguous = try decision {
+            $0["ladder"] = [["height": 720, "total_kbps": 13000, "peak_kbps": 18000],
+                            ["height": 1080, "total_kbps": 13000, "peak_kbps": 18000]]
+            $0["method"] = "transcode"
+            $0["play_url"] = base + "/stream.mp4"
+            $0["delivery"] = ["mode": "transcode", "url": base + "/stream.mp4", "sessions_url": base + "/hls/sessions"]
+            $0["source"] = ["height": 2160, "hdr": "hdr10"]
+            $0["limits"] = ["effective": ["max_height": 1080], "bound_by": ["max_height": "source"], "reduced": ["resolution"]]
+            $0["fit"] = ["measured": false, "delivered_kbps": 13000, "link_bound": false]
+        }
+        XCTAssertNil(ambiguous.outputHeight)
+        XCTAssertNil(unknown.outputHeight)
+        let unknownCard = SharedPlayVerdict.make(unknown, server: "Tom")
+        XCTAssertFalse(unknownCard.title.contains("1080p"))
+        XCTAssertNil(unknownCard.comparison)
+        XCTAssertTrue(unknownCard.rate?.contains("Not measured yet") == true)
+        let link = try plan([8000], [])
+        let verdict = SharedPlayVerdict.make(link.decision, server: "Tom")
+        XCTAssertEqual(verdict.comparison?.need, 4000)
+        XCTAssertEqual(verdict.comparison?.link, 10000)
+        XCTAssertTrue(verdict.title.contains("720p"))
+        XCTAssertEqual(verdict.role(at: 0), .replaced)
+        XCTAssertEqual(verdict.role(at: 1), .arrow)
+        XCTAssertEqual(verdict.role(at: 2), .resolution)
+        XCTAssertTrue(verdict.formatChips.contains("4 Mb/s"))
+        XCTAssertTrue(verdict.formatChips.contains("Transcode"))
+        let low = SharedPlayVerdict.make(link.decision, server: "Tom", quality: .p480)
+        let high = SharedPlayVerdict.make(link.decision, server: "Tom", quality: .p1080)
+        // The preview request has no manual height field. The real plan must
+        // retain the requested height through the session-creation boundary.
+        for quality in [PlaybackQuality.p480, .p1080] {
+            let start = try SharedPlaybackPlan.make(subject: subject, decision: link.decision, caps: caps, quality: quality)
+            XCTAssertEqual(start.request.height, quality.rungHeight)
+            XCTAssertEqual(start.request.qualityAuto, false)
+            XCTAssertEqual(quality.decisionForce, "transcode")
+        }
+        XCTAssertNotEqual(low.title, high.title)
+        XCTAssertTrue(low.title.contains("480p"))
+        XCTAssertTrue(high.title.contains("1080p"))
+        XCTAssertNil(low.rate)
+        XCTAssertNil(high.comparison)
+        XCTAssertFalse(low.canTryOriginal)
+        XCTAssertFalse(verdict.title.contains("4K"))
+    }
+
     @MainActor func testDeviceQualityCanBeRaisedWithoutResettingToAuto() async throws {
         Session.shared.setCredentials(origin: "https://b.test", token: "fixture-bearer")
         let context = try await fetch(base)
         let subject = SharedPlaybackSubject(context: context, title: "Harbour Lights", resumeMs: 0, watchSequence: 0)
         let reply = try decision {
             $0["source"] = ["height": 2160]
+            $0["ladder"] = [["height": 2160, "total_kbps": 42000, "peak_kbps": 48000]]
             $0["limits"] = [
                 "effective": ["max_height": 1080, "max_bitrate_kbps": 20000],
                 "bound_by": ["max_height": "device", "max_bitrate_kbps": "device"],

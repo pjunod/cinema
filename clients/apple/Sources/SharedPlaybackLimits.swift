@@ -20,13 +20,19 @@ struct SharedPlaybackLimits: Codable, Equatable, Hashable {
         if let maxBitrateKbps { result.append(Self.rate(maxBitrateKbps)) }
         if let allowHdr { result.append(allowHdr ? "HDR" : "SDR only") }
         if let allowDolbyVision { result.append(allowDolbyVision ? "DV" : "No Dolby Vision") }
-        if allowDvProcessing == true { result.append("DV processing") }
+        if let allowDvProcessing { result.append(allowDvProcessing ? "DV processing" : "No DV processing") }
+        if let maxStreams { result.append(maxStreams == 1 ? "1 stream at once" : "\(maxStreams) streams at once") }
+        if whenOverLimit == "dont_offer" { result.append("Don’t offer over-limit titles") }
         return result
     }
 
     var summary: String {
         let fields = facts()
-        return fields.isEmpty ? "No limits" : fields.joined(separator: " · ")
+        let known = fields.joined(separator: " · ")
+        if sourceUnknown {
+            return fields.isEmpty ? "Sharer’s limits unknown" : known + " · Sharer’s limits unknown"
+        }
+        return fields.isEmpty ? "No limits" : known
     }
 
     func badge(height: Int?, range: String?) -> String? {
@@ -49,6 +55,8 @@ struct SharedPlaybackLimits: Codable, Equatable, Hashable {
     // Browse policy is viewer-safe. Neither administrative action nor
     // concurrency settings are facts about the title or its delivered format.
     private(set) var notOffered = false
+    // Presentation state only. A missing sharer report is distinct from {}.
+    private(set) var sourceUnknown = false
 
     private enum CodingKeys: String, CodingKey {
         case maxHeight, maxBitrateKbps, allowHdr, allowDolbyVision, allowDvProcessing, whenOverLimit, maxStreams
@@ -66,6 +74,7 @@ struct SharedPlaybackLimits: Codable, Equatable, Hashable {
                           allowHdr: merge(allowHdr, source?.allowHdr),
                           allowDolbyVision: merge(allowDolbyVision, source?.allowDolbyVision),
                           allowDvProcessing: merge(allowDvProcessing, source?.allowDvProcessing))
+        result.sourceUnknown = source == nil || source?.sourceUnknown == true || sourceUnknown
         result.notOffered = source?.whenOverLimit == "dont_offer" || source?.notOffered == true
         return result
     }
@@ -195,7 +204,7 @@ struct SharedDecisionLimits: Decodable {
     }
 }
 
-struct SharedLinkFit: Decodable {
+struct SharedLinkFit: Decodable, Equatable {
     let measured: Bool
     let linkKbps: UInt32?
     let deliveredKbps: UInt32
@@ -210,6 +219,30 @@ struct SharedLinkFit: Decodable {
 }
 
 extension SharedDecision {
+    /// Only a selected candidate or a uniquely identified delivered rung can
+    /// describe an encode. An upper bound is not a selected rendition.
+    var outputHeight: Int? {
+        if method != "transcode", presentation.limits?.reduced.contains("resolution") != true {
+            return presentation.source?.height
+        }
+        if let id = presentation.qualityCandidateId {
+            return presentation.qualityCandidates?.first { $0.id == id && $0.hasValidIdentity }?.height
+        }
+        guard let fit = presentation.fit else { return nil }
+        let heights = Set((presentation.ladder ?? []).filter {
+            $0.height > 0 && $0.totalKbps > 0 && UInt32(exactly: $0.totalKbps) == fit.deliveredKbps
+        }.map(\.height))
+        return heights.count == 1 ? heights.first : nil
+    }
+
+    /// Start accepts a height. Different encodes of that height need not
+    /// have the same rate, and the order of the ladder has no meaning.
+    func rungRate(_ height: Int?) -> UInt32? {
+        guard let height else { return nil }
+        return presentation.ladder?.filter { $0.height == height && $0.totalKbps > 0 }
+            .compactMap { UInt32(exactly: $0.totalKbps) }.min()
+    }
+
     var deliveryLabel: String {
         ["transcode": "Transcode", "remux": "Direct Stream", "direct_play": "Direct Play"][method] ?? method
     }
@@ -222,8 +255,28 @@ struct SharedPlayVerdict: Equatable {
     var formatChips: [String] = []
     var reason: String?
     var rate: String?
+    var throughput: SharedLinkFit?
     var canTryOriginal = false
     var refused = false
+
+    enum ChipRole: Equatable { case replaced, arrow, resolution, dynamicRange, bitrate, method, other }
+
+    func role(at index: Int) -> ChipRole {
+        guard formatChips.indices.contains(index) else { return .other }
+        let text = formatChips[index]
+        if text == "→" { return .arrow }
+        if let transition = formatChips.firstIndex(of: "→"), index < transition { return .replaced }
+        if index == formatChips.count - 1 { return .method }
+        if text.hasSuffix("Mb/s") { return .bitrate }
+        if text == "4K" || (text.hasSuffix("p") && Int(text.dropLast()) != nil) { return .resolution }
+        return .dynamicRange
+    }
+
+    var comparison: (need: UInt32, link: UInt32)? {
+        guard let throughput, throughput.measured, let link = throughput.linkKbps, link > 0 else { return nil }
+        let required = canTryOriginal ? throughput.originalKbps ?? throughput.deliveredKbps : throughput.deliveredKbps
+        return required == 0 ? nil : (required, link)
+    }
 
     static func failure(_ code: String?, server: String, policy: SharedPlaybackLimits? = nil,
                         originalHeight: Int? = nil) -> Self {
@@ -249,7 +302,27 @@ struct SharedPlayVerdict: Equatable {
         }
     }
 
-    static func make(_ decision: SharedDecision, server: String) -> Self {
+    static func make(_ decision: SharedDecision, server: String, quality: PlaybackQuality = .auto) -> Self {
+        if let height = quality.rungHeight {
+            // Decision knows force=transcode only. Start sends the actual rung.
+            let limits = decision.presentation.limits
+            let policy: String
+            if let ceiling = limits?.effective.maxHeight, height > ceiling,
+               let party = limits?.boundBy["max_height"] ?? nil, ["source", "receiver"].contains(party) {
+                let owner = party == "source" ? server : "This server"
+                policy = " " + owner + " allows up to " + SharedPlaybackLimits.height(ceiling) + "."
+            } else {
+                policy = ""
+            }
+            return Self(title: "Quality set to " + quality.label, route: decision.deliveryLabel,
+                        reason: "Play requests this resolution. The server chooses the final version and bitrate at start." + policy)
+        }
+        var verdict = automatic(decision, server: server)
+        verdict.throughput = decision.presentation.fit
+        return verdict
+    }
+
+    private static func automatic(_ decision: SharedDecision, server: String) -> Self {
         let presentation = decision.presentation
         let fit = presentation.fit
         let limits = presentation.limits
@@ -265,8 +338,8 @@ struct SharedPlayVerdict: Equatable {
         let rateLine = delivered.map { "Needs \($0)   Link: \(link ?? "Not measured yet")" }
         let originalFacts = [originalHeight.map(SharedPlaybackLimits.height), originalRange, original].compactMap { $0 }
         let sourceFacts = originalFacts.joined(separator: " ")
+        let version = [decision.outputHeight.map(SharedPlaybackLimits.height), range].compactMap { $0 }
         if fit?.linkBound == true && !changed {
-            let version = [originalHeight.map(SharedPlaybackLimits.height), range].compactMap { $0 }
             let format = version.joined(separator: " ")
             let label = (delivered.map { " at \($0)" } ?? "")
             return Self(title: (format.isEmpty ? "Plays" : "Plays in \(format)") + label, pill: "Fitted to your link",
@@ -278,13 +351,12 @@ struct SharedPlayVerdict: Equatable {
         }
         if let limits, changed {
             let names = [("source", server), ("receiver", "this server"), ("device", "this device")]
-            let reducedHeight = limits.reduced.contains("resolution") ? limits.effective.maxHeight : originalHeight
-            let facts = [reducedHeight.map(SharedPlaybackLimits.height), range].compactMap { $0 }.joined(separator: " ")
+            let facts = version.joined(separator: " ")
             let by = names.compactMap { limits.reasons($0.0).isEmpty ? nil : $0.1 }.joined(separator: " and ")
             let why = limits.explanation(server: server)
             let action = decision.method == "transcode" ? " It converts this title as you watch." : ""
             let left = originalFacts.map { $0 == "Dolby Vision" ? "DV" : $0 }
-            let right = [reducedHeight.map(SharedPlaybackLimits.height), range, delivered, method].compactMap { $0 }
+            let right = version + [delivered, method].compactMap { $0 }
             return Self(title: facts.isEmpty ? "Plays with limits" : "Plays in \(facts)", pill: by.isEmpty ? nil : "Limited by \(by)",
                         route: "\(sourceFacts) → \(facts) \(delivered ?? "") · \(method)",
                         formatChips: left + ["→"] + right, reason: why + action,
@@ -295,7 +367,11 @@ struct SharedPlayVerdict: Equatable {
                         reason: "This server didn’t report playback limits or a link estimate.")
         }
         if decision.method == "transcode" {
-            return Self(title: "Plays with conversion", route: "\(sourceFacts) → \(delivered ?? method)", rate: rateLine)
+            let facts = version.joined(separator: " ")
+            let target = version + [delivered, method].compactMap { $0 }
+            return Self(title: facts.isEmpty ? "Plays with conversion" : "Plays in \(facts)",
+                        route: "\(sourceFacts) → \(target.joined(separator: " · "))",
+                        formatChips: originalFacts + ["→"] + target, rate: rateLine)
         }
         return Self(title: "Plays as the original", pill: fit?.originalFits == true ? "Fits your link" : nil,
                     route: "\(sourceFacts) · \(method)", formatChips: originalFacts + [method],
@@ -316,7 +392,7 @@ extension SharedPlaybackPlan {
         let original = quality == .original
         let requested = quality.rungHeight
         let height = original ? source?.height : requested
-        let bitrate = original ? decision.presentation.fit?.originalKbps : decision.presentation.ladder?.first(where: { $0.height == height }).map { UInt32(clamping: $0.totalKbps) }
+        let bitrate = original ? decision.presentation.fit?.originalKbps : decision.rungRate(requested)
         var fields: [String] = []
         if let height, let ceiling = limits.effective.maxHeight, height > ceiling { fields.append("max_height") }
         if let bitrate, let ceiling = limits.effective.maxBitrateKbps, bitrate > ceiling { fields.append("max_bitrate_kbps") }
@@ -327,8 +403,7 @@ extension SharedPlaybackPlan {
             if let hdr = source?.hdr, hdr != "sdr" && limits.effective.allowHdr == false { fields.append("allow_hdr") }
             if limits.reduced.contains("dolby_vision") { fields.append("allow_dolby_vision") }
             if limits.reduced.contains("hdr") { fields.append("allow_hdr") }
-            if limits.reduced.contains("dv_processing") { fields.append("allow_dv_processing") }
-        }
+            }
         let parties = Set(fields.compactMap { limits.boundBy[$0] ?? nil })
         // A device limit is the user's current Quality preference. Choosing a
         // different rung replaces that preference on the next decision.
@@ -353,21 +428,21 @@ extension SharedPlaybackPlan {
     }
 
     func qualityLabel(_ quality: PlaybackQuality) -> String {
-        guard let fit = decision.presentation.fit else { return quality.label }
+        let fit = decision.presentation.fit
         switch quality {
         case .auto:
-            let height = decision.presentation.limits?.reduced.contains("resolution") == true
-                ? decision.presentation.limits?.effective.maxHeight : decision.presentation.source?.height
+            guard rawQuality == .auto, let fit else { return quality.label }
+            let height = decision.outputHeight
             return [quality.label, height.map(SharedPlaybackLimits.height), SharedPlaybackLimits.rate(fit.deliveredKbps)]
                 .compactMap { $0 }.joined(separator: " · ")
         case .original:
             let height = decision.presentation.source?.height.map(SharedPlaybackLimits.height)
             let range = decision.presentation.source?.hdr == "dolby_vision" ? "Dolby Vision" : decision.presentation.source?.hdrFormat
-            let facts = [height, range, fit.originalKbps.map(SharedPlaybackLimits.rate)].compactMap { $0 }
+            let facts = [height, range, fit?.originalKbps.map(SharedPlaybackLimits.rate)].compactMap { $0 }
             return quality.label + (facts.isEmpty ? "" : " · " + facts.joined(separator: " "))
         default:
-            let rate = decision.presentation.ladder?.first(where: { $0.height == quality.rungHeight })?.totalKbps
-            return quality.label + (rate.map { " · " + SharedPlaybackLimits.rate(UInt32(clamping: $0)) } ?? "")
+            let rate = decision.rungRate(quality.rungHeight)
+            return quality.label + (rate.map { " · " + SharedPlaybackLimits.rate($0) } ?? "")
         }
     }
 }

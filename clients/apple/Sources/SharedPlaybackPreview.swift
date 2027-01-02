@@ -5,23 +5,33 @@ struct SharedPlaybackPreview: View {
     let start: SharedTitleStart
     let server: String
     @Binding var offerOriginal: Bool
+    let admission: (SharedTitleStart) -> RemoteNavigationCoordinator.Outcome?
+    let prepare: (SharedTitleStart) -> Void
     let play: (SharedTitleStart) -> Void
     @State private var result: SharedPlayVerdict?
     @State private var checked: String?
 
     private var key: String {
-        [start.reference.importId, start.reference.catalogueEpoch, start.reference.itemId, start.file?.id ?? "", model.playbackQuality.rawValue,
+        [start.reference.importId, start.reference.catalogueEpoch, start.reference.itemId, start.file?.id ?? "", (start.quality ?? model.playbackQuality).rawValue,
          String(describing: start.request), String(describing: model.hdrDisplayPeak)].joined(separator: "|")
     }
 
+    private var original: SharedTitleStart {
+        var selection = start
+        selection.quality = .original
+        return selection
+    }
+
+    private var available: Bool { checked == key && result?.canTryOriginal == true }
 
     var body: some View {
-        SharedVerdictCard(verdict: checked == key ? result : nil) {
-            guard checked == key, result?.canTryOriginal == true else { return }
-            var original = start
-            original.quality = .original
-            play(original)
-        }
+        SharedVerdictCard(verdict: checked == key ? result : nil, original: {
+            if available { play(original) }
+        }, admission: {
+            available ? admission(original) : .staleContext
+        }, prepare: {
+            if available { prepare(original) }
+        })
         .onChange(of: result) { _, value in offerOriginal = value?.canTryOriginal == true }
         .onDisappear { offerOriginal = false }
         .task(id: key) {
@@ -39,10 +49,11 @@ struct SharedPlaybackPreview: View {
                     throw APIError.badURL
                 }
                 try Task.checkCancellation()
+                let preference = start.quality ?? model.playbackQuality
                 let response = try await client.decision(context: context, selection: start.request,
-                                                         quality: model.playbackQuality, displayPeak: model.hdrDisplayPeak)
+                                                         quality: preference, displayPeak: model.hdrDisplayPeak)
                 try Task.checkCancellation()
-                result = .make(response.decision, server: server)
+                result = .make(response.decision, server: server, quality: preference)
             } catch {
                 guard !Task.isCancelled else { return }
                 let policy = SharedItems.shared.library(containing: start.reference)?.playbackLimits
@@ -56,6 +67,8 @@ struct SharedPlaybackPreview: View {
 struct SharedVerdictCard: View {
     let verdict: SharedPlayVerdict?
     let original: () -> Void
+    let admission: () -> RemoteNavigationCoordinator.Outcome?
+    let prepare: () -> Void
     private var tint: Color {
         if verdict?.refused == true { return StatusPalette.color(.danger) }
         if verdict?.canTryOriginal == true { return StatusPalette.color(.warn) }
@@ -71,32 +84,35 @@ struct SharedVerdictCard: View {
                     HStack { heading(verdict) }.fixedSize(horizontal: true, vertical: false)
                     VStack(alignment: .leading, spacing: 6) { heading(verdict) }
                 }
-                #if os(tvOS)
-                if let reason = verdict.reason { Text(reason).font(.callout) }
-                else if let route = verdict.route { Text(route).font(.callout) }
-                #else
                 if let route = verdict.route {
+                    #if os(tvOS)
+                    Text(route).font(.footnote.weight(.semibold))
+                    #else
                     PlayerChromeFlow(spacing: 5, lineSpacing: 4) {
-                        ForEach(Array((verdict.formatChips.isEmpty ? [route] : verdict.formatChips).enumerated()), id: \.offset) { _, part in
-                            Text(part).font(.caption.weight(.semibold))
-                                .padding(.vertical, 4).padding(.horizontal, 7)
-                                .background(Palette.onBg.opacity(0.07), in: RoundedRectangle(cornerRadius: 5))
+                        ForEach(Array(verdict.formatChips.enumerated()), id: \.offset) { index, part in
+                            chip(part, role: verdict.role(at: index))
                         }
                     }
+                    if verdict.formatChips.isEmpty { Text(route).font(.callout) }
+                    #endif
                 }
                 if let reason = verdict.reason { Text(reason).font(.callout) }
-                if let rate = verdict.rate { Text(rate).font(.caption).foregroundStyle(Palette.muted) }
-                #endif
+                if let rate = verdict.rate {
+                    if let comparison = verdict.comparison {
+                        meter(need: comparison.need, link: comparison.link)
+                    }
+                    Text(rate).font(.caption).foregroundStyle(Palette.muted)
+                }
                 if verdict.canTryOriginal {
                     #if os(tvOS)
                     Button("Play original", action: original)
                         .accessibilityIdentifier("shared:original")
-                        .remoteControl("shared:original", label: "Play original", activate: original)
+                        .remoteControl("shared:original", label: "Play original", admission: admission, activate: prepare)
                     #else
                     Button("Play the original anyway", action: original)
                         .accessibilityIdentifier("shared:original")
                         .buttonStyle(.bordered)
-                        .remoteControl("shared:original", label: "Play the original anyway", activate: original)
+                        .remoteControl("shared:original", label: "Play the original anyway", admission: admission, activate: prepare)
                     #endif
                     Text("The original may buffer.").font(.caption)
                 }
@@ -112,6 +128,40 @@ struct SharedVerdictCard: View {
         .overlay(alignment: .leading) { Capsule().fill(tint).frame(width: 4) }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("shared:playback-preview")
+    }
+
+    @ViewBuilder private func chip(_ label: String, role: SharedPlayVerdict.ChipRole) -> some View {
+        let color: Color = switch role {
+        case .resolution: .blue
+        case .dynamicRange: label == "Dolby Vision" ? .purple : .teal
+        case .bitrate: Palette.onBg
+        default: Palette.muted
+        }
+        if role == .arrow || role == .method {
+            Text(label).font(.caption.bold()).foregroundStyle(Palette.muted)
+        } else {
+            Text(label).font(.caption.weight(.semibold))
+                .strikethrough(role == .replaced)
+                .foregroundStyle(color)
+                .padding(.vertical, 4).padding(.horizontal, 7)
+                .background(color.opacity(0.11), in: RoundedRectangle(cornerRadius: 5))
+        }
+    }
+
+    private func meter(need: UInt32, link: UInt32) -> some View {
+        GeometryReader { geometry in
+            let scale = CGFloat(max(need, link)) * 1.2
+            let width = geometry.size.width
+            ZStack(alignment: .leading) {
+                Capsule().fill(Palette.onBg.opacity(0.13))
+                Capsule().fill(StatusPalette.color(need > link ? .warn : .ok))
+                    .frame(width: width * CGFloat(need) / scale)
+                Rectangle().fill(Palette.onBg).frame(width: 2)
+                    .offset(x: width * CGFloat(link) / scale)
+            }
+        }
+        .frame(height: 8)
+        .accessibilityHidden(true)
     }
 
     @ViewBuilder private func heading(_ answer: SharedPlayVerdict) -> some View {
