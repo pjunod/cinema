@@ -1,0 +1,359 @@
+#!/usr/bin/env python3
+"""Run the shared playback acceptance matrix on a booked, isolated Linux pair.
+
+By default print the plan without touching the network. See
+docs/playback-control/SHARED-LINK-MATRIX.md for the lab topology and verdicts.
+"""
+import argparse
+from contextlib import ExitStack, contextmanager
+import itertools
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+import time
+from urllib.parse import urlparse
+
+
+TITLES = ("dv80", "hdr50", "sdr9")
+RATES = (20, 50, 100)
+CASES = tuple(itertools.product(TITLES, RATES))
+HANDLE = "9a:"
+OUTAGE = 20
+STEADY = 600
+
+
+def namespace_command(ns, *args):
+    return subprocess.check_output(
+        ["sudo", "-n", "ip", "netns", "exec", ns, *args], text=True, timeout=10
+    )
+
+
+def inspect_pair(ends):
+    # Restrict tc to the two disposable veth peers. Never replace an operator's
+    # queue, touch the host namespace, or shape the client/control interface.
+    seen = {os.stat("/proc/self/ns/net").st_ino}
+    links = []
+    for ns, dev in ends:
+        if not all(re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", s) for s in (ns, dev)):
+            raise ValueError("invalid namespace or device")
+        inode = os.stat("/var/run/netns/" + ns).st_ino
+        if inode in seen:
+            raise ValueError("expected two separate lab namespaces")
+        seen.add(inode)
+        link, = json.loads(namespace_command(ns, "ip", "-j", "-d", "link", "show", "dev", dev))
+        if link.get("linkinfo", {}).get("info_kind") != "veth" or link["qdisc"] != "noqueue":
+            raise ValueError("a disposable veth with the default noqueue is required")
+        links.append(link)
+    a, b = links
+    if a["ifindex"] != b["link_index"] or b["ifindex"] != a["link_index"]:
+        raise ValueError("Source and Receiver interfaces must be veth peers")
+
+
+def tc(end, *args):
+    ns, dev = end
+    return namespace_command(ns, "tc", "qdisc", args[0], "dev", dev, "root", "handle", HANDLE, *args[1:])
+
+
+def counters(end):
+    ns, dev = end
+    queues = json.loads(namespace_command(ns, "tc", "-s", "-j", "qdisc", "show", "dev", dev))
+    owned, = [q for q in queues if q["handle"] == HANDLE and q["kind"] == "netem"]
+    return {key: owned[key] for key in ("bytes", "packets", "drops")}
+
+
+def profile(rate, loss=1):
+    return ("netem", "limit", "4096", "delay", "80ms", "loss", f"{loss}%", "rate", f"{rate}mbit")
+
+
+@contextmanager
+def shaped(ends, rate):
+    inspect_pair(ends)
+    with ExitStack() as stack:
+        for end in ends:
+            tc(end, "add", *profile(rate))
+            stack.callback(tc, end, "del")
+        yield
+
+
+def interrupt(ends, rate):
+    # The surrounding context removes both queues on any change/sleep error.
+    for end in ends:
+        tc(end, "change", *profile(rate, 100))
+    started = time.monotonic()
+    time.sleep(OUTAGE)
+    for end in ends:
+        tc(end, "change", *profile(rate))
+    return time.monotonic() - started
+
+
+# Read the global timeline across seeks/successors. Only count an actual
+# presented video frame. A moving currentTime behind a spinner cannot pass.
+INSTALL = """() => {
+    const probe = window.linkProbe = { frames: 0, last: 0, gap: 0, decoded: 0, prior: 0 };
+    const frame = now => {
+        const video = document.getElementById("video");
+        if (video !== probe.video) return;
+        if (probe.last) probe.gap = Math.max(probe.gap, now - probe.last);
+        probe.last = now;
+        // Chromium reports compressed bytes consumed by the decoder. Preserve
+        // the cumulative meter across reopens, seeks and prepared successors.
+        const count = video.webkitVideoDecodedByteCount;
+        if (Number.isFinite(count)) {
+            probe.decoded += count >= probe.prior ? count - probe.prior : count;
+            probe.prior = count;
+        }
+        probe.frames++;
+        video.requestVideoFrameCallback(frame);
+    };
+    const follow = () => {
+        const video = document.getElementById("video");
+        if (video && video !== probe.video) {
+            probe.video = video;
+            probe.prior = 0;
+            video.requestVideoFrameCallback(frame);
+        }
+        requestAnimationFrame(follow);
+    };
+    follow();
+}"""
+SNAPSHOT = """() => {
+    const v = document.getElementById("video");
+    let buffered = 0;
+    for (let i = 0; i < v.buffered.length; i++) {
+        if (v.buffered.start(i) <= v.currentTime && v.currentTime < v.buffered.end(i)) {
+            buffered = v.buffered.end(i) - v.currentTime;
+        }
+    }
+    return { buffered, frames: linkProbe.frames, decoded: linkProbe.decoded, gap: linkProbe.gap, age: performance.now()-linkProbe.last,
+             position: pbPosSec(), duration: pbTotalSec(),
+             height: v.videoHeight, fatal: !!v.error || v.ended || !PLAYER,
+             method: PLAYER?.method || null };
+}"""
+
+
+BEGIN_PLAY = """() => {
+    const opening = (""" + SNAPSHOT + """)();
+    linkProbe.gap = 0;
+    linkProbe.last = performance.now();
+    return opening;
+}"""
+
+
+def observe(page, seconds, predicate):
+    start = time.monotonic()
+    while time.monotonic() - start < seconds:
+        sample = page.evaluate(SNAPSHOT)
+        elapsed = time.monotonic() - start
+        if predicate(sample, elapsed):
+            return sample, round(elapsed, 3)
+        page.wait_for_timeout(200)
+    raise TimeoutError("playback condition missed")
+
+
+def media_evidence(row, stage, source_bytes, decoded_bytes, seconds):
+    # Use the delivered stream, not the title bitrate: the Receiver may have
+    # selected a smaller rendition. Demand enough traffic to rule out a cached
+    # movie plus a peer heartbeat. Allow for bursts across the sample edges.
+    minimum = max(64 * 1024, (decoded_bytes + 1) // 2)
+    row[stage + "_source_bytes"] = source_bytes
+    row[stage + "_decoded_bytes"] = decoded_bytes
+    row[stage + "_min_bytes"] = minimum
+    if seconds > 0:
+        row[stage + "_video_kbps"] = round(decoded_bytes * 8 / seconds / 1000)
+    return decoded_bytes > 0 and source_bytes >= minimum
+
+
+def still_buffered(restored, final):
+    """Only a healthy picture with a live media reserve can mask restoration."""
+    return (
+        not final["fatal"] and final["age"] <= 1000 and final["buffered"] >= 2
+        and final["frames"] > restored["frames"]
+        and 18 <= final["position"] - restored["position"] <= 22
+    )
+
+
+def exercise(page, title, ends, rate, row):
+    row["stage"] = "cold"
+    page.evaluate(INSTALL)
+    page.evaluate("""title => {
+        void sharedCatalogueLaunch(title.reference, title.file_id, () => true, true);
+    }""", title)
+    first, row["first_s"] = observe(page, 20, lambda s, _: s["frames"] >= 1 and not s["fatal"])
+    row["initial_height"] = first["height"]
+    row["method"] = first["method"]
+    row["cold_source_bytes"] = counters(ends[0])["bytes"]
+    row["stage"] = "play"
+    if first["duration"] < 900 or first["position"] > 4:
+        raise ValueError("need a fresh start and at least 900 s of media")
+
+    # Exclude late startup frames from the steady-play maximum. Re-sample
+    # the timeline at the boundary because counters can take time to read.
+    first = page.evaluate(BEGIN_PLAY)
+    row["cold_gap_ms"] = round(first["gap"])
+
+    def uninterrupted(sample, elapsed):
+        progress = sample["position"] - first["position"]
+        row.update(played_s=round(progress, 3), max_gap_ms=round(sample["gap"]))
+        if sample["fatal"] or max(sample["gap"], sample["age"]) > 1000 or abs(progress - elapsed) > 2:
+            raise ValueError("ten-minute playback interrupted")
+        return elapsed >= STEADY and progress >= STEADY
+
+    last, _ = observe(page, STEADY + 5, uninterrupted)
+    played_bytes = counters(ends[0])["bytes"] - row["cold_source_bytes"]
+    if not media_evidence(row, "play", played_bytes, last["decoded"] - first["decoded"], row["played_s"]):
+        row.update(result="invalid", reason="insufficient Source traffic for steady playback")
+        return
+    row["stage"] = "seek"
+    target = round(last["duration"] * 0.85)
+    row["seek_target_s"] = target
+    page.evaluate("target => { void seekTo(target); }", target)
+    landed, row["seek_s"] = observe(
+        page, 20, lambda s, _: s["frames"] > last["frames"] and abs(s["position"] - target) <= 2
+        and not s["fatal"]
+    )
+    seek_bytes = counters(ends[0])["bytes"]
+    row["seek_source_bytes"] = seek_bytes - row["cold_source_bytes"] - played_bytes
+    row["stage"] = "quality"
+    cap = page.evaluate("""height => qualityOptions().map(([v])=>v)
+        .find(v=>/^\\d+$/.test(v) && +v < height)""", landed["height"])
+    if not cap:
+        raise ValueError("no lower quality offered")
+    row["cap"] = int(cap)
+    page.evaluate("q => setQuality(q)", cap)
+    switched, row["quality_s"] = observe(
+        page, 20, lambda s, t: s["frames"] > landed["frames"] and 0 < s["height"] <= int(cap)
+        and abs(s["position"] - landed["position"] - t) <= 2 and not s["fatal"]
+    )
+    row["stage"] = "outage"
+    row["switched_height"] = switched["height"]
+    before = [counters(end) for end in ends]
+    row["quality_source_bytes"] = before[0]["bytes"] - seek_bytes
+    page.evaluate("""() => { linkProbe.owner = PLAYER.sessionId || PLAYER.sharedDirect?.session_id; }""")
+    row["outage_s"] = round(interrupt(ends, rate), 3)
+    after = [counters(end) for end in ends]
+    row["outage_source_bytes"] = after[0]["bytes"] - before[0]["bytes"]
+    row["outage_drops"] = sum(b["drops"] - a["drops"] for a, b in zip(before, after))
+    if row["outage_drops"] <= 0:
+        row.update(result="invalid", reason="outage missed all peer activity")
+        return
+    restored = page.evaluate(SNAPSHOT)
+
+    def recovered(sample, _):
+        if sample["fatal"]:
+            raise ValueError("terminal playback after outage")
+        progress = sample["position"] - restored["position"]
+        if sample["frames"] <= restored["frames"] or progress < 2:
+            return False
+        return media_evidence(
+            row, "recovery", counters(ends[0])["bytes"] - after[0]["bytes"],
+            sample["decoded"] - restored["decoded"], progress,
+        )
+
+    identity = """() => !!linkProbe.owner &&
+        linkProbe.owner === (PLAYER.sessionId || PLAYER.sharedDirect?.session_id)"""
+    try:
+        resumed, row["recovery_s"] = observe(page, 20, recovered)
+    except TimeoutError:
+        final = page.evaluate(SNAPSHOT)
+        row["recovery_s"] = 20
+        row["restore_buffer_s"] = round(final["buffered"], 3)
+        if "recovery_min_bytes" in row and page.evaluate(identity) and still_buffered(restored, final):
+            row.update(result="invalid", reason="uninterrupted buffered playback hid restoration")
+            return
+        # Decoder progress early in the window can be the last buffered bytes
+        # of a terminated session. Preserve that failure for diagnosis.
+        raise
+    if not page.evaluate(identity):
+        raise ValueError("session changed during outage")
+    row["advance_s"] = round(resumed["position"] - switched["position"], 3)
+    if not 2 <= row["advance_s"] <= row["outage_s"] + row["recovery_s"] + 2:
+        raise ValueError("playhead discontinuity")
+
+
+def run_cell(browser, config, token, title, rate, row):
+    ends = (config["source"], config["receiver"])
+    with shaped(ends, rate):
+        context = browser.new_context()
+        try:
+            page = context.new_page()
+            page.set_default_timeout(40_000)
+            origin = config["origin"]
+            page.goto(origin, wait_until="domcontentloaded")
+            if page.evaluate("location.origin") != origin:
+                raise ValueError("unexpected Receiver origin")
+            page.evaluate("t => localStorage.setItem('plurx_token',t)", token)
+            page.reload(wait_until="load")
+            page.wait_for_function("() => typeof sharedCatalogueLaunch === 'function' && !!TOKEN && !!ME")
+            try:
+                exercise(page, config["titles"][title], ends, rate, row)
+            except Exception as error:
+                # Never put URLs, tokens, catalogue IDs or page exceptions into receipts.
+                row.update(result="fail", reason=type(error).__name__, finding="new:needs-triage")
+            finally:
+                page.evaluate("() => closePlayer()")
+            row["wire"] = [counters(end) for end in ends]
+            if any(direction["bytes"] == 0 for direction in row["wire"]):
+                row.update(result="invalid", reason="no peer traffic")
+            elif "result" not in row:
+                row["result"] = "pass"
+        finally:
+            context.close()
+
+
+def run(args):
+    from playwright.sync_api import sync_playwright
+
+    config = json.loads(args.lab.read_text())
+    token = os.environ.pop("PLURX_MATRIX_VIEWER_TOKEN")
+    url = urlparse(config["origin"])
+    if url.scheme != "https" and not (url.scheme == "http" and url.hostname in ("127.0.0.1", "localhost", "::1")):
+        raise ValueError("use trusted HTTPS or a local Receiver tunnel")
+    if not token or url.username or url.password or set(config["titles"]) != set(TITLES):
+        raise ValueError("check viewer and lab configuration")
+    for title in config["titles"].values():
+        reference = title["reference"]
+        if not all(reference.get(k) for k in ("import_id", "server_id", "catalogue_epoch", "library_id", "item_id")) or not title["file_id"]:
+            raise ValueError("incomplete lab title")
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    signal.signal(signal.SIGHUP, lambda *_: sys.exit(129))
+    failed = False
+    if os.geteuid() == 0:
+        raise ValueError("run the viewer as the booked lab user")
+    with args.output.open("x") as receipt, sync_playwright() as pw:
+        browser = pw.chromium.launch(chromium_sandbox=True, args=["--autoplay-policy=no-user-gesture-required", "--mute-audio"])
+        for title, rate in CASES:
+            row = dict(head=args.head, title=title, mbps=rate, delay_ms=80, loss_percent=1,
+                       client=browser.version, at=int(time.time()), stage="setup")
+            try:
+                run_cell(browser, config, token, title, rate, row)
+            except Exception as error:
+                row.update(result="invalid", reason=type(error).__name__)
+                raise
+            finally:
+                print(json.dumps(row, sort_keys=True), file=receipt, flush=True)
+            failed |= row["result"] != "pass"
+            print(title, rate, row["result"], row["stage"], flush=True)
+    return int(failed)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--lab", type=Path, help="private approved lab descriptor")
+    parser.add_argument("--head", help="deployed full effort SHA")
+    parser.add_argument("--output", type=Path, help="new receipt JSONL")
+    args = parser.parse_args()
+    if not any(vars(args).values()):
+        for title, rate in CASES:
+            print(title, rate, "Mb/s 80ms 1% cold play-600s seek quality outage-20s")
+        return 0
+    if not args.lab or not args.output or not re.fullmatch("[0-9a-f]{40}", args.head or ""):
+        parser.error("running needs --lab, --head and --output")
+    return run(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

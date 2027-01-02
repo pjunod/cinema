@@ -13,6 +13,7 @@ list.
 
 | File | Answers | |
 |---|---|---|
+| [Shared link matrix](SHARED-LINK-MATRIX.md) | How to shape the hop between two servers and replay nine real-title cases before and after a playback change. | open |
 | [Shared-start qualification](SHARED-START-QUALIFICATION.md) | How to rehearse real shared titles and read the candidate and baseline results. | open |
 | [STATUS-HISTORY.md](STATUS-HISTORY.md) | Status history: the `STATUS.md` sections for this folder's efforts, moved verbatim on 2026-09-24 and dated by when each was first recorded; `STATUS.md` keeps a one-line row per section pointing here. | done |
 | [REPLACEMENT-GATE-SUPERSESSION-RCA.md](REPLACEMENT-GATE-SUPERSESSION-RCA.md) | Why an abandoned replacement held its player key forever, the lab6 evidence, and the supersedable gate that fixes it. | built |

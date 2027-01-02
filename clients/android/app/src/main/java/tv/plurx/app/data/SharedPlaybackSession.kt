@@ -211,13 +211,14 @@ internal sealed interface SharedControlOutcome {
  * an uncertain or deferred exchange is resent byte for byte. Unless [prepared],
  * the client declares no actions and B may answer only `none`. A prepared
  * channel declares both successor names and may be offered a `prepare`, and
- * its acknowledgements ride on this, the predecessor's, channel. The caller
- * applies a renderer change only after [SharedControlOutcome.Accepted].
+ * its acknowledgements ride on this, the predecessor's, channel. Local transport is already
+ * applied. A successor still requires a confirmed commit.
  */
 internal class SharedControlChannel(
     private val client: SharedDecisionClient, val playback: SharedStartedPlayback,
     private val clientInstanceId: String, private val capabilities: DynamicCapabilities,
     private val prepared: Boolean = false,
+    private val onAnswer: (SharedDeliveryAnswer) -> Unit = {},
 ) {
     private val mutex = Mutex()
     private val bootstrap = requireNotNull(playback.start.response.control)
@@ -276,16 +277,24 @@ internal class SharedControlChannel(
                 if (++uncertain > 1) return SharedControlOutcome.Unavailable(null, null)
                 continue
             }
-            val fields = runCatching { Json.parseToJsonElement(reply.text).jsonObject }.getOrNull()
-            val code = fields?.get("code")?.jsonPrimitive?.takeIf { it.isString }?.content
+            val answer = if (reply.status == 200) SharedDeliveryAnswer(200, null)
+                else SharedDeliveryAnswer.decode(reply.status, reply.text.toByteArray())
+            onAnswer(answer)
+            val code = answer.code
+            if (answer.terminal) return SharedControlOutcome.Ended(code)
             when (reply.status) {
                 200 -> return accepted(reply.text, sent)
                 409, 422 -> return SharedControlOutcome.Refused(reply.status, code)
-                410 -> return SharedControlOutcome.Ended(code)
+                410 -> return if (answer.persistence == null) SharedControlOutcome.Ended(code)
+                    else SharedControlOutcome.Unavailable(reply.status, code)
                 425, 429, 503 -> {
                     if (++deferred > 2) return SharedControlOutcome.Unavailable(reply.status, code)
-                    val after = fields?.get("retry_after_ms")?.jsonPrimitive?.takeIf { !it.isString }?.longOrNull ?: 500L
-                    delay(after.coerceIn(250L, 5_000L))
+                    val after = answer.retryAfterMs ?: 500L
+                    // A long deferral belongs to the next cadence sample. Never
+                    // park the controller behind a remote retry interval.
+                    if (answer.reconnecting && after >= bootstrap.nextExchangeMs)
+                        return SharedControlOutcome.Unavailable(reply.status, code)
+                    delay(if (answer.reconnecting) after else after.coerceIn(250L, 5_000L))
                 }
                 else -> return SharedControlOutcome.Unavailable(reply.status, code)
             }

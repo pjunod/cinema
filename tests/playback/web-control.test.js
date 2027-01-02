@@ -40,12 +40,17 @@ const FILE_CONTEXT_SOURCE=fs.readFileSync(path.join(__dirname,
   "../../crates/plurxd/src/web/core/file-context.js"),"utf8");
 const PLAYBACK_FRAME_SOURCE=fs.readFileSync(path.join(__dirname,
   "../../crates/plurxd/src/web/player/video-frames.js"),"utf8");
+const sharedHls=["sharedPlaybackActive","sharedHlsLoadPolicies","setSharedMediaBudget",
+  "sharedMediaReply","sharedReconnectDelay","showSharedRecovery","sharedSourceLabel","finishSharedOutage","endSharedPlayback"];
 function PlaybackContextFunction(...args){
-  args[args.length-1]=FILE_CONTEXT_SOURCE+"\n"+PLAYBACK_FRAME_SOURCE+"\n"+args[args.length-1];
+  args[args.length-1]=[FILE_CONTEXT_SOURCE,PLAYBACK_FRAME_SOURCE,
+    "const SHARED_RECOVERY_MS=60000,SHARED_FIRST_BYTE_MS=40000;",
+    SHARED_HLS_FIXTURE,args[args.length-1]].join("\n");
   return new Function(...args);
 }
 const DECLARATIONS = ["\nfunction ", "\nasync function "];
 const TERMINATORS = DECLARATIONS.concat(["\nconst ", "\nlet ", "\nwindow.", "\ndocument.", "\nsetInterval("]);
+const SHARED_HLS_FIXTURE=sharedHls.map(shippedSource).join("\n");
 function shippedSource(name) {
   const start = DECLARATIONS.map((kind) => SHIPPED_UI.indexOf(`${kind}${name}(`))
     .find((at) => at !== -1);
@@ -2535,8 +2540,12 @@ async function main() {
     "a Shared reporter declares the Local promise and B's successor beside it",
   );
   sharedDeclaring.stop();
+  const shared=new PlaybackContextFunction("return sharedPlaybackActive;")();
+  assert.equal(shared({fileContext:{source_ref:{kind:"shared"}}}),true);
+  assert.equal(shared({fileContext:{source_ref:{kind:"local"}}}),false);
+  assert.equal(shared({fileId:7}),false);
   assert.match(shippedSource("startPlaybackControl"),
-    /const shared=!!\(p\.fileContext&&p\.fileContext\.source_ref&&p\.fileContext\.source_ref\.kind!=="local"\);[\s\S]*sharedSuccessor:shared/,
+    /const shared=sharedPlaybackActive\(p\);[\s\S]*sharedSuccessor:shared/,
     "the page's reporter declares it exactly for a Shared session");
 
   // ---- the prepared replacement action ------------------------------------

@@ -202,6 +202,7 @@ internal fun EncorePlayerChrome(
     aboutOpen: Boolean = false,
     /** The About handle and its shelf, under the controls. */
     about: (@Composable () -> Unit)? = null,
+    bounds: EncoreTransportBounds? = null,
     options: @Composable RowScope.() -> Unit,
 ) = OverPicture {
     val scrim = MaterialTheme.colorScheme.scrim
@@ -209,7 +210,10 @@ internal fun EncorePlayerChrome(
     Box(Modifier.fillMaxSize()) {
         Box(Modifier.fillMaxWidth().height(170.dp).background(Brush.verticalGradient(listOf(scrim.copy(alpha = 0.82f), Color.Transparent))))
         Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(shade).background(Brush.verticalGradient(0f to Color.Transparent, 0.6f to scrim.copy(alpha = 0.7f), 1f to scrim.copy(alpha = 0.92f))))
-        EncorePlayerTitle(title, subtitle, releaseDate, durationMs, facts, method, reasons, enhancement, from, Modifier.padding(horizontal = EncoreTvEdge).padding(top = EncoreTvBottom))
+        val density = LocalDensity.current
+        EncorePlayerTitle(title, subtitle, releaseDate, durationMs, facts, method, reasons, enhancement, from,
+            Modifier.onGloballyPositioned { bounds?.headingHeight = with(density) { it.size.height.toDp() } }
+                .padding(horizontal = EncoreTvEdge).padding(top = EncoreTvBottom))
         Column(Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(horizontal = EncoreTvEdge).padding(bottom = EncoreTvBottom + 3.dp)) {
             // The skip offer's own row, and its place when it is made with the controls hidden (see Controls).
             val density = LocalDensity.current
@@ -511,7 +515,7 @@ private class SharedFilmClock(resumeMs: Long, private val knownMs: Long) {
 }
 
 /** The title as the player's heading names it, with its show, when a page has met them. */
-private fun sharedPlayerItem(reference: SharedPlaybackReference?): Item? {
+internal fun sharedPlayerItem(reference: SharedPlaybackReference?): Item? {
     val item = reference?.let { SharedItems.card(SharedItems.id(it)) } ?: return null
     val season = item.parent_id?.let(SharedItems::card)
     val show = item.show_title ?: listOfNotNull(season, season?.parent_id?.let(SharedItems::card)).firstOrNull { it.kind == "show" }?.title
@@ -611,6 +615,10 @@ internal fun EncoreSharedPlayer(controller: SharedPlayerController, plan: Shared
     val failure by owner.failure.collectAsStateWithLifecycle()
     val status by owner.statusSummary.collectAsStateWithLifecycle()
     val selection by owner.selection.collectAsStateWithLifecycle()
+    val reconnecting by owner.reconnecting.collectAsStateWithLifecycle()
+    val exhausted by owner.exhausted.collectAsStateWithLifecycle()
+    val retiredWhilePlaying by owner.retiredWhilePlaying.collectAsStateWithLifecycle()
+    val revoked by owner.revoked.collectAsStateWithLifecycle()
     val direct by owner.direct.collectAsStateWithLifecycle()
     val reading by owner.captionReadBinding.collectAsStateWithLifecycle()
     val playing by controller.playing.collectAsStateWithLifecycle()
@@ -640,7 +648,8 @@ internal fun EncoreSharedPlayer(controller: SharedPlayerController, plan: Shared
         onDispose { surface.removeListener(listener) }
     }
     var retrying by remember { mutableStateOf(false) }
-    val dropped = !retrying && !ended && failure != null && (fault != null || !shown && !starting && owner.currentSession == null)
+    val needsFreshStart = exhausted || retiredWhilePlaying || revoked
+    val dropped = !retrying && !ended && failure != null && (needsFreshStart || fault != null || !shown && !starting && owner.currentSession == null)
     val opening = !dropped && !ended && (retrying || !shown)
     // Nothing to control: the start, or what went wrong, stands in the controls' place.
     val covered = dropped || opening
@@ -696,12 +705,12 @@ internal fun EncoreSharedPlayer(controller: SharedPlayerController, plan: Shared
         remoteClient?.physicalInput()
         poke(); focusOn(PlayerControlId.PlayPause)
         retried = true
-        if (owner.currentSession != null && direct && !resumed) {
+        if (owner.currentSession != null && direct && !resumed && !needsFreshStart) {
             // What went wrong is over; left standing it would read as a change refused.
             resumed = true; owner.failure.value = null; surface.prepare(); return
         }
         retrying = true
-        val asked = if (owner.currentSession != null) owner.launch { rangeEnded() } else {
+        val asked = if (owner.currentSession != null) owner.launch { this.retry() } else {
             // Nothing ever started: the same ask again, as a new request.
             owner.begin(sharedPlaybackPlan(plan.subject, SharedDecisionClient.Result(plan.decision, plan.caps), plan.selection, plan.request.playback_id, UUID.randomUUID().toString(), plan.direct))
         }
@@ -821,7 +830,8 @@ internal fun EncoreSharedPlayer(controller: SharedPlayerController, plan: Shared
                 PlaybackQuality.Q2160 -> "4K"
                 else -> version.label
             }
-            val words = if (dropped) sharedStopWords(serverName, fault?.errorCode, shown, clock.positionMs, stillFailing = retried)
+            val words = if (dropped && needsFreshStart) sharedStoppedMessage(serverName, revoked) to ""
+                else if (dropped) sharedStopWords(serverName, fault?.errorCode, shown, clock.positionMs, stillFailing = retried)
                 else "Starting on $serverName" to sharedStartWords(serverName, named, attached = !retrying && !starting && owner.currentSession != null, direct = plan.direct)
             SharedPlayerCover(
                 art = item?.wideArt, words = words.takeIf { dropped || slow || retrying }, stopped = dropped, onRetry = ::retry, onLeave = ::leave,
@@ -856,6 +866,8 @@ internal fun EncoreSharedPlayer(controller: SharedPlayerController, plan: Shared
             onSettings = { panel = PlayerControlId.Settings }, onInfo = null, onPip = null,
             about = PlayerAbout(aboutOpen, { aboutOpen = it }, onStartOver = { seekTo(0L) }, onTouched = ::poke, onHeld = { aboutHeld = it }),
         )
+        if (reconnecting) SharedReconnectBanner(serverName, Modifier.align(Alignment.TopCenter)
+            .padding(top = if (controlsShown) transportBounds.headingHeight else 0.dp))
         // Something asked for was refused; what was playing still is.
         failure?.let { refused ->
             LaunchedEffect(refused) { delay(SHARED_NOTICE_MS); owner.failure.compareAndSet(refused, null) }

@@ -1,6 +1,7 @@
 package tv.plurx.app.player
 
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.flow.first
 import kotlinx.serialization.json.*
 import org.junit.Assert.*
 import org.junit.Test
@@ -123,7 +124,7 @@ class SharedPlaybackOwnerTest {
         var admitted = true
         f.control = { _, body -> admitted = false; 200 to f.accepted(body) }
         assertEquals(tv.plurx.app.remote.RemoteOutcome.Unavailable, owner.setPlayingRemote(false) { admitted })
-        assertTrue(renderer.active)
+        assertFalse(renderer.active)
         val cleanup = owner.beginStop()
         assertFalse(renderer.active)
         assertFalse(cleanup.isCompleted)
@@ -175,7 +176,154 @@ class SharedPlaybackOwnerTest {
         assertTrue(evidence.presented)
     }
 
-    @Test fun seekPauseAndPlayReachTheRendererOnlyAfterBAccepts(): Unit = runBlocking {
+    @Test fun pauseDuringBlockedReportPreservesTheNewerIntent(): Unit = runBlocking {
+        val f = SharedFixture("215"); f.login()
+        val renderer = Renderer(f.log)
+        val owner = SharedPlaybackOwner(this, { SharedDecisionClient.forTest(f.transport()) }, renderer)
+        val release = java.util.concurrent.CountDownLatch(1)
+        try {
+            owner.start(f.plan(f.context()))
+            f.control = { _, body -> release.await(5, java.util.concurrent.TimeUnit.SECONDS); 200 to f.accepted(body) }
+            val beat = owner.launch { tickNow(false) }
+            kotlinx.coroutines.withTimeout(2_000) { while (f.controls == 0) kotlinx.coroutines.yield() }
+            val pause = owner.launch { setPlaying(false) }
+            kotlinx.coroutines.yield()
+            assertFalse(renderer.active)
+            release.countDown()
+            beat.join(); pause.join()
+            assertFalse(renderer.active)
+            assertEquals("hold", f.body("control ${f.session(1)}", 1)["demand"]!!.jsonPrimitive.content)
+        } finally { release.countDown(); owner.stop() }
+    }
+
+    @Test fun reconnectingPlaysBufferUntilTheSameExchangeSucceeds(): Unit = runBlocking {
+        val f = SharedFixture("216"); f.login()
+        val renderer = Renderer(f.log)
+        val owner = SharedPlaybackOwner(this, { SharedDecisionClient.forTest(f.transport()) }, renderer)
+        try {
+            owner.start(f.plan(f.context()))
+            f.control = { n, body ->
+                if (n == 1) 503 to """{"code":"sharing_source_reconnecting","retry_after_ms":100}"""
+                else 200 to f.accepted(body)
+            }
+            val tick = owner.launch { tickNow(false) }
+            kotlinx.coroutines.withTimeout(2_000) { owner.reconnecting.first { it } }
+            assertTrue(renderer.active)
+            assertNull(owner.failure.value)
+            tick.join()
+            assertFalse(owner.reconnecting.value)
+            assertEquals(2, f.controls)
+            assertEquals(1, f.bodies.filter { it.first.startsWith("control") }.map { it.second }.distinct().size)
+            assertEquals(1, f.starts)
+        } finally { owner.stop() }
+    }
+
+    @Test fun confirmedEndImmediatelyStopsBufferedPlaybackAndForbidsAutomaticReopen(): Unit = runBlocking {
+        val f = SharedFixture("218"); f.login()
+        val renderer = Renderer(f.log)
+        val owner = SharedPlaybackOwner(this, { SharedDecisionClient.forTest(f.transport()) }, renderer)
+        try {
+            owner.start(f.plan(f.context()))
+            f.control = { _, _ -> 404 to """{"code":"title_removed","persistence":"terminal"}""" }
+            owner.tickNow(false)
+            assertFalse(renderer.active)
+            assertTrue(owner.revoked.value)
+            owner.setPlaying(true)
+            owner.seek(20_000)
+            assertNull(owner.rendererFailed(502, "late failure"))
+            assertFalse(renderer.active)
+            assertEquals(1, f.starts)
+        } finally { owner.stop() }
+    }
+
+    @Test fun retiredMediaWaitsForViewerAuthorization(): Unit = runBlocking {
+        val f = SharedFixture("220"); f.login()
+        val renderer = Renderer(f.log)
+        val owner = SharedPlaybackOwner(this, { SharedDecisionClient.forTest(f.transport()) }, renderer)
+        try {
+            owner.start(f.plan(f.context()))
+            owner.mediaAnswer(tv.plurx.app.data.SharedDeliveryAnswer(410, "session_ended"))
+            assertFalse(renderer.active)
+            assertFalse(owner.revoked.value)
+            assertTrue(owner.retiredWhilePlaying.value)
+            assertNotNull(owner.failure.value)
+            assertNull(owner.rendererFailed(410, "late error"))
+            owner.tickNow(true)
+            assertEquals(1, f.starts)
+            owner.setPlaying(true)
+            assertEquals(2, f.starts)
+            assertTrue(renderer.active)
+            assertFalse(owner.retiredWhilePlaying.value)
+            assertNull(owner.failure.value)
+        } finally { owner.stop() }
+    }
+
+    @Test fun deniedRecoveryStartStopsImmediatelyWithoutSpendingAnotherAttempt(): Unit = runBlocking {
+        for (status in listOf(401, 403, 404)) {
+            val f = SharedFixture("219"); f.login()
+            val renderer = Renderer(f.log)
+            val owner = SharedPlaybackOwner(this, { SharedDecisionClient.forTest(f.transport()) }, renderer)
+            try {
+                owner.start(f.plan(f.context()))
+                f.startStatus = { status }
+                f.startReply = { _, _ -> """{"code":"title_removed","persistence":"terminal"}""" }
+                owner.rendererFailed(502, "fragment")!!.join()
+                assertTrue(owner.revoked.value)
+                assertFalse(renderer.active)
+                assertFalse(owner.reconnecting.value)
+                assertNull(owner.rendererFailed(502, "late failure"))
+                assertEquals(2, f.starts)
+            } finally { owner.stop() }
+        }
+    }
+
+    @Test fun repeatedFragmentFailureExhaustsTheLocalBudget(): Unit = runBlocking {
+        val f = SharedFixture("217"); f.login()
+        val renderer = Renderer(f.log)
+        val owner = SharedPlaybackOwner(this, { SharedDecisionClient.forTest(f.transport()) }, renderer)
+        try {
+            owner.start(f.plan(f.context()))
+            repeat(4) { owner.rendererFailed(502, "fragment")?.join() }
+            assertEquals(4, f.starts)
+            assertTrue(owner.exhausted.value)
+            assertFalse(renderer.active)
+            owner.retry()
+            assertTrue(renderer.active)
+            assertFalse(owner.exhausted.value)
+        } finally { owner.stop() }
+    }
+
+    @Test fun fifteenSecondSupplyStallUsesLocalReopenBudget(): Unit = runBlocking {
+        val f = SharedFixture("214"); f.login()
+        val renderer = Renderer(f.log)
+        var now = 0L
+        val owner = SharedPlaybackOwner(this, { SharedDecisionClient.forTest(f.transport()) }, renderer, clock = { now })
+        try {
+            owner.start(f.plan(f.context()))
+            owner.tickNow(false)
+            now += 15_000
+            owner.tickNow(false)
+            assertEquals(2, f.starts)
+            assertEquals(12_500L, renderer.position)
+            assertTrue(renderer.active)
+        } finally { owner.stop() }
+    }
+
+    @Test fun failedFragmentRecoversAtPlayhead(): Unit = runBlocking {
+        val f = SharedFixture("204"); f.login()
+        val renderer = Renderer(f.log)
+        val owner = SharedPlaybackOwner(this, { SharedDecisionClient.forTest(f.transport()) }, renderer)
+        try {
+            owner.start(f.plan(f.context()))
+            renderer.position = 42_000
+            owner.rendererFailed(502, "fragment")?.join()
+            assertEquals(2, f.starts)
+            assertNull(owner.failure.value)
+            assertEquals(42_000L, renderer.position)
+        } finally { owner.stop() }
+    }
+
+    @Test fun seekPauseAndPlayActBeforeReporting(): Unit = runBlocking {
         val f = SharedFixture("201"); f.login()
         val renderer = Renderer(f.log)
         val owner = SharedPlaybackOwner(this, { SharedDecisionClient.forTest(f.transport()) }, renderer)
@@ -183,34 +331,35 @@ class SharedPlaybackOwnerTest {
         assertEquals(listOf("start", "attach hls https://b.test/api/v1/hls/${f.session(1)}/master.m3u8 @12500"), f.log)
         val control = "control ${f.session(1)}"
 
-        f.control = { _, body -> assertFalse(f.log.contains("seek 30000")); 200 to f.accepted(body) }
+        f.control = { _, body -> assertTrue(f.log.contains("seek 30000")); 200 to f.accepted(body) }
         owner.seek(30_000)
-        assertEquals(listOf(control, "seek 30000"), f.log.drop(2))
+        assertEquals(listOf("seek 30000", control), f.log.drop(2))
         val seek = f.body(control)
         assertEquals("seeking", seek.getValue("render_state").jsonPrimitive.content); assertEquals(30_000L, seek.getValue("seek_target_ms").jsonPrimitive.long)
         assertEquals(1L, seek.getValue("sequence").jsonPrimitive.long); assertNotNull(seek["capabilities"])
 
-        // A refused pause leaves the picture playing and says why.
+        // A refused report cannot undo the local pause.
         f.control = { _, _ -> 409 to "{\"code\":\"stale_control\"}" }
         owner.setPlaying(false)
-        assertEquals(control, f.log.last()); assertTrue(renderer.active)
+        assertEquals(control, f.log.last()); assertFalse(renderer.active)
         assertTrue(owner.failure.value!!.contains("stale_control"))
 
-        f.control = { _, body -> assertTrue(renderer.active); 200 to f.accepted(body) }
-        owner.setPlaying(false)
-        assertEquals("playing false", f.log.last()); assertFalse(renderer.active)
-        assertEquals("hold", f.body(control, 2).getValue("demand").jsonPrimitive.content)
         f.control = { _, body -> assertFalse(renderer.active); 200 to f.accepted(body) }
+        owner.setPlaying(false)
+        assertEquals(listOf("playing false", control), f.log.takeLast(2)); assertFalse(renderer.active)
+        assertEquals("hold", f.body(control, 2).getValue("demand").jsonPrimitive.content)
+        f.control = { _, body -> assertTrue(renderer.active); 200 to f.accepted(body) }
         owner.setPlaying(true)
-        assertEquals("playing true", f.log.last())
+        assertEquals(listOf("playing true", control), f.log.takeLast(2))
         assertEquals(listOf(1L, 2L, 3L, 4L), f.bodies.filter { it.first == control }.map { Json.parseToJsonElement(it.second).jsonObject.getValue("sequence").jsonPrimitive.long })
         assertEquals(1, f.bodies.filter { it.first == control }.map { Json.parseToJsonElement(it.second).jsonObject.getValue("client_instance_id") }.toSet().size)
 
-        // B retired the session while paused: play is a fresh Start at the position, never the dead URL.
+        // An idle session can retire during a pause. Play needs a fresh authorized Start.
         f.control = { _, body -> 200 to f.accepted(body) }
         owner.setPlaying(false)
         f.control = { _, _ -> 410 to "{\"code\":\"session_ended\"}" }
         owner.tickNow(progress = false)
+        assertFalse(owner.retiredWhilePlaying.value)
         val before = f.log.size
         owner.setPlaying(true)
         assertEquals(listOf("start", "attach hls https://b.test/api/v1/hls/${f.session(2)}/master.m3u8 @30000", "delete ${f.session(1)}"), f.log.drop(before))

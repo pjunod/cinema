@@ -400,7 +400,7 @@ test_anchor = "func testASharedTitlePlaysInTheSamePlayer()"
 id = "apple.shared-quiet-server-offers-a-way-out"
 commits = ["f9df5ffea2e5c8193037375f9dc615550cb35a7a"]
 source = "clients/apple/Sources/EncoreSharedPlayer.swift"
-source_anchor = "return attached ? (dry ? .failed : .playing) : lost ? .failed : .over"
+source_anchor = "return attached ? .playing : lost ? .failed : .over"
 test = "clients/apple/Tests/EncorePlayerLiveTests.swift"
 test_anchor = "func testAServerThatGoesQuietIsToldFromOneThatIsSending()"
 

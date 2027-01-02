@@ -97,7 +97,7 @@ async function awaitPreparedOffer(p,tappedAt){
       if(waiter.preparedActionId&&!preparedOfferBuilt(p,waiter.preparedActionId))
         queuePlaybackControlAcknowledgement(p,waiter.preparedActionId,"aborted");
       waiter.settle("timed_out");
-    },Math.max(0,PREPARED_OFFER_BOUND_MS-(performance.now()-tappedAt)));
+    },Math.max(0,(sharedPlaybackActive(p)?SHARED_RECOVERY_MS:PREPARED_OFFER_BOUND_MS)-(performance.now()-tappedAt)));
     waiters.push(waiter);
     // A reporter that stopped between the notify and here will never exchange
     // again, so nothing but the bound would ever settle this.
@@ -346,7 +346,11 @@ function fallBackDirectedChange(p,change,why){
     if(p.abr){
       p.abr.requestedCandidateId=move.previousCandidateId||null;
       const state=p.abr.candidateState||{};
-      state.failedUntilMs={...(state.failedUntilMs||{}),[move.candidateId]:now+300000};
+      if(move.candidateId) state.failedUntilMs={...(state.failedUntilMs||{}),[move.candidateId]:now+300000};
+      else {
+        p.abr.failedHeights=p.abr.failedHeights||new Set();
+        p.abr.failedHeights.add(move.to);
+      }
       state.upgradeSinceMs=null;
       p.abr.candidateState=state;
       p.abr.switching=false;
@@ -785,7 +789,7 @@ function startPlaybackControl(v,p,bootstrap,keepEnhancementStatus=false){
         p.controlIntentGeneration||0,owner):null;
     // A Shared session also names B's successor transaction; dual-player
     // preparation stays the Developer switch every session honours.
-    const shared=!!(p.fileContext&&p.fileContext.source_ref&&p.fileContext.source_ref.kind!=="local");
+    const shared=sharedPlaybackActive(p);
     // The preparation deadline's clock and discontinuity epoch, run from this
     // attachment's start so even its first offer is checked.
     const clock=typeof PlurxPlaybackControl.ElapsedClock==="function"
@@ -794,8 +798,8 @@ function startPlaybackControl(v,p,bootstrap,keepEnhancementStatus=false){
     const reporter=new PlurxPlaybackControl.Reporter({bootstrap,
       clientInstanceId:CONTROL_CLIENT_ID,sharedSuccessor:shared,
       capture,clock,
-      send:(url,body,signal)=>sendPlaybackControl(url,body,signal,
-        p.controlReporter===reporter&&p.mediaAttachment===attachment?candidateLinkReceipt(p,p.fileId):null),
+      send:(url,body,signal,budgetMs)=>sendPlaybackControl(url,body,signal,
+        p.controlReporter===reporter&&p.mediaAttachment===attachment?candidateLinkReceipt(p,shared?p.fileContext:p.fileId):null,shared?budgetMs:null),
       onAuthorityLost:()=>{
         if(p.controlReporter===reporter&&p.mediaAttachment===attachment)
           clearEffectiveProcessing(p);
@@ -805,6 +809,22 @@ function startPlaybackControl(v,p,bootstrap,keepEnhancementStatus=false){
         if(!playbackOwnsAttachedMedia(p,true)||p.controlReporter!==reporter
           ||p.mediaAttachment!==attachment||captured.owner.lifecycleId!==owner.lifecycleId
           ||captured.owner.attachmentGeneration!==owner.attachmentGeneration) return;
+        if(shared){
+          const reconnecting=[503,429].includes(error?.status)&&error.code==="sharing_source_reconnecting";
+          if(error?.status===410&&(error.code==="session_ended"||error.terminalReason==="session_ended")){
+            endSharedPlayback(p);
+            return;
+          }
+          if(reconnecting&&error.recoverySpent){
+            showSharedRecovery(p,"control",true);
+            finishSharedOutage(p);
+            return;
+          }
+          if(response||reconnecting||error?.status===410){
+            showSharedRecovery(p,"control",reconnecting);
+            if(reconnecting) return;
+          }
+        }
         const switching=!!(p.preparedCommitting||p.preparedControlPending);
         // Old progress/commit responses settle protocol work only. Their
         // delivery reports and actions cannot describe the visible successor.
@@ -892,6 +912,10 @@ function startPlaybackControl(v,p,bootstrap,keepEnhancementStatus=false){
         // executed; this is where it is armed. It outlives the reporter and a
         // same-title session replacement, but not the lease.
         if(response&&response.action&&response.action.type==="terminal"){
+          if(shared&&response.action.code==="session_ended"){
+            endSharedPlayback(p);
+            return;
+          }
           const previous=p.sessionTerminal;
           const authority=previous&&previous.sessionId===p.sessionId&&previous.attachment===attachment
             &&['serving_fenced','authority_fenced'].includes(previous.reason);

@@ -134,6 +134,7 @@
  * @property {any} [playPermissionDenied] browser permission refusal retained until a new attachment
  * @property {any} [transportCommand] original transport command awaiting an actual element transition
  * @property {number} [_transportCommandSequence] causal command ordinal within this attempt
+ * @property {{attachment:any,banner:HTMLElement,channels:Map<string,number>}|null} [sharedRecovery] active reconnects
  * @property {any} [terminalStop]          the stop that ended this player, once one did
  * @property {boolean} [samplingStopped]
  * @property {number} [_mediaAttachmentOrdinal] the last attachment token's id (beginPlaybackMediaAttachment)
@@ -404,7 +405,7 @@ function streamFailureResponseBodyNow(xhr){
       const source=xhr.response;
       if(!source||typeof source!=="object") return null;
       const selected={};
-      for(const key of ["code","message","error","film_position_ms"]){
+      for(const key of ["code","message","error","film_position_ms","retry_after_ms"]){
         if(Object.prototype.hasOwnProperty.call(source,key)) selected[key]=source[key];
       }
       return boundStreamFailureBody(JSON.stringify(selected));
@@ -518,11 +519,6 @@ function showSessionOpenFailure(error,context){
   toast(explained.retryable?"Still starting…":"Playback failed");
   return true;
 }
-// One place that attaches an HLS playlist to the video element (used by start,
-// seek-restart, and audio-switch). Worker off: a wallet extension's injected
-// CSP can silently kill a blob worker; main-thread demux of one 720p stream
-// is nothing.
-// `startAt` is where to begin inside the immutable film timeline.
 function vodClientContract(){
   // P3 measured this exact vendored hls.js policy. Keep the fragment request's
   // first-byte timer and the server declaration in one place: the server must
@@ -1047,8 +1043,12 @@ function noteCompletedAutoTransfer(p,bytes,loading,now,networkDetails=null,url=n
   const video=/** @type {HTMLVideoElement|null} */ (document.getElementById("video"));
   if(document.hidden||!video||video.paused||video.seeking||p.controlSeek) return;
   const evidence=completedQualityTransfer(networkDetails,url,loading,now,bytes);
-  if(evidence) p.abr.qualityTransfer={...evidence,media_duration_ms:mediaDurationMs,attachment:p.mediaAttachment,
-    session_id:p.sessionId,candidate_id:p.qualityCandidateId};
+  if(evidence){
+    p.abr.qualityTransfer={...evidence,media_duration_ms:mediaDurationMs,attachment:p.mediaAttachment,
+      session_id:p.sessionId,candidate_id:p.qualityCandidateId};
+    if(sharedPlaybackActive(p)&&mediaDurationMs>0&&evidence.elapsed_ms>mediaDurationMs)
+      queueAutoControllerTick(p,true);
+  }
 }
 const QUALITY_RESOURCE_TIMING_LIMIT=128;
 const qualityResourceTimingRows=new Map();
@@ -1121,6 +1121,136 @@ function completedQualityTransfer(networkDetails,url,loading,now,bytes){
       from_cache:false,producer_paced:false};
   }catch(e){}
 }
+// The local recovery budget follows the one-minute Source lease. Scope the
+// outage to the visible attachment and let its existing loader own dispatch.
+const SHARED_RECOVERY_MS=60000;
+function sharedPlaybackActive(p){
+  const ref=p?.fileContext?.source_ref;
+  return !!ref&&ref.kind!=="local";
+}
+// One producer wait plus remote connection setup, including playlist reads.
+// Give B two seconds less than the browser. Keep the longer body allowance
+// and the existing finite hls.js error/timeout policies.
+const SHARED_FIRST_BYTE_MS=40000;
+function sharedHlsLoadPolicies(){
+  const fragment=vodClientContract().fragLoadPolicy.default;
+  const manifest=PlaybackPolicy.HLS_STARTUP.manifest_load_policy.default;
+  const playlist={default:{...manifest,maxTimeToFirstByteMs:SHARED_FIRST_BYTE_MS,maxLoadTimeMs:45000}};
+  return {fragLoadPolicy:{default:{...fragment,maxTimeToFirstByteMs:SHARED_FIRST_BYTE_MS}},
+    manifestLoadPolicy:playlist,playlistLoadPolicy:playlist};
+}
+function sharedSourceLabel(p){
+  const name=String(p.meta?.sharedSourceName||"").trim();
+  return name&&name!=="Shared source"?name+(/s$/i.test(name)?"'":"'s")+" Cinema":"the sharing host";
+}
+function showSharedRecovery(p,channel,waiting){
+  if(!p||p!==PLAYER||!sharedPlaybackActive(p)||playbackAttemptTerminallyStopped(p)) return;
+  let state=p.sharedRecovery;
+  if(state&&state.attachment!==p.mediaAttachment){
+    state.banner.remove();
+    p.sharedRecovery=state=null;
+  }
+  if(!waiting){
+    if(!state) return;
+    state.channels.delete(channel);
+    if(!state.channels.size){ state.banner.remove(); p.sharedRecovery=null; }
+    return;
+  }
+  if(!state){
+    const host=document.getElementById("player");
+    if(!host) return;
+    const banner=document.createElement("div"),spin=document.createElement("span");
+    banner.className="shared-reconnecting";
+    banner.setAttribute("role","status");
+    spin.setAttribute("aria-hidden","true");
+    banner.append(spin,"Reconnecting to "+sharedSourceLabel(p)+". Playing from your buffer.");
+    host.append(banner);
+    p.sharedRecovery=state={attachment:p.mediaAttachment,banner,channels:new Map()};
+  }
+  if(state.channels.has(channel)) return;
+  const since=performance.now();
+  state.channels.set(channel,since);
+  // Only a Receiver-confirmed outage may extend a cold or seek startup.
+  // Repeated replies for this channel cannot refresh the original bound.
+  const episode=p.hlsStartup;
+  if(channel!=="control"&&episode?.state==="active"&&episode.mediaAttachment===p.mediaAttachment){
+    episode.deadlineMs=Math.max(episode.deadlineMs,since+SHARED_RECOVERY_MS);
+    if(episode.transport==="native") armNativeHlsDeadline(p,episode);
+    episode.pausedSeek?.armDeadline?.();
+  }
+}
+function endSharedPlayback(p){
+  if(PLAYER!==p||playbackAttemptTerminallyStopped(p)) return;
+  p.sessionTerminal={sessionId:p.sessionId,attachment:p.mediaAttachment,reason:"session_ended"};
+  p.sharedRecovery?.banner.remove();
+  p.sharedRecovery=null;
+  stopPlayerForExhaustion();
+  raisePlaybackSurface("decoder_failed",{player_stopped:true,
+    title:"Shared playback ended",actions:["close"]});
+}
+function finishSharedOutage(p){
+  if(PLAYER!==p||!p.sharedRecovery||p.sharedRecovery.attachment!==p.mediaAttachment) return;
+  const title=sharedSourceLabel(p)+" stopped responding.";
+  p.sharedRecovery.banner.remove();
+  p.sharedRecovery=null;
+  stopPlayerForExhaustion();
+  raisePlaybackSurface("decoder_failed",{player_stopped:true,title,actions:["close","retry"]});
+}
+function setSharedMediaBudget(xhr,url){
+  if(new URL(url,location.href).origin!==location.origin) return;
+  // Without an authorization header the stock loader opens the XHR
+  // inside openAndSendXhr. Open it here before declaring our budget.
+  if(xhr.readyState===0) xhr.open("GET",url,true);
+  xhr.setRequestHeader("x-plurx-budget-ms",String(SHARED_FIRST_BYTE_MS-2000));
+}
+// hls.js owns cancellation, dispatch and the outstanding fragment. Give its
+// XHR retry scheduler the Receiver's interval before hls.js discards the body
+// and classifies the status as a fragment/playlist failure.
+function sharedReconnectDelay(reply,retryAfter){
+  if(reply?.code!=="sharing_source_reconnecting") return null;
+  const hint=Number(retryAfter??1)*1000;
+  const delay=Number.isSafeInteger(reply.retry_after_ms)&&reply.retry_after_ms>=0
+    ?reply.retry_after_ms:hint;
+  return Math.max(250,Number.isFinite(delay)&&delay>=0?delay:1000);
+}
+function sharedMediaReply(loader,p,xhr){
+  if(loader.stats.aborted||!loader.callbacks||!loader.context||p!==PLAYER) return false;
+  // A successful playlist refresh cannot clear a failed fragment.
+  const resource=loader.context.frag?"media":"playlist";
+  if(xhr.status>=200&&xhr.status<300){
+    showSharedRecovery(p,resource,false);
+    return false;
+  }
+  if(![503,429,410].includes(xhr.status)){
+    if(xhr.status>=400) showSharedRecovery(p,resource,false);
+    return false;
+  }
+  let reply=null;
+  try{ reply=JSON.parse(streamFailureResponseBodyNow(xhr)); }catch(e){}
+  if(xhr.status===410){
+    if(reply?.code!=="session_ended") return false;
+    endSharedPlayback(p);
+    return true;
+  }
+  const delay=sharedReconnectDelay(reply,xhr.getResponseHeader("Retry-After"));
+  if(delay==null){
+    showSharedRecovery(p,resource,false);
+    return false;
+  }
+  xhr._plurxReconnecting=true;
+  showSharedRecovery(p,resource,true);
+  const since=p.sharedRecovery?.channels.get(resource);
+  if(since==null) return false;
+  if(performance.now()-since+delay>=SHARED_RECOVERY_MS){
+    finishSharedOutage(p);
+    return true;
+  }
+  // Consume one of hls.js's existing dispatches. Its destroy/abort path
+  // cancels the retry on seek or detach. Never reuse that send after expiry.
+  loader.retry({maxNumRetry:loader.stats.retry+1,retryDelayMs:delay,maxRetryDelayMs:delay});
+  return true;
+}
+
 function createHlsStartupLoader(StockLoader,episode){
   return class PlurxStartupLoader extends StockLoader{
     constructor(config){ super(config); episode.loaders.add(this); this.plurxRequestOrdinal=0; }
@@ -1131,6 +1261,7 @@ function createHlsStartupLoader(StockLoader,episode){
       return super.load(context,config,callbacks);
     }
     openAndSendXhr(xhr,context,config){
+      if(sharedPlaybackActive(episode.player)) setSharedMediaBudget(xhr,context.url);
       // The bundled hls.js reports a fragment's throughput only after its
       // final byte. At a cliff, that can outlast the remaining buffer. Its
       // XHR loader still exposes progress byte counts: measure a full 1.5 s
@@ -1229,6 +1360,10 @@ function createHlsStartupLoader(StockLoader,episode){
     }
     readystatechange(){
       const xhr=this.loader,context=this.context;
+      if(xhr?.readyState===4&&sharedPlaybackActive(episode.player)
+        &&hlsStartupCurrent(episode.player,episode)
+        &&this.plurxIntentGeneration===(episode.player.controlIntentGeneration||0)
+        &&sharedMediaReply(this,episode.player,xhr)) return;
       if(xhr&&xhr.readyState===4&&hlsStartupManifestRequest(context)
         &&hlsStartupCurrent(episode.player,episode)){
         xhr._plurxStartupObserved=true;
@@ -1402,6 +1537,7 @@ function constructHls(startup,tgt,video,startAt,observesCurrent){
     // through Grace, so an unbounded client retry would hide a real terminal
     // retirement rather than make a late object safer.
     fragLoadPolicy:vodClientContract().fragLoadPolicy,
+    ...(sharedPlaybackActive(attachedPlayer)?sharedHlsLoadPolicies():{}),
     // Told before the first fragment loads, not seeked afterwards. Seeking
     // after attach downloads the opening of the film and throws it away —
     // on a 4K cache hit that is tens of megabytes and several seconds of
@@ -1414,7 +1550,7 @@ function constructHls(startup,tgt,video,startAt,observesCurrent){
     xhrSetup:x=>{
       if(TOKEN) x.setRequestHeader("authorization","Bearer "+TOKEN);
       x.addEventListener("load",()=>{
-        if(!observesCurrent()||x.status<400||x._plurxStartupObserved) return;
+        if(!observesCurrent()||x.status<400||x._plurxStartupObserved||x._plurxReconnecting) return;
         const intentGeneration=attachedPlayer.controlIntentGeneration||0;
         const evidence={attachment:attachedPlayer.mediaAttachment,
           intent_generation:intentGeneration,
@@ -1852,6 +1988,8 @@ async function nativeHlsFetch(player,episode,url,{init=false,sourceOwner=null}={
   try{
     return await Promise.race([bound,(async()=>{
       const headers=init?{Range:'bytes=0-1048575'}:{};
+      if(sharedPlaybackActive(player)&&new URL(url,location.href).origin===location.origin)
+        headers["x-plurx-budget-ms"]=String(Math.max(1,Math.floor(remaining)-2000));
       const res=await fetch(url,{signal:ctl.signal,headers,cache:'no-store',redirect:'error'});
       const max=!res.ok?NATIVE_HLS_BODY_LIMITS.error:
         init?NATIVE_HLS_BODY_LIMITS.init:NATIVE_HLS_BODY_LIMITS.playlist;
@@ -1868,6 +2006,19 @@ async function nativeHlsFetch(player,episode,url,{init=false,sourceOwner=null}={
       const bytes=new Uint8Array(size);let at=0;for(const chunk of chunks){bytes.set(chunk,at);at+=chunk.byteLength;}
       if(!res.ok){
         const text=new TextDecoder().decode(bytes);
+        if(sharedPlaybackActive(player)){
+          let body=null;
+          try{ body=JSON.parse(text); }catch(e){}
+          if(res.status===410&&body?.code==="session_ended"){
+            endSharedPlayback(player);
+            throw Object.assign(new Error("Session ended"),{cancelled:true});
+          }
+          const delay=[429,503].includes(res.status)?sharedReconnectDelay(body,res.headers.get("Retry-After")):null;
+          if(delay!=null){
+            showSharedRecovery(player,"native",true);
+            throw Object.assign(new Error("Shared readiness deferred"),{sharedDelay:delay});
+          }
+        }
         const failure=noteStreamFailure(res.status,text,{attachment:episode.mediaAttachment,
           resource:init?'native_init':'native_readiness',request_ordinal:ordinal});
         episode.latestFailure=failure||{status:res.status,message:`HLS readiness returned HTTP ${res.status}.`};
@@ -2051,6 +2202,7 @@ async function runNativeHlsReadiness(video,player,episode){
     const media=await nativeHlsPlaylists(player,episode,sourceOwner);
     if(nativeHlsRecoverAuthority(video,player,episode,execution,sourceOwner)) return;
     if(!sourceOwner.current()||!nativeHlsCurrent(player,episode,execution,intent)) return;
+    if(player.sharedRecovery) showSharedRecovery(player,"native",false);
     player.segSrc=media.url;player.segTimes=parseSegTimes(media.text);player._segIdx=null;
     episode.native.audioRenditions=media.renditions;
     episode.native.defaultAudio=media.defaultAudio;
@@ -2082,6 +2234,11 @@ async function runNativeHlsReadiness(video,player,episode){
     if(nativeHlsRecoverAuthority(video,player,episode,execution,sourceOwner)) return;
     if(!sourceOwner.current()||!nativeHlsCurrent(player,episode,execution,intent)) return;
     if(nativeHlsAuthenticationRefused(player,episode,sourceOwner)) return;
+    if(error.sharedDelay!=null){
+      if(performance.now()+error.sharedDelay>=episode.deadlineMs) finishSharedOutage(player);
+      else armNativeHlsReadiness(video,player,episode,error.sharedDelay);
+      return;
+    }
     if(error.terminal){
       if(await retryNativeMuxed(player,episode,sourceOwner)) return;
       episode.latestFailure=episode.latestFailure||{message:error.message};

@@ -1,0 +1,8 @@
+# The reconnecting banner could cover the heading when the viewer opened controls.
+[[fixes]]
+id = "android.shared-reconnect-heading"
+commits = ["65f9408714d4dd54bde24a85858f02ba7399bb21"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/EncorePlayer.kt"
+source_anchor = "if (controlsShown) transportBounds.headingHeight else 0.dp"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/EncoreSharedPlayerTest.kt"
+test_anchor = "fun phoneKeepsPlayingWhileReconnecting()"

@@ -6,7 +6,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.isActive
+import tv.plurx.app.data.SharedDeliveryAnswer
+import tv.plurx.app.data.SharedDeliveryFailure
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -38,6 +39,7 @@ internal interface SharedRenderer {
     fun seekTo(positionMs: Long)
     fun setPlaying(playing: Boolean)
     /** The pipeline on the surface. */
+    fun latestTransfer(): AutoCompletedTransfer? = null
     fun snapshot(): SharedRendererSnapshot
     /** Release every pipeline this renderer holds. */
     fun release()
@@ -98,10 +100,8 @@ internal class SharedFrameEvidence {
 /**
  * One Shared playback, from the first Start to the last DELETE.
  *
- * Every viewer command runs under [commands], so a seek, a pause and a quality
- * change reach B in the order they were asked and never interleave with a
- * reopen. Shared HLS changes the renderer only after B accepts the exchange
- * that asked for it.
+ * Local input acts on the renderer immediately. The commands mutex orders
+ * its reports with session replacements and prepared commits.
  *
  * A directed change (quality, audio, subtitle) is an ask on the current
  * session. Without [preparedHandoff] the channel declares no actions, B answers
@@ -135,11 +135,29 @@ internal class SharedPlaybackOwner(
      * `expires_in_ms` is anchored on. Null stamps nothing, so no offer carries
      * a local deadline and the handoff behaves as it did before the field.
      */
-    private val deadlineClock: (() -> Long)? = null,
+    private val deadlineClock: (() -> Long)? = clock,
 ) {
     /** Captured at the first Start, under the login that opened the player. */
     private val client by lazy(LazyThreadSafetyMode.NONE, clientFactory)
     val failure = MutableStateFlow<String?>(null)
+    val reconnecting = MutableStateFlow(false)
+    // Retirement while playing needs a visible route to a fresh Start.
+    // A viewer who was already paused still has the ordinary Play control.
+    val retiredWhilePlaying = MutableStateFlow(false)
+    val exhausted = MutableStateFlow(false)
+    val revoked = MutableStateFlow(false)
+    private val stopped get() = exhausted.value || revoked.value
+    private val delivery = PlaybackDeliveryController(clock)
+    private var controlWaiting = false
+    private var mediaWaiting = false
+    private var retryAtMs = 0L
+    private var mediaRetryAtMs = 0L
+    private var recoveryPending = false
+    private var evaluated: AutoCompletedTransfer? = null
+    private val intent by lazy(LazyThreadSafetyMode.NONE) {
+        val first = requireNotNull(plan)
+        PlaybackIntent(first.request.playback_id, first.selection.quality)
+    }
     val starting = MutableStateFlow(false)
     val statusSummary = MutableStateFlow<String?>(null)
     val selection = MutableStateFlow<SharedSelection?>(null)
@@ -153,7 +171,7 @@ internal class SharedPlaybackOwner(
     private var cleanup: Job? = null
     private var networkOperation: Job? = null
     val remoteStartAvailable: Boolean get() = !closing && plan == null && !commands.isLocked
-    val remoteTransportAvailable: Boolean get() = !closing && session != null && !sessionEnded && !commands.isLocked
+    val remoteTransportAvailable: Boolean get() = !closing && !stopped && session != null && !sessionEnded && !commands.isLocked
     /** One identity per player, across reopens and handoffs: the same viewer continuing. */
     private val clientInstanceId = UUID.randomUUID().toString()
     private var plan: SharedPlaybackPlan? = null
@@ -169,8 +187,11 @@ internal class SharedPlaybackOwner(
      * on the predecessor carries its selection: an exchange carrying the old
      * ask would tell B the viewer left this one, and B withdraws the successor.
      */
-    private class Handoff(val next: SharedSelection, val wait: PreparedOfferWait) {
+    private class Handoff(val automatic: Boolean, val next: SharedSelection, val wait: PreparedOfferWait) {
         val ledger = PreparedReplacementLedger()
+        // The ledger marks COMMITTED when we construct the acknowledgement.
+        // The predecessor reply (and any replay) still belongs to settlement.
+        val settling get() = ledger.isSwitched || ledger.phase == PreparationPhase.COMMITTED
         var step: PreparedOfferWait.Step = PreparedOfferWait.Step.KeepWaiting(PREPARED_OFFER_STAGING_CADENCE_MS)
         var offer: JsonObject? = null
         var result: SharedDecisionClient.Result? = null
@@ -186,8 +207,7 @@ internal class SharedPlaybackOwner(
     val currentSession: SharedBoundSession? get() = session
     val currentPlan: SharedPlaybackPlan? get() = plan
 
-    /** Run [block] as owned work. Each command takes [commands] itself, and the
-     * mutex is fair, so launches reach B in the order they were made. */
+    /** Viewer input retires a pending remote action. Reports take the fair commands mutex. */
     fun launch(block: suspend SharedPlaybackOwner.() -> Unit): Job {
         retireNetworkOperation()
         return scope.launch { if (!closing) runCatching { block() }.onFailure { report(it) } }
@@ -198,7 +218,7 @@ internal class SharedPlaybackOwner(
 
     private fun report(error: Throwable) {
         if (error is kotlinx.coroutines.CancellationException) throw error
-        if (!closing) failure.value = error.message ?: "Shared playback failed"
+        if (!closing && !stopped) failure.value = error.message ?: "Shared playback failed"
     }
 
     suspend fun start(initial: SharedPlaybackPlan) = commands.withLock {
@@ -233,10 +253,10 @@ internal class SharedPlaybackOwner(
         try {
             if (!permitted() || closing) return tv.plurx.app.remote.RemoteOutcome.Unavailable
             val view = renderer.snapshot()
+            applyPlaying(playing)
             val outcome = control(state(view).copy(demand = if (playing) PlaybackDemand.ACTIVE else PlaybackDemand.HOLD))
             if (!permitted() || closing) return tv.plurx.app.remote.RemoteOutcome.Unavailable
             if (outcome != null && outcome !is SharedControlOutcome.Accepted) return tv.plurx.app.remote.RemoteOutcome.Unavailable
-            renderer.setPlaying(playing)
             return tv.plurx.app.remote.RemoteOutcome.Applied
         } finally {
             if (networkOperation === operation) networkOperation = null
@@ -246,93 +266,171 @@ internal class SharedPlaybackOwner(
 
     fun retireNetworkOperation() { networkOperation?.cancel() }
 
-    /** Start the owned exchange cadence: control renewals at B's own interval,
-     * progress and status every second tick. A tick that finds a command
-     * running skips rather than queueing behind it. */
-    fun startCadence(intervalMs: Long = 5_000L): Job = scope.launch {
+    /** Sample with Controller's clock. Never queue cadence behind a viewer command. */
+    fun startCadence(intervalMs: Long = (session as? SharedStartedPlayback)?.start?.response?.control?.nextExchangeMs ?: 5_000L): Job {
+        var next = clock() + intervalMs
         var tick = 0L
-        while (isActive && !closing) {
-            delay(intervalMs)
-            if (!commands.tryLock()) continue
-            try { tick(++tick % 2 == 0L) } catch (error: Throwable) {
+        return delivery.run(scope, { renderer.snapshot().framePresented }) {
+            if (closing || stopped || !commands.tryLock()) return@run
+            try {
+                val now = clock()
+                val due = now >= next
+                if (due) next = now + intervalMs
+                if (due) tick++
+                sample(now, due, due && tick % 2 == 0L)
+            } catch (error: Throwable) {
                 if (error is kotlinx.coroutines.CancellationException) throw error
             } finally { commands.unlock() }
         }
     }
 
-    /** One cadence exchange; public for tests. Caller holds no lock. */
-    suspend fun tickNow(progress: Boolean) = commands.withLock { tick(progress) }
+    suspend fun tickNow(progress: Boolean) = commands.withLock { sample(clock(), true, progress) }
 
-    private suspend fun tick(progress: Boolean) {
+    private suspend fun sample(now: Long, due: Boolean, progress: Boolean) {
         val current = session ?: return
-        val plan = plan ?: return
+        if (stopped || sessionEnded) return
         val view = renderer.snapshot()
+        intent.executedSequence()?.let { intent.presentedVideoProgress(view.positionMs, it) }
+        val stall = delivery.stalled(view.playing, view.renderState == RenderState.ENDED, view.framePresented, view.positionMs, now)
+        if (stall != null || (recoveryPending && due)) {
+            if (view.playing) {
+                // A transient load can defer a stagnant clock only once.
+                // Repeated Retry-After answers never renew the local budget.
+                val waiting = now < maxOf(retryAtMs, mediaRetryAtMs)
+                if (waiting && stall?.controlMayDefer == true && delivery.tracker.defer(now)) return
+                recoverDelivery()
+                return
+            }
+        }
+        if (recoveryPending && view.playing) return
+        if (current is SharedStartedPlayback && view.playing && view.bufferedMs > view.positionMs &&
+            preparedHandoff && handoff == null && !sessionEnded && !reconnecting.value &&
+            selection.value?.quality == PlaybackQuality.Auto) {
+            val transfer = renderer.latestTransfer()
+            if (transfer != null && transfer !== evaluated) {
+                evaluated = transfer
+                val next = sharedStepDown(requireNotNull(plan), current, transfer, now, view.playbackRate)
+                if (next != null) {
+                    stage(requireNotNull(plan).selection.copy(quality = next), automatic = true)
+                    return
+                }
+            }
+        }
+        if ((!due && !controlWaiting) || now < retryAtMs) return
+        val plan = plan ?: return
         exchange(state(view))
-        if (!progress) return
+        if (!progress || stopped || sessionEnded || reconnecting.value) return
         if (view.framePresented) runCatching { client.orderedProgress(current, plan.subject.watchSequence, view.positionMs.coerceAtLeast(0), durationOf(current, view)) }
         if (current is SharedStartedPlayback && !sessionEnded) {
-            val status = runCatching { client.status(current) }.getOrNull()
-            // Bound to the retained playback: an answer for a session this
-            // owner has since replaced is not this player's status.
-            if (status != null && status.sessionId == session?.sessionId) statusSummary.value = status.summary
+            val status = try { client.status(current) } catch (error: SharedDeliveryFailure) {
+                answer(error.answer)
+                return
+            } catch (error: Exception) {
+                if (error is kotlinx.coroutines.CancellationException) throw error
+                // A stale or malformed informational response cannot replace
+                // the retained session's binding or interrupt the picture.
+                return
+            }
+            if (status.sessionId == session?.sessionId) statusSummary.value = status.summary
         }
     }
 
-    suspend fun seek(targetMs: Long) = commands.withLock {
-        val view = renderer.snapshot()
+    /** Apply supported local transport before waiting for any in-flight network work. */
+    suspend fun seek(targetMs: Long) {
+        if (stopped || closing || session == null) return
         val target = targetMs.coerceAtLeast(0)
-        handoff?.let { live ->
-            if (!live.ledger.isSwitched) {
-                // A successor parked for the old position is not what the
-                // viewer wants any more. Abandon it and honour both the seek
-                // and the selection they asked for with the one reopen.
-                abandon(live, failed = false)
-                reopen(live.next, target, view.playing, allowDirect = false, decided = live.result)
-                return@withLock
+        val original = session
+        val view = renderer.snapshot()
+        val hls = (original as? SharedStartedPlayback)?.start?.response
+        val local = !sessionEnded && (hls == null || sharedFilmLocalVod(hls) || view.seekableFilmRangeMs?.contains(target) == true)
+        val turn = intent.beginSeek(target, view.positionMs).sequence
+        delivery.guard.viewerSeek {
+            if (local) {
+                renderer.seekTo(target)
+                intent.markExecuted(turn)
             }
         }
-        val hls = (session as? SharedStartedPlayback)?.start?.response
-        if (hls != null && !sharedFilmLocalVod(hls) && view.seekableFilmRangeMs?.contains(target) != true) {
-            reopen(requireNotNull(plan).selection, target, view.playing, allowDirect = false)
-            return@withLock
-        }
-        when (val outcome = control(state(view).copy(renderState = RenderState.SEEKING, seekTargetMs = target))) {
-            null, is SharedControlOutcome.Accepted -> renderer.seekTo(target)
-            is SharedControlOutcome.Ended -> reopen(requireNotNull(plan).selection, target, view.playing, allowDirect = false)
-            else -> refused(outcome)
+        commands.withLock {
+            if (closing || stopped || turn != intent.generation()) return@withLock
+            val playing = renderer.snapshot().playing
+            handoff?.let { live ->
+                if (!live.settling) {
+                    abandon(live, failed = false)
+                    if (!live.automatic) {
+                        reopen(live.next, target, playing, allowDirect = false, decided = live.result)
+                        return@withLock
+                    }
+                }
+            }
+            if (!local || session !== original || sessionEnded) {
+                reopen(requireNotNull(plan).selection, target, playing, allowDirect = false)
+                return@withLock
+            }
+            when (val result = control(state(view).copy(renderState = RenderState.SEEKING, seekTargetMs = target))) {
+                is SharedControlOutcome.Ended -> if (!stopped && turn == intent.generation())
+                    reopen(requireNotNull(plan).selection, target, renderer.snapshot().playing, allowDirect = false)
+                is SharedControlOutcome.Refused -> refused(result)
+                else -> Unit
+            }
         }
     }
 
     /** A finite range ending before the title is not a watched completion. */
     suspend fun rangeEnded() = commands.withLock {
+        if (stopped || closing) return@withLock
         val view = renderer.snapshot()
         reopen(requireNotNull(plan).selection, view.positionMs, view.playing, allowDirect = false)
     }
 
-    suspend fun setPlaying(playing: Boolean) = commands.withLock {
+    suspend fun retry() = commands.withLock {
+        if (closing) return@withLock
+        handoff = null
+        delivery.guard.invalidateForUserAction()
         val view = renderer.snapshot()
-        val demand = if (playing) PlaybackDemand.ACTIVE else PlaybackDemand.HOLD
-        when (val outcome = control(state(view).copy(demand = demand))) {
-            null, is SharedControlOutcome.Accepted -> renderer.setPlaying(playing)
-            is SharedControlOutcome.Ended -> if (playing) reopen(handoff?.next ?: requireNotNull(plan).selection, view.positionMs, true, allowDirect = false, decided = handoff?.result)
-                else renderer.setPlaying(false)
-            else -> refused(outcome)
+        reopen(requireNotNull(plan).selection, view.positionMs, true, allowDirect = false, explicitRetry = true)
+    }
+
+    private fun applyPlaying(playing: Boolean) {
+        delivery.guard.setPlaybackRequested(intent, playing) {
+            if (!it || !sessionEnded) renderer.setPlaying(it)
         }
     }
 
-    /** A directed quality, audio or subtitle change. */
+    suspend fun setPlaying(playing: Boolean) {
+        if (closing || stopped || session == null) return
+        applyPlaying(playing)
+        val turn = delivery.guard.observeStall().transport
+        commands.withLock {
+            if (closing || stopped || turn != delivery.guard.observeStall().transport) return@withLock
+            val view = renderer.snapshot()
+            val demand = if (playing) PlaybackDemand.ACTIVE else PlaybackDemand.HOLD
+            when (val outcome = control(state(view).copy(demand = demand))) {
+                is SharedControlOutcome.Ended -> if (playing && !stopped && turn == delivery.guard.observeStall().transport)
+                    reopen(handoff?.next ?: requireNotNull(plan).selection, view.positionMs, true, allowDirect = false, decided = handoff?.result)
+                is SharedControlOutcome.Refused -> refused(outcome)
+                else -> Unit
+            }
+        }
+    }
+
     suspend fun change(requested: SharedSelection) = commands.withLock {
+        if (closing || stopped) return@withLock
+        delivery.guard.invalidateForUserAction()
+        stage(requested, automatic = false)
+    }
+
+    private suspend fun stage(requested: SharedSelection, automatic: Boolean) {
         val current = requireNotNull(plan)
         val next = requested.copy(burn = requested.subtitle?.let { index -> current.decision.presentation.subtitles.firstOrNull { it.index == index.toLong() }?.isNativeHls == false } ?: false)
         // A newer ask supersedes an unfinished one, which owes B its abort.
         handoff?.let { abandon(it, failed = false) }
-        if (next == current.selection) return@withLock
+        if (next == current.selection && next == selection.value) return
         val view = renderer.snapshot()
         val control = channel
         if (control == null || sessionEnded) {
-            reopen(next, view.positionMs, view.playing, allowDirect = false); return@withLock
+            reopen(next, view.positionMs, view.playing, allowDirect = false); return
         }
-        val live = if (preparedHandoff) Handoff(next, PreparedOfferWait(clock(), control.sequence + 1, noneOnTheAskDeclines = true)) else null
+        val live = if (preparedHandoff) Handoff(automatic, next, PreparedOfferWait(clock(), control.sequence + 1, noneOnTheAskDeclines = true)) else null
         handoff = live
         // The ask itself: the new selection, raw, on the current session.
         when (val outcome = exchange(state(view), selection = next.controlSelection())) {
@@ -346,7 +444,7 @@ internal class SharedPlaybackOwner(
                 live.step is PreparedOfferWait.Step.Reopen -> fallBack(live)
                 else -> scope.launch { drive(live) }
             }
-            is SharedControlOutcome.Ended -> { handoff = null; sessionEnded = true; reopen(next, view.positionMs, view.playing, allowDirect = false) }
+            is SharedControlOutcome.Ended -> { handoff = null; sessionEnded = true; if (!stopped && !automatic) reopen(next, view.positionMs, view.playing, allowDirect = false) }
             else -> { handoff = null; if (outcome != null) refused(outcome) }
         }
     }
@@ -388,7 +486,7 @@ internal class SharedPlaybackOwner(
             }
         } catch (error: Throwable) {
             if (error is kotlinx.coroutines.CancellationException) throw error
-            report(error)
+            if (!h.automatic && !stopped) report(error)
             // A step failed outright (a transport refusal, a Start that could
             // not be read). The change is still the viewer's: settle what the
             // handoff owes and take its one reopen.
@@ -401,7 +499,7 @@ internal class SharedPlaybackOwner(
 
     private suspend fun recover(h: Handoff) {
         val successor = h.successor
-        if (h.ledger.isSwitched && successor != null) settleUnknown(h, successor)
+        if (h.settling && successor != null) settleUnknown(h, successor)
         else { abandon(h, failed = true); fallBack(h) }
     }
 
@@ -436,7 +534,7 @@ internal class SharedPlaybackOwner(
             val plan = successorPlan(h, view.positionMs)
             // Building the plan can suspend on a new decision: fetch nothing
             // if the budget ran out meanwhile.
-            check(!deadlinePassed(h)) { "the preparation expired while its plan was decided" }
+            check(!stopped && handoff === h && !deadlinePassed(h)) { "the preparation expired while its plan was decided" }
             val successor = SharedStart.successor(requireNotNull(h.offer), current, plan.request)
             h.successorPlan = plan; h.successor = successor; h.preparedAtMs = clock()
             renderer.prepareSuccessor(client.playlistUrl(successor), view.positionMs, h.next.subtitle != null && !h.next.burn, successor.start.response)
@@ -455,7 +553,7 @@ internal class SharedPlaybackOwner(
     /** One look at the successor: readiness, the park, the rendezvous. */
     private suspend fun primeStep(h: Handoff) {
         val ready = renderer.successorSnapshot()
-        if (ready == null || ready.failed || h.withdrawn || sessionEnded || clock() - h.preparedAtMs > PREPARED_READINESS_BOUND_MS ||
+        if (ready == null || ready.failed || h.withdrawn || sessionEnded || (h.ledger.deadlineMs == null && clock() - h.preparedAtMs > PREPARED_READINESS_BOUND_MS) ||
             deadlinePassed(h)) {
             abandon(h, failed = true); fallBack(h); return
         }
@@ -520,20 +618,23 @@ internal class SharedPlaybackOwner(
         val control = requireNotNull(channel)
         var outcome = exchange(state(renderer.snapshot()), commit)
         var asked = 0
-        while ((outcome is SharedControlOutcome.Unavailable || outcome is SharedControlOutcome.Ended) && asked++ < COMMIT_REPLAYS) {
+        while (!stopped && (outcome is SharedControlOutcome.Unavailable || outcome is SharedControlOutcome.Ended) && asked++ < COMMIT_REPLAYS) {
             delay(PREPARED_OFFER_STAGING_CADENCE_MS)
             outcome = control.replayLast()
+        }
+        if (stopped) {
+            renderer.releasePredecessor()
+            handoff = null
+            runCatching { client.end(successor) }
+            return
         }
         when (outcome) {
             is SharedControlOutcome.Accepted -> {
                 handoff = null
                 val next = requireNotNull(h.successorPlan)
-                plan = next; session = successor
-                channel = SharedControlChannel(client, successor, clientInstanceId, sharedControlCapabilities(next.caps, true), prepared = true)
-                sessionEnded = false; directRestartEarned = false
-                selection.value = next.selection; direct.value = false
-                publishCaptionReadBinding(next, successor)
-                statusSummary.value = null; failure.value = null
+                commit(next, successor, SharedControlChannel(client, successor, clientInstanceId,
+                    sharedControlCapabilities(next.caps, true), prepared = true, onAnswer = ::answer))
+                if (h.automatic) selection.value = h.next.copy(quality = PlaybackQuality.Auto)
                 renderer.releasePredecessor()
                 // No DELETE: B superseded the predecessor on this commit and
                 // its retirement owner sends the Source its End.
@@ -555,7 +656,7 @@ internal class SharedPlaybackOwner(
 
     /** Drop an unswitched preparation and owe B its terminal acknowledgement. */
     private suspend fun abandon(h: Handoff, failed: Boolean) {
-        if (h.ledger.isSwitched) return
+        if (h.settling) return
         val owed = if (failed) h.ledger.failed() else h.ledger.aborted()
         if (h.successor != null) renderer.releaseSuccessor()
         h.successor = null
@@ -566,6 +667,7 @@ internal class SharedPlaybackOwner(
     /** The change's one ordinary reopen: a fresh Start with the new selection. */
     private suspend fun fallBack(h: Handoff) {
         if (handoff === h) handoff = null
+        if (h.automatic || stopped || sessionEnded) return
         val view = renderer.snapshot()
         reopen(h.next, view.positionMs, view.playing, allowDirect = false, decided = h.result)
     }
@@ -594,29 +696,128 @@ internal class SharedPlaybackOwner(
         exchange(state(renderer.snapshot()), acknowledgement)
     }
 
-    /** The renderer could not read its media. Returns the owned restart, if one was earned. */
+    private fun answer(reply: SharedDeliveryAnswer) {
+        if (closing || stopped) return
+        if (reply.retired) {
+            // This is the predecessor's control reply. The successor may
+            // already own the film. Let settlement replay the same commit.
+            if (handoff?.settling != true) retireBinding()
+            return
+        }
+        if (reply.terminal) {
+            revoked.value = true
+            sessionEnded = true
+            handoff?.takeUnless { it.settling }?.let {
+                if (it.successor != null) renderer.releaseSuccessor()
+                handoff = null
+            }
+            renderer.setPlaying(false)
+            failure.value = "This shared playback has ended."
+        }
+        if (reply.reconnecting) {
+            retryAtMs = clock() + (reply.retryAfterMs ?: 500L)
+            controlWaiting = true
+        } else if (reply.status == 200) {
+            retryAtMs = 0
+            controlWaiting = false
+        }
+        reconnecting.value = !stopped && (controlWaiting || mediaWaiting)
+    }
+
+    /** Stop consuming the retired binding. A later Play or seek can ask
+     * for a newly authorized Start, but a late decoder failure cannot. */
+    private fun retireBinding() {
+        sessionEnded = true
+        controlWaiting = false; mediaWaiting = false
+        recoveryPending = false; reconnecting.value = false
+        renderer.setPlaying(false)
+        if (intent.playbackRequested) {
+            retiredWhilePlaying.value = true
+            failure.value = "Shared playback stopped responding."
+        }
+    }
+
+    fun mediaAnswer(reply: SharedDeliveryAnswer) {
+        if (closing || stopped) return
+        if (reply.terminal) { answer(reply); return }
+        if (reply.retired) { retireBinding(); return }
+        if (reply.reconnecting) {
+            mediaWaiting = true
+            mediaRetryAtMs = clock() + (reply.retryAfterMs ?: 500L)
+        } else if (reply.status == 200) {
+            mediaWaiting = false
+            mediaRetryAtMs = 0L
+        }
+        reconnecting.value = controlWaiting || mediaWaiting
+    }
+
+    private fun markExhausted() {
+        exhausted.value = true
+        renderer.setPlaying(false)
+        reconnecting.value = false
+        failure.value = "Shared playback stopped responding."
+    }
+
+    private suspend fun recoverDelivery() {
+        val current = session ?: return
+        if (closing || stopped || sessionEnded) return
+        handoff?.let { abandon(it, failed = false) }
+        if (!delivery.admitReopen(::markExhausted)) return
+        if (stopped || closing || sessionEnded) return
+        val view = renderer.snapshot()
+        val previousHeight = (current as? SharedStartedPlayback)?.start?.response?.height
+        val viewerAction = delivery.budget.userActionSequence
+        delivery.guard.invalidateForPlaybackAttempt()
+        try {
+            reopen(requireNotNull(plan).selection, intent.positionForPlaybackIntent(view.positionMs), view.playing, allowDirect = current is SharedStartedDirect)
+            if (viewerAction != delivery.budget.userActionSequence) return
+            delivery.budget.seed(previousHeight)
+            delivery.budget.record((session as? SharedStartedPlayback)?.start?.response?.height)
+        } catch (error: Exception) {
+            if (error is kotlinx.coroutines.CancellationException) throw error
+            val refusal = error as? tv.plurx.app.data.RefusalException
+            if (refusal != null) answer(SharedDeliveryAnswer(refusal.status, refusal.code))
+            if (stopped || viewerAction != delivery.budget.userActionSequence) return
+            delivery.budget.record(previousHeight)
+            recoveryPending = true
+            reconnecting.value = true
+            if (!delivery.budget.canReopen()) markExhausted()
+        }
+    }
+
+    /** Media3 exhausted its per-load retries. Reopen through the same budget as a stagnant clock. */
     fun rendererFailed(httpStatus: Int?, message: String?): Job? {
-        val current = session
-        if (current is SharedStartedDirect && (httpStatus == 404 || httpStatus == 410) && directRestartEarned) {
-            // B retires a direct session after 300 s with no byte request. The
-            // allowance is spent here and re-earned only when the new
-            // attachment reaches its own timeline: no timer, no loop.
+        val current = session ?: return null
+        if (closing || stopped || sessionEnded || handoff?.settling == true) return null
+        if (httpStatus == 401 || httpStatus == 403) {
+            answer(SharedDeliveryAnswer(httpStatus, null))
+            return null
+        }
+        if (current is SharedStartedDirect && (httpStatus == 404 || httpStatus == 410)) {
+            if (!directRestartEarned) {
+                failure.value = message ?: "Shared playback failed"
+                return null
+            }
             directRestartEarned = false
-            return launch {
-                commands.withLock {
-                    val view = renderer.snapshot()
-                    reopen(requireNotNull(plan).selection, view.positionMs, playWhenReady = true, allowDirect = true)
-                }
+        }
+        return scope.launch {
+            commands.withLock {
+                if (session !== current || closing || stopped || sessionEnded) return@withLock
+                if (clock() < mediaRetryAtMs) recoveryPending = true
+                else recoverDelivery()
             }
         }
-        if (!closing) failure.value = message ?: "Shared playback failed"
-        return null
+    }
+
+    fun framePresented() {
+        if (session != null && !closing) intent.presentedVideoFrame(renderer.snapshot().positionMs)
     }
 
     /** The current attachment reached its timeline. */
     fun timelineReached() { if (session is SharedStartedDirect) directRestartEarned = true }
 
     private fun refused(outcome: SharedControlOutcome) {
+        if (stopped || reconnecting.value) return
         failure.value = when (outcome) {
             is SharedControlOutcome.Refused -> "The server refused this playback change (${outcome.code ?: outcome.status})."
             is SharedControlOutcome.Unavailable -> "The server could not take this playback change right now."
@@ -632,7 +833,7 @@ internal class SharedPlaybackOwner(
     private suspend fun exchange(state: SharedControlState, acknowledgement: ActionAcknowledgement? = null,
                                  selection: JsonObject? = null): SharedControlOutcome? {
         val control = channel ?: return null
-        if (sessionEnded) return SharedControlOutcome.Ended(null)
+        if (sessionEnded || stopped) return SharedControlOutcome.Ended(null)
         // Stamped before the channel sends. A resend inside the channel only
         // makes this earlier than the true send, which shortens, never lengthens.
         val sentAtMs = deadlineClock?.invoke()
@@ -644,7 +845,7 @@ internal class SharedPlaybackOwner(
                 val step = h.wait.observe(ControlAnswer(outcome.sequence, outcome.action, outcome.preparation, sentAtMs), clock())
                 if (step is PreparedOfferWait.Step.Offered) h.offer = outcome.actionWire
                 h.step = step
-            } else if (h.successor != null && !h.ledger.isSwitched) {
+            } else if (h.successor != null && !h.settling) {
                 if (outcome.preparation == PREPARATION_NONE) h.withdrawn = true
                 // Review F-7: only the first offer reaches the ledger through
                 // `beginSuccessor`. Every later accepted exchange for the same
@@ -670,15 +871,26 @@ internal class SharedPlaybackOwner(
 
     /** A fresh Start of the same file under the accepted login, with no lineage. */
     private suspend fun reopen(next: SharedSelection, positionMs: Long, playWhenReady: Boolean, allowDirect: Boolean,
-                               decided: SharedDecisionClient.Result? = null) {
+                               decided: SharedDecisionClient.Result? = null, explicitRetry: Boolean = false) {
+        if (closing || (stopped && !explicitRetry)) return
         val current = requireNotNull(plan)
+        if (explicitRetry) intent.setPlaybackRequested(true)
+        val keepAuto = selection.value?.quality == PlaybackQuality.Auto && next == current.selection
         val subject = SharedPlaybackSubject(current.subject.context, current.subject.title, positionMs.coerceAtLeast(0), current.subject.watchSequence)
         // The same ask keeps its decision (a retired session, an expired direct
         // play); a changed ask is a new question for the Source, asked once.
-        val result = decided ?: if (next == current.selection) SharedDecisionClient.Result(current.decision, current.caps)
-            else client.redecide(current.subject.context, current.caps, next.decisionQuery())
-        val replacement = sharedPlaybackPlan(subject, result, next, current.request.playback_id, UUID.randomUUID().toString(), allowDirect)
-        attach(replacement, subject.resumeMs, playWhenReady)
+        try {
+            val result = decided ?: if (next == current.selection) SharedDecisionClient.Result(current.decision, current.caps)
+                else client.redecide(current.subject.context, current.caps, next.decisionQuery())
+            val replacement = sharedPlaybackPlan(subject, result, next, current.request.playback_id, UUID.randomUUID().toString(), allowDirect)
+            attach(replacement, subject.resumeMs, playWhenReady) {
+                !closing && (!stopped || explicitRetry)
+            }
+        } catch (error: SharedDeliveryFailure) {
+            answer(error.answer)
+            throw error
+        }
+        if (keepAuto) selection.value = next.copy(quality = PlaybackQuality.Auto)
     }
 
     /** Start, attach, then release the predecessor: make before break. */
@@ -696,7 +908,7 @@ internal class SharedPlaybackOwner(
                 started = direct
                 try {
                     check(permitted())
-                    renderer.attachDirect(client.directUrl(direct), positionMs, playWhenReady)
+                    renderer.attachDirect(client.directUrl(direct), positionMs, if (session == null) playWhenReady else intent.playbackRequested)
                     commit(next, direct, null)
                 } catch (error: Throwable) {
                     kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { runCatching { client.end(direct) } }
@@ -726,9 +938,9 @@ internal class SharedPlaybackOwner(
         val started = startOnce(ladder, permitted) { client.start(next.subject.context, next.request) }
         try {
             check(permitted())
-            renderer.attachHls(client.playlistUrl(started), positionMs, playWhenReady, started.start.response)
+            renderer.attachHls(client.playlistUrl(started), positionMs, if (session == null) playWhenReady else intent.playbackRequested, started.start.response)
             commit(next, started, SharedControlChannel(client, started, clientInstanceId,
-                sharedControlCapabilities(next.caps, preparedHandoff), prepared = preparedHandoff))
+                sharedControlCapabilities(next.caps, preparedHandoff), prepared = preparedHandoff, onAnswer = ::answer))
             return started
         } catch (error: Throwable) {
             kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { runCatching { client.end(started) } }
@@ -738,7 +950,13 @@ internal class SharedPlaybackOwner(
 
     private fun commit(next: SharedPlaybackPlan, started: SharedBoundSession, control: SharedControlChannel?) {
         plan = next; session = started; channel = control
+        delivery.guard.invalidateForPlaybackAttempt()
+        delivery.budget.seed((started as? SharedStartedPlayback)?.start?.response?.height)
+        controlWaiting = false; mediaWaiting = false; retryAtMs = 0; mediaRetryAtMs = 0
+        recoveryPending = false; reconnecting.value = false; revoked.value = false; exhausted.value = false
+        retiredWhilePlaying.value = false
         sessionEnded = false; directRestartEarned = false
+        intent.pendingSeek?.let { intent.markExecuted(it.sequence) }
         selection.value = next.selection; direct.value = started is SharedStartedDirect
         publishCaptionReadBinding(next, started)
         statusSummary.value = null; failure.value = null
@@ -777,7 +995,7 @@ internal class SharedPlaybackOwner(
         val current = session; val plan = plan
         // A successor that was switched to but never settled is B's to retire
         // only if the commit landed; end it explicitly so nothing is left.
-        val unsettled = handoff?.takeIf { it.ledger.isSwitched }?.successor
+        val unsettled = handoff?.takeIf { it.settling }?.successor
         handoff = null
         if (current != null && plan != null) {
             val view = renderer.snapshot()

@@ -16,6 +16,9 @@ use std::{net::IpAddr, sync::Arc};
 use tower::ServiceExt;
 use uuid::Uuid;
 
+#[path = "shared_receiver_shaped_link.rs"]
+pub(crate) mod shaped_link;
+
 pub(crate) struct RealReceiverFixture {
     pub state: crate::state::AppState,
     pub source: RealSourceStartFixture,
@@ -442,6 +445,16 @@ async fn sharing_receiver_real_pinned_source_h1_b_h1_h2_start_resources_and_conf
         .parse()
         .expect("fixture IP");
     assert!(plurx_core::sharing::is_tailnet_address(address));
+    let profile = std::env::var_os("PLURX_SHARING_LINK_MBPS").map(|rate| shaped_link::Profile {
+        mbps: rate
+            .to_str()
+            .expect("UTF-8 rate")
+            .parse()
+            .expect("link Mb/s"),
+        delay: std::time::Duration::from_millis(80),
+        loss_percent: 1,
+        outage: None,
+    });
     for h2 in [false, true] {
         let fixture_body_budget =
             crate::transcode::TranscodeManager::source_fixture_body_budget().await;
@@ -453,6 +466,7 @@ async fn sharing_receiver_real_pinned_source_h1_b_h1_h2_start_resources_and_conf
                 SourceFixtureMode::RangeCopy,
                 None,
                 false,
+                profile,
                 fixture_body_budget,
             )),
         )
@@ -469,6 +483,7 @@ async fn sharing_receiver_real_pinned_source_h1_b_h1_h2_start_resources_and_conf
             SourceFixtureMode::RangeCopy,
             Some(false),
             false,
+            None,
             fixture_body_budget,
         )),
     )
@@ -484,6 +499,7 @@ async fn sharing_receiver_real_pinned_source_h1_b_h1_h2_start_resources_and_conf
             SourceFixtureMode::RangeCopy,
             Some(true),
             false,
+            None,
             fixture_body_budget,
         )),
     )
@@ -514,6 +530,7 @@ async fn sharing_receiver_real_pinned_source_encoded_and_native_lanes_through_b(
                     mode,
                     None,
                     false,
+                    None,
                     fixture_body_budget,
                 )),
             )
@@ -540,6 +557,7 @@ async fn sharing_receiver_real_pinned_caption_reuses_session_admission() {
             SourceFixtureMode::RangeNativeCopy,
             None,
             true,
+            None,
             budget,
         )),
     )
@@ -596,6 +614,7 @@ async fn actual_pinned_playback(
     mode: SourceFixtureMode,
     endpoint_failure: Option<bool>,
     check_caption_admission: bool,
+    profile: Option<shaped_link::Profile>,
     fixture_body_budget: tokio::sync::OwnedSemaphorePermit,
 ) {
     use axum::http::StatusCode;
@@ -614,6 +633,14 @@ async fn actual_pinned_playback(
     let source_listener = tokio::net::TcpListener::bind((address, 0))
         .await
         .expect("actual Source CGNAT listener");
+    let link = match profile {
+        Some(profile) => Some(
+            shaped_link::Link::between(&source_listener, profile)
+                .await
+                .expect("shaped Receiver to Source link"),
+        ),
+        None => None,
+    };
     let endpoint = Endpoint {
         ipv4: match address {
             IpAddr::V4(ip) => ip,
@@ -621,7 +648,10 @@ async fn actual_pinned_playback(
         },
         ipv6: None,
         ts_fqdn: "source.fixture.ts.net".into(),
-        port: source_listener.local_addr().expect("Source bind").port(),
+        port: link.as_ref().map_or_else(
+            || source_listener.local_addr().expect("Source bind").port(),
+            |link| link.endpoint.port(),
+        ),
         spki_sha256: pin,
     };
     // Actual HTTP-arrival diagnostics only, never no-admission/settlement proof.
