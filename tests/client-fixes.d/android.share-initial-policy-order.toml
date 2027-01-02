@@ -1,0 +1,8 @@
+# Initial defaults could replace a fresher share value by arriving after it.
+[[fixes]]
+id = "android.share-initial-policy-order"
+commits = ["1fb04d4758e852ab3d0befb7a6b4a11c61be2379"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/SharedLimitsEditor.kt"
+source_anchor = "val firstLoad = saved == null && !conflict"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/SharedLimitsScreenshotTest.kt"
+test_anchor = "fun lateInitialDefaultsCannotReplaceTheCurrentShareResponse()"
