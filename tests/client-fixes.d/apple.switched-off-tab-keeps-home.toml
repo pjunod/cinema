@@ -1,0 +1,9 @@
+# Switching off the feature of the open tab closed the app on iPhone and iPad: every other
+# tab was hidden, so for one update the tab view had none.
+[[fixes]]
+id = "apple.switched-off-tab-keeps-home"
+commits = ["7d5263bf84394ac8005c8877196fcd5a96fa50f7"]
+source = "clients/apple/Sources/ViewerDestinationHost.swift"
+source_anchor = "visibleTabs.contains(selection) ? selection : .home"
+test = "clients/apple/Tests/EncoreTouchScreensTests.swift"
+test_anchor = "func testFullScreenGoesWithItsPage() throws {"
