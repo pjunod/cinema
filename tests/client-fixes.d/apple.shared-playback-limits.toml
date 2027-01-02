@@ -1,7 +1,7 @@
 # Pre-play limits and the one-start original override.
 [[fixes]]
 id = "apple.shared-playback-title-limits"
-commits = ["90f3ae438a68dca71b4eb3619cb0e809ebc9474c"]
+commits = ["6130e2b5d84799ae6c0c7c7de046fe9608f9ed48"]
 source = "clients/apple/Sources/SharedPlaybackLimits.swift"
 source_anchor = "static func make(_ decision: SharedDecision, server: String) -> Self"
 test = "clients/apple/Tests/SharedPlaybackModelsTests.swift"
@@ -10,7 +10,7 @@ test_anchor = "func testSharingLimitDecisionAndOriginalOverride() throws"
 # Device Quality could lock the viewer out of higher rungs.
 [[fixes]]
 id = "apple.shared-playback-device-preference"
-commits = ["3b75e224abc8abd4432076231520fc8ab25f1075"]
+commits = ["3bb478e82f11a803316c803e396b5cd1fa41b43e"]
 source = "clients/apple/Sources/SharedPlaybackLimits.swift"
 source_anchor = "func restriction(_ quality: PlaybackQuality) -> String?"
 test = "clients/apple/Tests/SharedPlaybackModelsTests.swift"

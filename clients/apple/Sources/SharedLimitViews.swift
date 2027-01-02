@@ -368,7 +368,7 @@ struct SharedDefaultsForm: View {
     @Environment(\.dynamicTypeSize) private var type
 
     private var columns: [GridItem] {
-        Array(repeating: GridItem(.flexible(), spacing: 18), count: width == .regular && !type.isAccessibilitySize ? 2 : 1)
+        Array(repeating: GridItem(.flexible(), spacing: 18, alignment: .top), count: width == .regular && !type.isAccessibilitySize ? 2 : 1)
     }
 
     var body: some View {
