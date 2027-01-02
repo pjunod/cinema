@@ -1,0 +1,8 @@
+# Android added absent fixed rungs and disabled Original for a processing-only reduction.
+[[fixes]]
+id = "android.sharing-quality-only-offered-rows"
+commits = ["60d1ed8d4f2e5fa247b5c4809d3f4861ac9792bd"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/SharedQualityLimits.kt"
+source_anchor = "internal fun sharedQualityRows("
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/SharedLimitsTest.kt"
+test_anchor = "fun verdictAndQualityFollowDecision()"
