@@ -5,19 +5,17 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import tv.plurx.app.data.*
 
-/** One read for the import, independent of pagination, sort and card composition. */
-@Composable
-internal fun rememberLibraryLimits(id: String?): ShareLimitsReply? {
-    if (id == null) return null
-    return key(id, Session.playbackAuthorization().generation) {
-        produceState<ShareLimitsReply?>(null) {
-            value = catchingUnlessCancelled { SharedLibraryClient.create().limits(id) }.getOrNull()
-        }.value
-    }
+/** Viewer-safe catalogue facts, scoped to the assignment. Never consult the management API here.
+ * Absent on older servers and until the C6 receiver projection is available.
+ */
+internal data class CatalogueLimits(val effective: SharedLimits, val source: SharedLimits?) {
+    val combined = source?.restrict(effective) ?: effective
 }
 
+internal val LocalCatalogueLimits = staticCompositionLocalOf<Map<SharedLibraryIdentity, CatalogueLimits>> { emptyMap() }
+
 @Composable
-internal fun LibraryLimitsHeading(row: ShareLimitsReply) {
+internal fun LibraryLimitsHeading(row: CatalogueLimits) {
     val value = row.combined
     val facts = listOfNotNull(
         value.max_height?.let { "Up to " + pixels(it) }, value.max_bitrate_kbps?.let(::rate),
@@ -26,7 +24,7 @@ internal fun LibraryLimitsHeading(row: ShareLimitsReply) {
 }
 
 /** Only advertised catalogue facts. A missing height or unknown HDR fallback is not a rendition. */
-internal fun deliveredBadge(height: Int?, range: String?, row: ShareLimitsReply?): String? {
+internal fun deliveredBadge(height: Int?, range: String?, row: CatalogueLimits?): String? {
     if (height == null || row == null) return null
     val limit = row.combined
     val target = limit.max_height?.takeIf { height > it }

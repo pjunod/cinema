@@ -203,9 +203,6 @@ internal class SharedLibraryClient private constructor(private val auth: Session
     }
     suspend fun settings(): Boolean = json.decodeFromJsonElement<SharingSetting>(request("sharing/settings")).enabled
     suspend fun save(enabled: Boolean): Boolean = json.decodeFromJsonElement<SharingSetting>(request("sharing/settings", enabled = enabled)).enabled.also { require(it == enabled) }
-    suspend fun limits(importId: String): ShareLimitsReply =
-        json.decodeFromJsonElement(request(shareLimitsPath(importId, source = false)))
-
     suspend fun management(kind: String): JsonObject { require(kind in setOf("status", "imports", "exports")); return request("sharing/$kind") }
     @Serializable private data class SharingSetting(val enabled: Boolean)
     companion object {

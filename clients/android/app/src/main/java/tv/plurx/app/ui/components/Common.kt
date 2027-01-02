@@ -149,7 +149,7 @@ internal fun PosterCard(
     markShared: Boolean = false,
     /** The whole companion-remote id, for a card that has one of its own wherever it stands. */
     remoteName: String? = null,
-    shareLimits: tv.plurx.app.data.ShareLimitsReply? = null,
+    shareLimits: tv.plurx.app.ui.CatalogueLimits? = null,
     onClick: () -> Unit,
 ) {
     var focused by remember { mutableStateOf(false) }

@@ -239,7 +239,7 @@ private fun SharedLibraryItems(route: SharedBrowseRoute.Library, onItem: (Shared
     val visibleItems = if (currentQuery) browse.items else emptyList()
     val nextPage = currentQuery && browse.nextCursor != null
     val currentItems by rememberUpdatedState(visibleItems)
-    val limits = rememberLibraryLimits(route.row.identity.import_id)
+    val limits = LocalCatalogueLimits.current[route.row.identity]
     val itemOffset = 2 + if (error != null) 1 else 0
     RemoteOrder(listOf("shared:back") + visibleItems.take(16380).map { "shared-item:" + it.reference } + (if (nextPage) listOf("shared:more") else emptyList()) + "shared:refresh") { key ->
         val index = currentItems.indexOfFirst { "shared-item:" + it.reference == key }

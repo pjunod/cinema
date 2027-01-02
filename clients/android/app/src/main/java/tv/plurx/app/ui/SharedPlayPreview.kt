@@ -76,7 +76,7 @@ internal fun refusalPreview(code: String?, server: String, policy: SharedLimits?
         "sharing_limits_not_offered" -> {
             val cap = policy?.max_height
             val resolution = if (cap != null && height != null && height > cap) " allows up to ${pixels(cap)} and" else ""
-            val request = if (resolution.isNotEmpty()) pixels(requireNotNull(height)) else "this title"
+            val request = height?.takeIf { it in 1..65535 }?.let(::pixels) ?: "this title"
             PlayPreview("Can't play on this share", "Over $who's limits",
                 "$server$resolution does not convert titles that are over its limits. Ask $who to allow $request or conversion for your share.", refused = true)
         }
@@ -242,7 +242,8 @@ internal fun rememberFilePreview(
     val selection = SharedSelection(quality, tracks.audio?.toInt(), tracks.subtitle?.index?.toInt())
     val app = LocalContext.current.applicationContext
     val session = Session.playbackAuthorization().generation
-    val preview by key(shared, selection, session, serverName, file?.height, file?.hdr_format) {
+    val source = LocalCatalogueLimits.current[shared.item.library]?.source
+    val preview by key(shared, selection, session, serverName, file?.height, file?.hdr_format, source) {
         produceState<PlayPreview?>(null) {
             value = try {
                 val context = PlaybackFileContext.authenticatedDetail(shared.item, shared.file_id)
@@ -253,7 +254,7 @@ internal fun rememberFilePreview(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                refusalPreview((failure as? RefusalException)?.code, serverName, height = file?.height?.toInt())
+                refusalPreview((failure as? RefusalException)?.code, serverName, policy = source, height = file?.height?.toInt())
             }
         }
     }

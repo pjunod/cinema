@@ -169,7 +169,7 @@ internal fun LibraryScreen(
     val libraryKey = source.key
     // Its server orders, filters and searches for it; this server's titles are narrowed here.
     val shared = source as? SharedLibrarySource
-    val limits = rememberLibraryLimits(shared?.library?.identity?.import_id)
+    val limits = shared?.library?.identity?.let { LocalCatalogueLimits.current[it] }
     val formFactor = currentFormFactor()
     val side = pageSide()
     // Retained across configuration changes and process death: a rotation, or
