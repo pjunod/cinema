@@ -1311,9 +1311,9 @@ impl TranscodeManager {
         format!("{}:{}:{}", file.path.display(), file.size, file.mtime)
     }
 
-    /// The remembered Profile 5 pixel verdict for `file`, for tests outside
-    /// the transcode module.
-    #[cfg(any(test, feature = "test-support"))]
+    /// Read the cached Profile 5 pixel verdict without starting a proof.
+    /// A preview may rule out a known failure. Only a Start can establish
+    /// a missing verdict for shared playback.
     pub fn dovi_proof_verdict(&self, file: &plurx_core::domain::MediaFile) -> Option<bool> {
         self.dovi_proofs.verdict(&Self::dovi_proof_key(file))
     }

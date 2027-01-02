@@ -10228,7 +10228,7 @@ async fn plan_source_playback(
     ))
     .await?;
     policy.decision(&mut decision)?;
-    policy.prepare(&mut body, &mut decision)?;
+    policy.prepare(&file, &mut body, &mut decision)?;
     let node = super::super::stream::render_caps_from_snapshot(state, &snapshot);
     let review = review_client_plan(
         caps,

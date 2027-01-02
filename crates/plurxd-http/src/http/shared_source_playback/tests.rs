@@ -304,7 +304,7 @@ async fn sharing_limits_direct_refuses_original_and_policy_edits_preserve_reques
     let client = fixture.selected.local_client().expect("fixture store");
     client
         .execute(
-            "INSERT OR REPLACE INTO settings(key,value) VALUES('sharing.limits.source_default',$1)",
+            "INSERT OR REPLACE INTO settings(key,value,updated_at) VALUES('sharing.limits.source_default',$1,1000)",
             hiqlite::params!(r#"{"max_bitrate_kbps":1}"#),
         )
         .await
@@ -375,7 +375,7 @@ async fn sharing_source_http_direct_claim_observes_members_after_slow_preparatio
         .local_client()
         .expect("fixture store")
         .execute(
-            "INSERT OR REPLACE INTO settings(key,value) VALUES('sharing.limits.source_default',$1)",
+            "INSERT OR REPLACE INTO settings(key,value,updated_at) VALUES('sharing.limits.source_default',$1,1000)",
             hiqlite::params!(r#"{"max_bitrate_kbps":1}"#),
         )
         .await

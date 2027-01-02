@@ -613,6 +613,9 @@ impl PeerConnection {
             if payload.is_some() {
                 request = request.header(header::CONTENT_TYPE, "application/json");
             }
+            if self.playback_limits && matches!(budget, ResponseBudget::Decision) {
+                request = request.header(PLAYBACK_LIMITS_HEADER, "v1");
+            }
             if matches!(budget, ResponseBudget::Catalogue) {
                 request = request.header(ARTWORK_REVISION_HEADER, "1");
             }
@@ -1254,7 +1257,7 @@ mod tests {
             audio: Some(2), subtitle: Some(3), audio_offset_ms: Some(-100), force: None,
         };
         let credential = plurx_core::sharing::new_secret().expect("credential");
-        for case in 0..13 {
+        for case in 0..14 {
             let mut payload =
                 serde_json::json!({"protocol":1,"reference":input.reference,"decision":{}});
             match case {
@@ -1269,10 +1272,13 @@ mod tests {
                 9 => {
                     payload["decision"] = serde_json::json!(["x".repeat(CATALOGUE_RESPONSE_BYTES)])
                 }
-                10..=12 => {
+                10..=13 => {
                     let mut limits = plurx_core::sharing_limits::LimitsBlock::default();
-                    if case == 12 {
-                        limits.reduced = vec![plurx_core::sharing_limits::Reduction::Resolution; 6];
+                    if case >= 12 {
+                        limits.reduced = vec![
+                            plurx_core::sharing_limits::Reduction::Resolution;
+                            if case == 12 { 6 } else { 2 }
+                        ];
                     }
                     payload["limits"] = serde_json::json!(limits);
                 }
@@ -1285,11 +1291,19 @@ mod tests {
             };
             let (mut peer, requests, server) = fixture(status, payload).await;
             peer.playback_limits = case >= 11;
+            let reply = peer.file_decision(&credential, &input).await;
             assert_eq!(
-                peer.file_decision(&credential, &input).await.is_ok(),
+                reply.is_ok(),
                 matches!(case, 0 | 11),
                 "closed envelope {case}"
             );
+            if let Ok(reply) = reply {
+                assert_eq!(
+                    reply.limits.is_some(),
+                    peer.playback_limits,
+                    "only a negotiated decision affirms v1"
+                );
+            }
             {
                 let requests = requests.lock().expect("requests");
                 assert_eq!(requests.len(), 1, "no redirect or replacement request");

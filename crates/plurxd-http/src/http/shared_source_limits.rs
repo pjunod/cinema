@@ -206,7 +206,12 @@ impl SourcePolicy {
 
     // The link planner budgets the negotiated audio layout. Preserve that
     // allowance on a manual step down as well as on Auto.
-    fn capped_rung(decision: &DecisionResponse, height: i64, max: u32) -> Result<Rung, ApiError> {
+    fn capped_rung(
+        file: &MediaFile,
+        decision: &DecisionResponse,
+        height: i64,
+        max: u32,
+    ) -> Result<Rung, ApiError> {
         let (budget, audio) = match decision.shared_rung {
             Some(r) => (
                 r.peak_kbps.min(max),
@@ -214,20 +219,20 @@ impl SourcePolicy {
             ),
             None => (max, decision.decision.delivered_audio.budget_kbps()),
         };
-        transcode::shared_encode_rung_with_audio(height, budget, audio).ok_or_else(unsatisfiable)
+        transcode::shared_encode_rung_with_width(height, budget, audio, |h| {
+            plurx_core::transcode::output_size(file, h).map(|(width, _)| width)
+        })
+        .ok_or_else(unsatisfiable)
     }
 
     pub fn decision(&self, decision: &mut DecisionResponse) -> Result<(), ApiError> {
         let limits = self.block.effective;
         let encode = if decision.decision.method == PlaybackMethod::Transcode {
             let height = self.ceiling(decision.shared_rung.map(|r| r.height));
-            if let Some(max) = limits.max_bitrate_kbps.or_else(|| {
-                decision
-                    .shared_rung
-                    .filter(|r| r.height > height)
-                    .map(|r| r.peak_kbps)
-            }) {
-                decision.shared_rung = Some(Self::capped_rung(decision, height, max)?);
+            // Auto has already considered the actual output width, selected
+            // audio and decoder. A capped encode must carry that exact proof.
+            if limits.max_bitrate_kbps.is_some() && decision.shared_rung.is_none() {
+                return Err(unsatisfiable());
             }
             Some(
                 decision
@@ -267,6 +272,7 @@ impl SourcePolicy {
 
     pub fn prepare(
         &self,
+        file: &MediaFile,
         body: &mut CreateSession,
         decision: &mut DecisionResponse,
     ) -> Result<(), ApiError> {
@@ -297,7 +303,10 @@ impl SourcePolicy {
                 height = height.min(rung.height);
             }
             if let Some(max) = limits.max_bitrate_kbps {
-                let rung = Self::capped_rung(decision, height, max)?;
+                let rung = match decision.shared_rung {
+                    Some(r) if r.height == height && r.peak_kbps <= max => r,
+                    _ => Self::capped_rung(file, decision, height, max)?,
+                };
                 body.split_audio = Some(false);
                 height = rung.height;
                 decision.shared_rung = Some(rung);
