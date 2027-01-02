@@ -604,3 +604,30 @@ test("Original bypasses learned Auto limits and survives the shared Start with a
  await ctx.decideForPlay({...attempt,sharedOriginal:false});
  assert.deepEqual(forces,["original","auto","transcode"],"the next launch still uses the stored Auto limit");
 });
+
+test("title previews retain the HDR10 transcode selected for a share cap or link speed",async()=>{
+ const preview=vm.createContext({esc:String});
+ vm.runInContext(fs.readFileSync(WEB+"pages/shared-libraries.js","utf8"),preview);
+ const fileId="77",generation="1";
+ const {file_id,reference}=JSON.parse(wire(fileId,generation));
+ for(const capped of [true,false]){
+  const decision={file_id,reference,
+   method:"transcode",delivery:{mode:"transcode",sessions_url:base+"/hls/sessions"},play_url:base+"/hls/sessions",
+   source:{height:2160,dynamic_range:capped?"dv":"hdr10"},delivered_dynamic_range:"hdr10",
+   target_height:capped?1080:2160,
+   limits:capped?{effective:{max_height:1080,max_bitrate_kbps:20000,allow_hdr:true,allow_dolby_vision:false},
+     reduced:["resolution","bitrate","dolby_vision"],
+     bound_by:{max_height:"source",max_bitrate_kbps:"source",allow_dolby_vision:"source"}}:
+     {effective:{},reduced:[],bound_by:{}},
+   fit:{measured:true,link_kbps:38000,original_kbps:capped?78000:66000,delivered_kbps:capped?12000:25000,link_bound:!capped}
+  };
+  const h=harness((url,o)=>response(o.method==="GET"?detail(fileId,generation):JSON.stringify(decision),url));
+  const file=(await h.details(ref)).files[0].context;
+  const plan=preview.sharedLimitPlan(await h.decision(file),capped?"Maya":"Tom");
+  const html=preview.sharedPlanHtml(plan);
+  assert.match(html,capped?/Plays in 1080p HDR10/:/Plays in 4K HDR10 at 25 Mb\/s/);
+  assert.match(html,/Transcode/);
+  assert.match(html,capped?/1080p and 20 Mb\/s/:/Auto picked/);
+  assert.doesNotMatch(html,/SDR|Direct Stream/);
+ }
+});
