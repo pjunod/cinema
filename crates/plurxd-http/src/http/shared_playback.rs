@@ -302,7 +302,7 @@ fn source_link_fit(
         link_kbps,
         delivered_kbps,
         original_kbps,
-        link_bound: decision.shared_rung.is_some() && original_fits != Some(true),
+        link_bound: decision.shared_link_bound,
         original_fits,
     }
 }

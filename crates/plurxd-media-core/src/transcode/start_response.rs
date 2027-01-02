@@ -316,6 +316,8 @@ pub struct DecisionResponse {
     pub shared_rung: Option<super::Rung>,
     #[serde(skip)]
     pub shared_peak_kbps: Option<u32>,
+    #[serde(skip)]
+    pub shared_link_bound: bool,
 
     /// Metadata preserved by original-file delivery. This is delivery evidence,
     /// not a claim of server processing or measured panel output; clients must

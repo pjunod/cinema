@@ -978,6 +978,7 @@ fn decision_body_carries_the_delivered_dolby_vision_profile_at_top_level() {
         serde_json::to_value(DecisionResponse {
             shared_rung: None,
             shared_peak_kbps: None,
+            shared_link_bound: false,
             enhancement: direct_enhancement(&file, &decision, &delivery, None),
             display_aware_auto_protocol: Some("route-v1".to_owned()),
             quality_candidate_id: None,
@@ -1479,6 +1480,39 @@ fn explicit_dolby_vision_profiles_override_the_legacy_all_profiles_bit() {
     assert!(!profile.supports_dolby_vision);
     assert_eq!(profile.dolby_vision_profiles, vec![5, 8]);
     assert!(profile.remux_dolby_vision);
+}
+
+#[test]
+fn shared_link_bound_reports_only_a_change_to_the_encode() {
+    let mut file = hevc_file(None);
+    file.height = Some(1600);
+    let mut q = Caps {
+        caps_v2: Some(
+            serde_json::from_value(serde_json::json!({
+                "v":2, "video":[{"codec":"h264","max_height":2160,"present":["sdr"]}],
+                "audio":["aac"], "containers":["mp4"], "transports":["hls"]
+            }))
+            .unwrap(),
+        ),
+        ..Default::default()
+    };
+    // The decoder needs AVC regardless of the original HEVC peak.
+    let choose = |q: &Caps, rate| {
+        let (rung, bound) = shared_auto_encode(
+            &file,
+            q,
+            1600,
+            crate::transcode::shared_link_budget(rate),
+            160,
+            false,
+        )
+        .unwrap();
+        (rung.height, rung.total_kbps, bound)
+    };
+    assert_eq!(choose(&q, 150_000), (1600, 64_160, false));
+    assert_eq!(choose(&q, 60_000), (1600, 28_160, true));
+    q.shared_max_kbps = Some(48_000);
+    assert_eq!(choose(&q, 60_000), (1600, 28_160, false));
 }
 
 #[test]

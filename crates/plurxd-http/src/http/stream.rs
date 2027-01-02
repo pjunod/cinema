@@ -1639,46 +1639,54 @@ fn shared_auto_encode(
     budget: u32,
     audio: u32,
     hdr: bool,
-) -> Option<crate::transcode::Rung> {
+) -> Option<(crate::transcode::Rung, bool)> {
     use crate::transcode::{
         shared_encode_rung_with_audio, shared_encode_rung_with_width, LADDER_HEIGHTS, MIN_HEIGHT,
     };
     let caps = q.caps_v2.as_ref()?;
     let floor = shared_encode_rung_with_audio(MIN_HEIGHT, u32::MAX, audio)?;
-    let budget = budget
-        .max(floor.peak_kbps)
-        .min(q.shared_max_kbps.unwrap_or(u32::MAX));
     let codec = if hdr { "hevc" } else { "h264" };
-    caps.video
-        .iter()
-        .filter(|v| v.codec == codec)
-        .filter_map(|entry| {
-            let rate_limit = entry.max_bitrate_bps.map_or(u32::MAX, |bps| {
-                u32::try_from(bps.max(0) / 1000).unwrap_or(u32::MAX)
-            });
-            let mut height = ceiling;
-            loop {
-                let rung =
-                    shared_encode_rung_with_width(height, budget.min(rate_limit), audio, |h| {
-                        plurx_core::transcode::output_size(file, h).map(|(width, _)| width)
-                    })?;
-                let (width, height_px) = plurx_core::transcode::output_size(file, rung.height)?;
-                if caps.video_geometry_admission(
-                    entry,
-                    u32::try_from(width).ok()?,
-                    u32::try_from(height_px).ok()?,
-                    None,
-                ) != Some(false)
-                {
-                    return Some(rung);
+    let choose = |available: u32| {
+        let budget = available
+            .max(floor.peak_kbps)
+            .min(q.shared_max_kbps.unwrap_or(u32::MAX));
+        caps.video
+            .iter()
+            .filter(|v| v.codec == codec)
+            .filter_map(|entry| {
+                let rate_limit = entry.max_bitrate_bps.map_or(u32::MAX, |bps| {
+                    u32::try_from(bps.max(0) / 1000).unwrap_or(u32::MAX)
+                });
+                let mut height = ceiling;
+                loop {
+                    let rung = shared_encode_rung_with_width(
+                        height,
+                        budget.min(rate_limit),
+                        audio,
+                        |h| plurx_core::transcode::output_size(file, h).map(|(width, _)| width),
+                    )?;
+                    let (width, height_px) = plurx_core::transcode::output_size(file, rung.height)?;
+                    if caps.video_geometry_admission(
+                        entry,
+                        u32::try_from(width).ok()?,
+                        u32::try_from(height_px).ok()?,
+                        None,
+                    ) != Some(false)
+                    {
+                        return Some(rung);
+                    }
+                    height = LADDER_HEIGHTS
+                        .into_iter()
+                        .rev()
+                        .find(|h| *h < rung.height)?;
                 }
-                height = LADDER_HEIGHTS
-                    .into_iter()
-                    .rev()
-                    .find(|h| *h < rung.height)?;
-            }
-        })
-        .max_by_key(|rung| (rung.height, rung.total_kbps))
+            })
+            .max_by_key(|rung| (rung.height, rung.total_kbps))
+    };
+    // An encode already required by the codec may be limited by the device
+    // or server alone. Keep both constraints in the comparison.
+    let rung = choose(budget)?;
+    Some((rung, choose(u32::MAX) != Some(rung)))
 }
 
 /// The actual engine for both local and authorized Source media. Source callers
@@ -1792,6 +1800,7 @@ async fn decision_for_file(
         .shared_link
         .filter(|_| matches!(marker_policy, PlanningReadPolicy::StoredSourceEvidence));
     let mut shared_peak_kbps = None;
+    let mut shared_link_bound = false;
     let mut shared_indexed = None;
     let mut shared_probe = None;
     if let Some(link) = source_link {
@@ -1821,6 +1830,7 @@ async fn decision_for_file(
             && shared_peak_kbps
                 .is_none_or(|peak| peak > crate::transcode::shared_link_budget(link.down_kbps))
         {
+            shared_link_bound = true;
             decision = playback::decide_forced(
                 &file,
                 &q.profile(decision_now_ms),
@@ -2333,25 +2343,24 @@ async fn decision_for_file(
         )
         .budget_kbps();
         let budget = crate::transcode::shared_link_budget(link.down_kbps);
-        Some(
-            shared_auto_encode(
-                &file,
-                &q,
-                fallback_height,
-                budget,
-                audio,
-                decision.delivered_dynamic_range == "hdr10",
-            )
-            .ok_or_else(|| {
-                ApiError::Conflict("no shared encode fits the decoder and limits".into())
-            })?,
+        let (rung, constrained) = shared_auto_encode(
+            &file,
+            &q,
+            fallback_height,
+            budget,
+            audio,
+            decision.delivered_dynamic_range == "hdr10",
         )
+        .ok_or_else(|| ApiError::Conflict("no shared encode fits the decoder and limits".into()))?;
+        shared_link_bound |= constrained;
+        Some(rung)
     } else {
         None
     };
     Ok(DecisionResponse {
         shared_rung,
         shared_peak_kbps,
+        shared_link_bound,
         enhancement: direct_enhancement(
             &file,
             &decision,
