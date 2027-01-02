@@ -3936,6 +3936,7 @@ async fn sharing_catalogue_detail_presentation_is_opt_in_and_uses_cached_public_
 
 async fn source_policy_fixture(
     height: i64,
+    hdr10: bool,
     tracks: Value,
 ) -> (
     BodyFixture,
@@ -3982,6 +3983,14 @@ async fn source_policy_fixture(
             rusqlite::params![height * 16 / 9, height, tracks.to_string()],
         )
         .expect("Source tracks");
+    if hdr10 {
+        writer
+            .execute(
+                "UPDATE files SET video_codec='hevc',bit_depth=10,hdr='hdr10' WHERE id=0",
+                [],
+            )
+            .expect("HDR title");
+    }
     let hash = secret_hash(SecretDomain::Grant, &fixture.secret);
     let SourceDetailsRead::Authorized(witness) = fixture
         .state
@@ -4030,7 +4039,7 @@ async fn check_source_auto(
         shared_playback::{source_decision, SourceDecisionRequest},
     };
     let _serial = BODY_FIXTURES.lock().await;
-    let (fixture, target, headers) = source_policy_fixture(2160, tracks).await;
+    let (fixture, target, headers) = source_policy_fixture(2160, false, tracks).await;
     let writer = rusqlite::Connection::open(&fixture.path).expect("writer");
     writer
         .execute(
@@ -4109,6 +4118,130 @@ async fn check_source_auto(
 }
 
 #[tokio::test]
+async fn sharing_limits_over_limit_original_retains_link_for_auto_only() {
+    use super::super::{
+        hls::{prepare_source_playback, CreateSession},
+        shared_playback::{source_decision, SourceDecisionRequest},
+    };
+    use crate::sharing::decision_wire::LinkRate;
+    let _serial = BODY_FIXTURES.lock().await;
+    let (fixture, target, mut headers) = source_policy_fixture(1080, false, json!([])).await;
+    let writer = rusqlite::Connection::open(&fixture.path).unwrap();
+    writer
+        .execute(
+            "INSERT OR REPLACE INTO settings(key,value) VALUES('sharing.limits.source_default',?1)",
+            [json!({"max_height":720}).to_string()],
+        )
+        .unwrap();
+    let caps = json!({"v":2,"video":[{"codec":"h264","max_height":2160,"present":["sdr"]}],
+        "audio":["aac"],"containers":["mp4"],"transports":["hls","progressive"]});
+    let link = Some(LinkRate {
+        down_kbps: 5000,
+        age_ms: 100,
+    });
+    headers.insert("x-plurx-receiver-link", "v1".parse().unwrap());
+    let input = SourceDecisionRequest {
+        reference: target.clone(),
+        caps: serde_json::from_value(caps.clone()).unwrap(),
+        link,
+        audio: None,
+        subtitle: None,
+        audio_offset_ms: None,
+        force: Some("original".into()),
+    };
+    let response = source_decision(&fixture.state, &headers, input)
+        .await
+        .unwrap();
+    let preview: Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let top = &preview["decision"]["ladder"][0];
+    assert_eq!(top["height"], 480);
+    assert_eq!(top["peak_kbps"], 3000);
+    // Match the Receiver successor shapes. An explicit manual height
+    // remains independent of link adaptation.
+    for (original, expected) in [(true, 480), (false, 720)] {
+        let mut session: CreateSession = serde_json::from_value(json!({
+            "playback_id":"bounded-original","request_id":uuid::Uuid::new_v4(),
+            "presentation":"vod","caps":caps,"quality_auto":false,"copy":original,
+            "overrides":{"force":if original {"original"} else {"transcode"}}
+        }))
+        .unwrap();
+        session.height = (!original).then_some(720);
+        session.shared_link = link;
+        let start = prepare_source_playback(&fixture.state, &headers, target.clone(), session)
+            .await
+            .unwrap();
+        assert_eq!(start.resolved_height(), expected, "original={original}");
+        if original {
+            assert_eq!(
+                top["peak_kbps"],
+                start.decision().shared_rung.unwrap().peak_kbps
+            );
+            assert_eq!(start.start_ladder(1080)[0].height, expected);
+        }
+    }
+}
+
+#[tokio::test]
+async fn sharing_limits_manual_encode_respects_explicit_sdr() {
+    use super::super::hls::{prepare_source_playback, CreateSession};
+    use plurx_core::transcode::{EncoderCaps, Pipeline};
+    use std::sync::Arc;
+    let _serial = BODY_FIXTURES.lock().await;
+    let (fixture, target, headers) = source_policy_fixture(2160, true, json!([])).await;
+    let writer = rusqlite::Connection::open(&fixture.path).unwrap();
+    writer
+        .execute(
+            "INSERT OR REPLACE INTO settings(key,value) VALUES('sharing.limits.source_default',?1)",
+            [json!({"max_height":1080,"allow_hdr":true}).to_string()],
+        )
+        .unwrap();
+    let mut state = fixture.state.clone();
+    state.replace_transcode_for_test(Arc::new(
+        crate::transcode::TranscodeManager::new(
+            Arc::clone(&state.store),
+            fixture._directory.path().join("qsv"),
+            EncoderCaps {
+                qsv: true,
+                ..Default::default()
+            },
+            Pipeline::Cpu,
+        )
+        .with_hdr10_passthrough(true)
+        .with_hdr10_passthrough_qsv(true),
+    ));
+    Arc::make_mut(&mut state.system).hdr10_passthrough = true;
+    let caps = json!({"v":2,"video":[{"codec":"h264","max_height":2160,"present":["sdr"]},
+        {"codec":"hevc","profiles":["main10"],"max_height":2160,"present":["sdr","pq"]}],
+        "audio":["aac"],"containers":["mp4"],"transports":["hls","progressive"]});
+    for (auto, hdr) in [(false, true), (true, false), (false, false)] {
+        let session: CreateSession = serde_json::from_value(json!({
+            "playback_id":"bounded-grade","request_id":uuid::Uuid::new_v4(),"caps":caps,
+            "quality_auto":auto,"copy":false,"presentation":"vod","height":1080,
+            "hdr10":hdr,"overrides":{"force":"transcode"}
+        }))
+        .unwrap();
+        let start = prepare_source_playback(&state, &headers, target.clone(), session)
+            .await
+            .unwrap();
+        assert_eq!(start.resolved_height(), 1080);
+        assert_eq!(
+            start.request().hdr10,
+            hdr,
+            "auto={auto}, requested HDR={hdr}"
+        );
+        assert_eq!(
+            start.decision().decision.delivered_dynamic_range,
+            if hdr { "hdr10" } else { "sdr" }
+        );
+    }
+}
+
+#[tokio::test]
 async fn sharing_limits_auto_height_respects_the_decoder_without_link_or_peak() {
     check_source_auto(json!({"max_height":1080}), json!([]), None).await;
 }
@@ -4139,7 +4272,7 @@ async fn sharing_source_preparation_uses_complete_live_file_and_real_principal_e
         stream,
     };
     let _serial = BODY_FIXTURES.lock().await;
-    let (fixture, target, headers) = source_policy_fixture(1080, json!([])).await;
+    let (fixture, target, headers) = source_policy_fixture(1080, false, json!([])).await;
     let source = fixture._directory.path().join("prepared.mp4");
     let writer = rusqlite::Connection::open(&fixture.path).expect("writer");
     let caps:plurx_core::playback::DeviceCaps=serde_json::from_value(json!({"v":2,"video":[{"codec":"h264","max_height":2160,"present":["sdr"]}],"audio":["aac"],"containers":["mp4"],"transports":["hls","progressive"]})).expect("caps");

@@ -10208,6 +10208,13 @@ async fn plan_source_playback(
     policy.narrow(caps, &mut force, &mut planning);
     body.caps = Some(caps.clone());
     if let Some(overrides) = body.overrides.as_mut() {
+        // An Original successor also carries explicit copy and quality
+        // flags. Normalize the planning copy before deriving the Auto
+        // link budget. Leave the authenticated recipe and manual picks alone.
+        if overrides.force.as_deref() == Some("original") && overrides.force != force {
+            body.quality_auto = Some(true);
+            body.copy = None;
+        }
         overrides.force = force.clone();
     }
     body.shared_max_kbps = policy.block.effective.max_bitrate_kbps;
@@ -10215,6 +10222,9 @@ async fn plan_source_playback(
         shared_max_kbps: body.shared_max_kbps,
         shared_max_height: policy.height_bound(body.height.filter(|_| policy.bounded_encode())),
         shared_encode_only: policy.bounded_encode() && body.copy == Some(false),
+        // A bounded manual encode uses the shared grade chooser too.
+        hdr10t: (body.hdr10 == Some(false)).then_some(0),
+        shared_link: body.automatic_shared_link(),
         shared_no_dv_processing: policy.block.effective.allow_dv_processing == Some(false),
         caps_v2: Some(caps.clone()),
         audio: body.audio,
