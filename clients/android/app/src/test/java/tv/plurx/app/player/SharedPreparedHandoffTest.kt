@@ -21,6 +21,8 @@ class SharedPreparedHandoffTest {
     /** An incumbent whose film clock runs in real time while playing, and a parked successor. */
     private class Renderer(private val log: MutableList<String>) : SharedRenderer {
         private var base = 0L; private var since = System.nanoTime(); var active = false
+        var transfer: AutoCompletedTransfer? = null
+        override fun latestTransfer() = transfer
         var durationMs = 900_000L
         var successorDescriptor: tv.plurx.app.data.HlsStart? = null
         var successorAt: Long? = null; var switched = false; var successorReady = true; var frame: Long? = 1_800_000_000_000
@@ -100,6 +102,65 @@ class SharedPreparedHandoffTest {
         assertEquals(5_400_000L, successorFilmPositionMs(sharedMediaOriginMs(descriptor), 2_000))
         assertEquals(1, f.starts)
         owner.stop()
+    }
+
+    @Test fun slowFragmentStagesLowerHeightWithBufferAndUsesOfferedDeadline(): Unit = runBlocking {
+        val f = SharedFixture("421"); f.login()
+        val renderer = Renderer(f.log)
+        var now = 0L
+        val owner = SharedPlaybackOwner(this, { SharedDecisionClient.forTest(f.transport()) }, renderer,
+            preparedHandoff = true, clock = { now }, deadlineClock = { now })
+        try {
+            f.startReply = { index, _ ->
+                JsonObject(Json.parseToJsonElement(f.hlsReply(index)).jsonObject + ("height" to JsonPrimitive(1080))).toString()
+            }
+            owner.start(f.plan(f.context()))
+            f.decisionWire = { f.decision("transcode") }
+            f.control = { _, body -> 200 to offer(f, body, expiresInMs = 60_000) }
+            renderer.successorReady = false
+            val fast = AutoCompletedTransfer(1_000_000, 900, now, "https://b.test", true, false, null,
+                "https://b.test/api/v1/hls/${f.session(1)}/seg01.m4s", 2_000)
+            renderer.transfer = fast
+            owner.tickNow(false)
+            assertNull(renderer.successorAt)
+            renderer.transfer = fast.copy(bodyDurationMs = 4_000)
+            owner.tickNow(false)
+            until("stages while playing") { renderer.successorAt != null }
+            assertTrue(renderer.active)
+            assertEquals(1, f.starts)
+            assertEquals(720, f.body("control ${f.session(1)}", 1)["selection"]!!.jsonObject["quality"]!!.jsonObject["height"]!!.jsonPrimitive.int)
+            now = 25_000
+            delay(RENDEZVOUS_READY_POLL_MS * 3)
+            assertNotNull("server granted more than the old 20 seconds", renderer.successorAt)
+            now = 60_000
+            until("expired offer releases only the successor") { renderer.successorAt == null }
+            assertEquals(1, f.starts)
+            assertTrue(renderer.active)
+            assertEquals(PlaybackQuality.Auto, owner.selection.value?.quality)
+        } finally { owner.stop() }
+    }
+
+    @Test fun retiredPredecessorDuringCommitReplaysWithoutDeletingTheSuccessor(): Unit = runBlocking {
+        val f = SharedFixture("411"); f.login()
+        val renderer = Renderer(f.log)
+        val owner = owner(this, f, renderer)
+        try {
+            owner.start(f.plan(f.context()))
+            f.decisionWire = { f.decision("transcode") }
+            var attempts = 0
+            f.control = { _, body -> when {
+                ack(body)?.get("state")?.jsonPrimitive?.content == "committed" ->
+                    if (++attempts == 1) 410 to """{"code":"session_ended"}""" else 200 to f.accepted(body)
+                else -> 200 to offer(f, body)
+            } }
+            owner.change(manual720)
+            until("commit replay settles on the successor") { owner.currentSession?.sessionId == f.session(9) }
+            assertEquals(2, attempts)
+            assertFalse(owner.revoked.value)
+            assertTrue(renderer.active)
+            assertFalse(f.log.contains("delete ${f.session(9)}"))
+            assertEquals(1, f.starts)
+        } finally { owner.stop() }
     }
 
     @Test fun offeredSuccessorPrimesCommitsOnThePredecessorAndMovesControlAndProgress(): Unit = runBlocking {
@@ -229,7 +290,7 @@ class SharedPreparedHandoffTest {
         owner.change(manual720)
         val before = f.log.size
         owner.seek(60_000)
-        assertEquals(listOf("decision?force=transcode", "start", "attach hls https://b.test/api/v1/hls/${f.session(2)}/master.m3u8 @60000", "delete ${f.session(1)}"), f.log.drop(before))
+        assertEquals(listOf("seek 60000", "decision?force=transcode", "start", "attach hls https://b.test/api/v1/hls/${f.session(2)}/master.m3u8 @60000", "delete ${f.session(1)}"), f.log.drop(before))
         assertEquals(720, f.body("start", 1).getValue("height").jsonPrimitive.int)
         owner.stop()
     }

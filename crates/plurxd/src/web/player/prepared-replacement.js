@@ -764,6 +764,7 @@ function preparedHlsAttach(p,state,spare){
     ...(tgt.budgeted?{maxBufferSize:tgt.fwdBytes}:{}),
     ...(StockLoader?{loader:createPreparedHlsLoader(StockLoader,p,state)}:{}),
     fragLoadPolicy:vodClientContract().fragLoadPolicy,
+    ...(sharedPlaybackActive(p)?sharedHlsLoadPolicies():{}),
     // Told before the first fragment, exactly as the incumbent was: seeking
     // after attach downloads the opening of the successor and throws it away,
     // which on a prepared handoff is the entire cost the preparation exists to
@@ -882,11 +883,21 @@ function attachedPreparedHls(p,state){
 }
 function createPreparedHlsLoader(StockLoader,p,state){
   return class PlurxPreparedLoader extends StockLoader{
+    readystatechange(){
+      // The staging owns its own network failures until the session and
+      // delivered file context are both authoritative. In particular a
+      // retired spare cannot stop, or clear an outage on, the incumbent.
+      if(this.loader?.readyState===4&&state.hlsAdopted&&state.sharedContext
+        &&p.fileContext===state.sharedContext&&attachedPreparedHls(p,state)
+        &&sharedMediaReply(this,p,this.loader)) return;
+      return super.readystatechange();
+    }
     load(context,config,callbacks){
       this.plurxMediaProgress=null;
       return super.load(context,config,callbacks);
     }
     openAndSendXhr(xhr,context,config){
+      if(sharedPlaybackActive(p)) setSharedMediaBudget(xhr,context.url);
       if(context&&context.frag&&context.frag.type==='main'
         &&context.frag.duration>0&&typeof xhr.addEventListener==='function'){
         xhr.addEventListener('progress',event=>{
@@ -1038,7 +1049,12 @@ function preparedBufferedThroughMs(state,spare){
   return null;
 }
 function preparedQualityProofReady(p,state){
-  const id=p.directedChange?.autoMove?.candidateId;
+  const move=p.directedChange?.autoMove, id=move?.candidateId;
+  // A shared height offer has already been bound to its successor by
+  // preparedSharedSuccessor. It has no local candidate or transfer receipt.
+  // Verify the requested rung at both readiness and exposure.
+  if(state.sharedContext&&!id&&move?.to>0)
+    return preparedState(p)===state&&!state.selection?.candidate_id&&state.selection?.height===move.to;
   if(!id||state.selection?.candidate_id!==id) return false;
   const candidate=(p.qualityCandidates||[]).find(row=>row.id===id);
   const now=performance.now(), proof=state.qualityTransfer;
@@ -2098,6 +2114,13 @@ function exposePreparedReplacement(p,state,v,spare,filmMs){
   p.vod=!!state.vod&&state.mediaOriginMs===0;
   p.rangePresentation=!p.vod;
   const candidate=(p.qualityCandidates||[]).find(row=>row.id===state.selection?.candidate_id);
+  if(!candidate&&state.sharedContext&&state.selection?.height>0){
+    p.method="transcode";
+    p.copyHls=false;
+    p.autoHeight=state.selection.height;
+    p.qualityCandidateId=null;
+    p.encoder=null;
+  }
   if(candidate){
     p.qualityCandidateId=candidate.id;
     p.method=candidate.route==='encode'?'transcode':'remux';
@@ -2230,7 +2253,7 @@ function exposePreparedReplacement(p,state,v,spare,filmMs){
     // and still owes them its one reopen.
     fallBackDirectedChange(p,p.directedChange,"failed");
     clientLog(Object.assign({level:"error",event:"prepared_replacement",detail:"no_first_frame",
-      message:`successor ${state.sessionId} rendered no frame within ${PREPARED_FIRST_FRAME_MS}ms`},
+      message:`successor ${state.sessionId} rendered no frame before its frame deadline`},
       playbackContext()));
   });
   return true;

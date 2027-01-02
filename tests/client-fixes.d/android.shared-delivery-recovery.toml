@@ -1,0 +1,8 @@
+# A shared HLS load failure ended the film and a stalled supply never reopened.
+[[fixes]]
+id = "android.shared-delivery-recovery"
+commits = ["e9100461a43e2ff239db379d33ba95626caf4ec8"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/SharedPlaybackOwner.kt"
+source_anchor = "private suspend fun recoverDelivery()"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/SharedPlaybackOwnerTest.kt"
+test_anchor = "fun fifteenSecondSupplyStallUsesLocalReopenBudget()"

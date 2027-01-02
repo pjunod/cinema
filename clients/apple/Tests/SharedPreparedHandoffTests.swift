@@ -101,14 +101,14 @@ final class SharedPreparedHandoffTests: XCTestCase {
 
     func testPreparedChannelDeclaresBothNamesAndCarriesAcknowledgementsOnThePredecessor() async throws {
         let (playback, plan, _) = try await started()
-        var lane = try channel(playback)
+        let lane = try channel(playback)
         XCTAssertTrue(lane.prepares)
         let frozen = try plan.frozenControlSelection()
         let first = try lane.request(nil, sample: sample, selection: frozen)
         XCTAssertEqual(first.supportedActions, ["terminal", "prepare_replacement", "shared_prepare_replacement"])
         XCTAssertEqual(first.capabilities?.dualPlayerPreparation, true); XCTAssertNil(first.acknowledgement)
         let commit = ActionAcknowledgement(actionId: actionId, state: .committed, committedMediaOriginMs: 0, firstFrameUnixMs: 1_800_000_000_000)
-        let settle = try lane.request(nil, sample: sample, selection: frozen, acknowledgement: commit)
+        let settle = try lane.request(nil, sample: sample, selection: frozen, sequence: 2, acknowledgement: commit)
         XCTAssertEqual(settle.sequence, 2); XCTAssertEqual(settle.generation, generation); XCTAssertNil(settle.capabilities)
         let wire = try JSONSerialization.jsonObject(with: settle.encoded()) as! [String: Any]
         let ack = try XCTUnwrap(wire["acknowledgement"] as? [String: Any])
@@ -119,14 +119,14 @@ final class SharedPreparedHandoffTests: XCTestCase {
         // answers exactly.
         XCTAssertEqual(try settle.encoded(), try settle.encoded())
         XCTAssertThrowsError(try lane.request(nil, sample: sample, selection: frozen, acknowledgement: ActionAcknowledgement(actionId: actionId, state: .committed)))
-        var passive = try channel(playback, prepares: false)
+        let passive = try channel(playback, prepares: false)
         XCTAssertEqual(try passive.request(nil, sample: sample, selection: frozen).supportedActions, ["terminal"])
         XCTAssertThrowsError(try passive.request(nil, sample: sample, selection: frozen, acknowledgement: ActionAcknowledgement(actionId: actionId, state: .aborted)))
     }
 
     func testOfferBindsOnlyBsOwnSuccessorAndItsControlBootstrap() async throws {
         let (playback, plan, client) = try await started()
-        var lane = try channel(playback)
+        let lane = try channel(playback)
         let request = try lane.request(nil, sample: sample, selection: try plan.directedSelection(SharedDirectedChange(quality: .p720)))
         let good = try answer(sequence: 1, preparation: "offered", action: prepare(control: control()))
         PreparedHTTP.answer = { request, _ in
@@ -136,7 +136,7 @@ final class SharedPreparedHandoffTests: XCTestCase {
         guard case .offered(let offer, let preparation) = outcome else { return XCTFail("offer not bound: \(outcome)") }
         XCTAssertEqual(preparation, "offered"); XCTAssertEqual(offer.action.sessionId, successor)
         XCTAssertEqual(offer.action.actionId, actionId); XCTAssertEqual(offer.control.generation, successorGeneration)
-        XCTAssertEqual(SharedControlStep.after(.play, outcome: outcome, playing: true, restartAllowed: true), .apply)
+        XCTAssertTrue(SharedPreparedHandoff.settled(outcome))
         let refused: [(String, [String: Any])] = [
             ("missing control", prepare(control: nil)),
             ("control on the predecessor", prepare(control: control(url: "/api/v1/hls/\(predecessor)/control"))),
@@ -152,7 +152,7 @@ final class SharedPreparedHandoffTests: XCTestCase {
             do { let value = try await client.control(playback: playback, channel: lane, request: request); XCTFail("\(name) bound: \(value)") } catch {}
         }
         // A channel that never declared the Shared name never binds a prepare.
-        var passive = try channel(playback, prepares: false)
+        let passive = try channel(playback, prepares: false)
         let passiveRequest = try passive.request(nil, sample: sample, selection: try plan.frozenControlSelection())
         PreparedHTTP.answer = { _, _ in (200, good) }
         do { _ = try await client.control(playback: playback, channel: passive, request: passiveRequest); XCTFail("passive channel bound a prepare") } catch {}
@@ -202,7 +202,7 @@ final class SharedPreparedHandoffTests: XCTestCase {
         XCTAssertNil(request.previousSessionId); XCTAssertNil(request.controlSequence); XCTAssertNil(request.reopenReason); XCTAssertNil(request.intent)
         XCTAssertEqual(adopted.plan.subject.context, plan.subject.context); XCTAssertNil(adopted.plan.subject.context.sessionId)
         // Control moves to the successor's own tuple, starting a fresh order.
-        var next = try channel(adopted.playback)
+        let next = try channel(adopted.playback)
         let first = try next.request(.pause, sample: sample, selection: try adopted.plan.frozenControlSelection())
         XCTAssertEqual(first.generation, successorGeneration); XCTAssertEqual(first.controlEpoch, 2); XCTAssertEqual(first.sequence, 1)
         XCTAssertEqual(first.clientInstanceId, instance); XCTAssertNotNil(first.capabilities)
@@ -289,7 +289,7 @@ final class SharedPreparedHandoffTests: XCTestCase {
         var captionWrites=0
         PreparedHTTP.answer={ request,_ in
             if request.url!.path.hasSuffix("/captions") { return (200,try JSONSerialization.data(withJSONObject:["version":1,"assets":[metadata],"next_asset":NSNull()])) }
-            if request.url!.path.hasSuffix("/control") { return (403,Data("{}".utf8)) }
+            if request.url!.path.hasSuffix("/control") { return (422,Data("{}".utf8)) }
             if request.url!.path.contains("caption"),request.httpMethod != "GET" { captionWrites+=1 }
             return (409,Data("{}".utf8))
         }
@@ -334,7 +334,7 @@ final class SharedPreparedHandoffTests: XCTestCase {
         var nowMs: Int64 = 0
         let coordinator = PreparedReplacementCoordinator(host: host, deadlineNow: { origin.advanced(by: .milliseconds(nowMs)) })
         // The first offer, as the directed change saw it.
-        var offerLane = try channel(playback)
+        let offerLane = try channel(playback)
         let ask = try offerLane.request(nil, sample: sample, selection: frozen)
         let offerBytes = try answer(sequence: ask.sequence, preparation: "offered", action: first)
         PreparedHTTP.answer = { _, _ in (200, offerBytes) }
@@ -343,9 +343,11 @@ final class SharedPreparedHandoffTests: XCTestCase {
         }
         coordinator.offer(offer.action, filmPositionMs: 0, sentAt: origin)
         XCTAssertEqual(coordinator.reversibleDeadline, origin.advanced(by: .milliseconds(297_000)))
+        XCTAssertEqual(coordinator.sharedRemainingMs(), 297_000)
+        XCTAssertEqual(coordinator.sharedRemainingMs(exposed: true), 300_000)
         // A `metadata_ready` progress report on the predecessor channel; B's
         // answer re-renders the live staging with less time left.
-        let progress = try offerLane.request(nil, sample: sample, selection: frozen,
+        let progress = try offerLane.request(nil, sample: sample, selection: frozen, sequence: 2,
             acknowledgement: ActionAcknowledgement(actionId: actionId, state: .metadataReady))
         let progressBytes = try answer(sequence: progress.sequence, preparation: "offered", action: later)
         PreparedHTTP.answer = { _, _ in (200, progressBytes) }
@@ -355,13 +357,18 @@ final class SharedPreparedHandoffTests: XCTestCase {
         SharedPreparedHandoff.routeProgressAnswer(outcome, sentAt: sentAt, to: coordinator)
         XCTAssertEqual(coordinator.reversibleDeadline, origin.advanced(by: .milliseconds(22_000)),
                        "send instant + 20 s - 3 s reserve, earlier than the first offer's")
+        XCTAssertEqual(coordinator.sharedRemainingMs(), 17_000)
+        XCTAssertEqual(coordinator.sharedRemainingMs(exposed: true), 20_000)
         // A replayed answer whose stored bytes carry no TTL keeps the earlier one.
         let replay = try answer(sequence: progress.sequence, preparation: "offered", action: prepare(control: control()))
         PreparedHTTP.answer = { _, _ in (200, replay) }
         let replayed = try await client.control(playback: playback, channel: offerLane, request: progress)
         SharedPreparedHandoff.routeProgressAnswer(replayed, sentAt: origin.advanced(by: .milliseconds(6_000)), to: coordinator)
         XCTAssertEqual(coordinator.reversibleDeadline, origin.advanced(by: .milliseconds(22_000)))
+        XCTAssertEqual(coordinator.sharedRemainingMs(), 17_000, "shared readiness is not capped to the local 6/12 s")
+        XCTAssertEqual(coordinator.sharedRemainingMs(exposed: true), 20_000)
         nowMs = 22_000
+        XCTAssertEqual(coordinator.sharedRemainingMs(), 0)
         XCTAssertTrue(coordinator.expireIfDeadlineElapsed())
         XCTAssertEqual(coordinator.pendingAcknowledgement?.state, .failed)
     }

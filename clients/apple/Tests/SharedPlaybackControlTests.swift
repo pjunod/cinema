@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import XCTest
 @testable import plurx
@@ -80,6 +81,105 @@ final class SharedPlaybackControlTests: XCTestCase {
         let plan = try SharedPlaybackPlan(subject: subject, decision: try decision(method: copy == true ? "remux" : "transcode"), caps: caps, request: request)
         return (playback, plan, client)
     }
+    func testSharedPlayAppliesLocallyAndReportsWithoutFurtherInput() async throws {
+        let (playback, plan, client) = try await started()
+        let controller = SharedPlayerController(testConfiguration: configuration)
+        let item = AVPlayerItem(asset: AVMutableComposition())
+        let reports = expectation(description: "viewer action and next autonomous exchange")
+        reports.expectedFulfillmentCount = 2
+        reports.assertForOverFulfill = false
+        ControlHTTP.answer = { request in
+            guard request.url?.path.hasSuffix("/control") == true else { return (204, Data()) }
+            reports.fulfill()
+            return (503, Data(#"{"code":"sharing_source_reconnecting","retry_after_ms":500}"#.utf8))
+        }
+        try controller.seedCaptionPlaybackForTesting(plan: plan, playback: playback, client: client, item: item)
+        await controller.control(.play)
+        XCTAssertTrue(controller.playing, "play cannot wait for Receiver acceptance")
+        await fulfillment(of: [reports], timeout: 7)
+        XCTAssertTrue(controller.reconnecting)
+        XCTAssertNil(controller.failure)
+        await controller.control(.pause)
+        XCTAssertFalse(controller.playing)
+        await controller.stop()
+    }
+
+    func testSharedUnattendedControlUsesBootstrapCadenceAndBindsTerminal() async throws {
+        let (playback, plan, client) = try await started()
+        let controller = SharedPlayerController(testConfiguration: configuration)
+        let terminal = expectation(description: "an unsolicited control exchange observed revocation")
+        var sequences: [Int] = []
+        ControlHTTP.answer = { request in
+            guard request.url?.path.hasSuffix("/control") == true else { return (204, Data()) }
+            let object = try XCTUnwrap(JSONSerialization.jsonObject(with: self.body(request)) as? [String: Any])
+            let sequence = try XCTUnwrap(object["sequence"] as? Int)
+            sequences.append(sequence)
+            if sequence == 2 { terminal.fulfill() }
+            return (200, try self.answer(sequence: sequence, action: sequence == 2 ? "terminal" : "none"))
+        }
+        try controller.seedCaptionPlaybackForTesting(plan: plan, playback: playback, client: client,
+            item: AVPlayerItem(asset: AVMutableComposition()))
+        await fulfillment(of: [terminal], timeout: 8)
+        let limit = ContinuousClock.now + .seconds(2)
+        while controller.failure == nil, ContinuousClock.now < limit { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertNotNil(controller.failure)
+        XCTAssertEqual(sequences, [1, 2])
+        XCTAssertFalse(controller.playing)
+        await controller.stop()
+    }
+
+    func testFailedSharedFragmentEntersTheSameBoundedRecovery() async throws {
+        let delivery = PlayerController()
+        let item = AVPlayerItem(asset: AVMutableComposition())
+        let received = expectation(description: "item failure reaches the delivery owner")
+        var fired = false
+        delivery.attachShared(item, position: 8_000, growing: true, poll: {}, onEnd: { XCTFail("premature end") }) {
+            guard !fired else { return }
+            fired = true
+            XCTAssertEqual(delivery.deliveryRecovery(for: .delivery, at: 8_000), .reopen)
+            received.fulfill()
+        }
+        XCTAssertGreaterThan(item.preferredForwardBufferDuration, 0)
+        NotificationCenter.default.post(name: .AVPlayerItemFailedToPlayToEndTime, object: item,
+            userInfo: [AVPlayerItemFailedToPlayToEndTimeErrorKey: URLError(.networkConnectionLost)])
+        await fulfillment(of: [received], timeout: 3)
+        XCTAssertEqual(delivery.deliveryRecovery(for: .delivery, at: 8_000), .stop(PlaybackStallKind.delivery.terminalState))
+        delivery.detachShared()
+    }
+
+    func testSharedSupplyStallUsesLocalMonitorAndReopenBudget() {
+        let delivery = PlayerController()
+        let events = stride(from: 0, through: 15, by: 2).compactMap { second in
+            delivery.sampleSharedSupply(position: 6_000, playing: true, status: second == 0 ? .playing : .waitingToPlayAtSpecifiedRate,
+                            now: Double(second))
+        }
+        XCTAssertEqual(events.map(\.action), [.nudge, .reopen])
+        XCTAssertEqual(events.last?.kind, .buffering)
+        XCTAssertEqual(delivery.deliveryRecovery(for: .buffering, at: 6_000), .reopen)
+        XCTAssertEqual(delivery.deliveryRecovery(for: .buffering, at: 6_000), .stop(PlaybackStallKind.buffering.terminalState))
+    }
+
+    func testSharedStepDownChoosesFittingHeightWhileBuffered() {
+        let rungs = [QualityRung(height: 1080, totalKbps: 12_000, peakKbps: 15_000),
+                     QualityRung(height: 720, totalKbps: 4_000, peakKbps: 6_000)]
+        func choose(_ bps: Int64?, runway: Int = 20_000) -> PlaybackQuality? {
+            SharedPlayerController.stepDown(height: 2160, streamBps: 78_000_000, downloadBps: bps,
+                                             runwayMs: runway, ladder: rungs)
+        }
+        XCTAssertEqual(choose(38_000_000), .p1080)
+        XCTAssertEqual(choose(9_000_000), .p720)
+        XCTAssertNil(choose(78_000_000))
+        XCTAssertNil(choose(nil))
+        XCTAssertNil(choose(38_000_000, runway: 0))
+        func pressure(average: Double, previous: Int) -> PlaybackQuality? {
+            SharedPlayerController.stepDown(height: 2160, streamBps: average, peakBps: 90_000_000,
+                downloadBps: 75_000_000, runwayMs: 14_000, previousRunwayMs: previous, ladder: rungs)
+        }
+        XCTAssertNil(pressure(average: 60_000_000, previous: 12_000))
+        XCTAssertNil(pressure(average: 0, previous: 12_000))
+        XCTAssertEqual(pressure(average: 0, previous: 16_000), .p1080)
+    }
+
     func testBoundedSharedStartAtNinetyMinutesRequiresTheImplementedCapability() async throws {
         let context = try await context()
         var wire = try JSONSerialization.jsonObject(with: reply()) as! [String: Any]
@@ -172,12 +272,12 @@ final class SharedPlaybackControlTests: XCTestCase {
 
     func testControlRequestsCarryTheExactBTupleOrderedSequenceAndFrozenRawSelection() async throws {
         let (playback, plan, _) = try await started(height: 144, auto: false, copy: false)
-        var lane = try channel(playback)
+        let lane = try channel(playback)
         let frozen = try plan.frozenControlSelection()
         XCTAssertEqual(frozen.object?["quality"], .object(["mode": .string("manual"), "height": .integer(144)]))
         let pause = try lane.request(.pause, sample: sample, selection: frozen)
-        let seek = try lane.request(.seek(targetMs: 900_000), sample: sample, selection: frozen)
-        let play = try lane.request(.play, sample: SharedRendererSample(positionMs: 60_000, bufferedFromMs: 70_000, bufferedThroughMs: 10, playing: false), selection: frozen)
+        let seek = try lane.request(.seek(targetMs: 900_000), sample: sample, selection: frozen, sequence: 2)
+        let play = try lane.request(.play, sample: SharedRendererSample(positionMs: 60_000, bufferedFromMs: 70_000, bufferedThroughMs: 10, playing: false), selection: frozen, sequence: 3)
         XCTAssertEqual([pause.sequence, seek.sequence, play.sequence], [1, 2, 3])
         for request in [pause, seek, play] {
             XCTAssertEqual(request.generation, generation); XCTAssertEqual(request.controlEpoch, 4)
@@ -200,7 +300,7 @@ final class SharedPlaybackControlTests: XCTestCase {
 
     func testAnswersBindOnlyToTheSentSequenceOnBsTuple() async throws {
         let (playback, plan, _) = try await started()
-        var lane = try channel(playback)
+        let lane = try channel(playback)
         let request = try lane.request(.pause, sample: sample, selection: try plan.frozenControlSelection())
         let decoded = { (data: Data) in try PlaybackControl.decoder.decode(ControlResponse.self, from: data) }
         XCTAssertEqual(try lane.accept(decoded(answer(sequence: 1)), for: request), .accepted(preparation: "none"))
@@ -223,19 +323,10 @@ final class SharedPlaybackControlTests: XCTestCase {
         XCTAssertEqual(SharedControlChannel.classify(.init(status: 422, code: "shared_control_unsupported")), .refused)
     }
 
-    func testRendererMovesOnlyAfterAcceptanceAndDirectedChangeReopensOnNone() {
+    func testDirectedChangeReopensOnlyAfterExplicitDecline() {
         let accepted = SharedControlOutcome.accepted(preparation: "none")
-        for intent in [SharedControlIntent.play, .pause, .seek(targetMs: 5_000)] {
-            XCTAssertEqual(SharedControlStep.after(intent, outcome: accepted, playing: true, restartAllowed: true), .apply)
-            XCTAssertEqual(SharedControlStep.after(intent, outcome: .refused, playing: true, restartAllowed: true), .refused)
-            XCTAssertEqual(SharedControlStep.after(intent, outcome: .retry(afterMs: 500), playing: true, restartAllowed: true), .refused)
-        }
-        XCTAssertEqual(SharedControlStep.after(.pause, outcome: .ended, playing: true, restartAllowed: true), .pauseEnded)
-        XCTAssertEqual(SharedControlStep.after(.play, outcome: .ended, playing: false, restartAllowed: true), .reopen(play: true))
-        XCTAssertEqual(SharedControlStep.after(.seek(targetMs: 1), outcome: .ended, playing: false, restartAllowed: true), .reopen(play: false))
-        XCTAssertEqual(SharedControlStep.after(.play, outcome: .ended, playing: false, restartAllowed: false), .ended)
         XCTAssertEqual(SharedControlStep.afterChange(accepted, playing: true), .reopen(play: true))
-        XCTAssertEqual(SharedControlStep.afterChange(.ended, playing: false), .reopen(play: false))
+        XCTAssertEqual(SharedControlStep.afterChange(.ended, playing: false), .refused)
         XCTAssertEqual(SharedControlStep.afterChange(.accepted(preparation: nil), playing: true), .refused)
         XCTAssertEqual(SharedControlStep.afterChange(.accepted(preparation: "staging"), playing: true), .refused)
         XCTAssertEqual(SharedControlStep.afterChange(.refused, playing: true), .refused)
@@ -243,7 +334,7 @@ final class SharedPlaybackControlTests: XCTestCase {
 
     func testActualControlExchangeUsesBRouteAndClosedRefusals() async throws {
         let (playback, plan, client) = try await started()
-        var lane = try channel(playback)
+        let lane = try channel(playback)
         var sent: [Data] = []
         ControlHTTP.answer = { request in
             XCTAssertEqual(request.httpMethod, "POST"); XCTAssertEqual(request.url?.path, "/api/v1/hls/\(self.session)/control")

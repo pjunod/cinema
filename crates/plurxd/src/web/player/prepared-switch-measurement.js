@@ -323,32 +323,37 @@ function preparedFirstFrame(p,state,element,onFrame,onTimeout){
     state.frameElement=null;
     run();
   };
-  // Spend active wall time only while the viewer wants playback. A decoder
-  // pause or stall still spends the bound; an explicit viewer Pause does not.
+  // Legacy offers spend active time only. A dated offer keeps expiring
+  // on the reporter clock even during an explicit viewer Pause.
   // Transport intent calls this owner directly, including a Play whose media
   // promise rejects without producing a native play event.
-  let remaining=PREPARED_FIRST_FRAME_MS,at=performance.now();
+  // Exposure disarmed staging. The same absolute cut-off still bounds proof.
+  const deadline=state.deadline;
+  const frameBudget=()=>Math.max(0,deadline.atElapsed-deadline.clock.sample());
+  let remaining=deadline?frameBudget():PREPARED_FIRST_FRAME_MS,at=performance.now();
   let active=p.wantsPlayback!==false,budgetRevision=0;
   const updateBudget=()=>{
     if(settled||state.frameCancelled) return;
     const now=performance.now();
-    if(active) remaining=Math.max(0,remaining-Math.max(0,now-at));
+    if(deadline) remaining=Math.min(remaining,frameBudget());
+    else if(active) remaining=Math.max(0,remaining-Math.max(0,now-at));
     at=now;
     active=p.wantsPlayback!==false;
     const revision=++budgetRevision;
     if(state.frameTimer!=null){ clearTimeout(state.frameTimer); state.frameTimer=null; }
-    if(!active) return;
+    if(!active&&!deadline) return;
     if(remaining<=0){ finish(onTimeout); return; }
     state.frameTimer=setTimeout(()=>{
       if(revision!==budgetRevision||settled||state.frameCancelled) return;
-      if(p.wantsPlayback===false){ updateBudget(); return; }
+      if(!deadline&&p.wantsPlayback===false){ updateBudget(); return; }
       remaining=0;
       finish(onTimeout);
     },remaining);
   };
   state.frameBudgetUpdate=updateBudget;
   updateBudget();
-  const done=()=>finish(()=>onFrame(Date.now()));
+  if(settled) return;
+  const done=()=>finish(deadline&&frameBudget()<=0?onTimeout:()=>onFrame(Date.now()));
   // Prefer the frame callback. Older engines expose a monotonic presented or
   // decoded-frame counter instead; an increment after the local switch is
   // still an observation of video progress, unlike metadata, `playing`, or a
@@ -474,11 +479,12 @@ function freePreparedReplacement(p,state){
   }
 }
 
-async function sendPlaybackControl(url,body,signal,linkReceipt=null){
+async function sendPlaybackControl(url,body,signal,linkReceipt=null,budgetMs=null){
   const proofHeaders=typeof linkReceipt==="string"&&/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(linkReceipt)
     ?{"X-Plurx-Link-Receipt":linkReceipt}:{};
   const response=await fetch(url,{method:"POST",signal,
-    headers:Object.assign({"content-type":"application/json"},TOKEN?{"authorization":"Bearer "+TOKEN}:{},proofHeaders),
+    headers:Object.assign({"content-type":"application/json"},TOKEN?{"authorization":"Bearer "+TOKEN}:{},proofHeaders,
+      budgetMs>0?{"x-plurx-budget-ms":String(budgetMs)}:{}),
     body:JSON.stringify(body)});
   if(!response.ok){
     let failure=null;
@@ -502,6 +508,7 @@ async function sendPlaybackControl(url,body,signal,linkReceipt=null){
   return response.json();
 }
 function stopPlaybackControl(p,keepEnhancementStatus=false){
+  if(p?.sharedRecovery){ p.sharedRecovery.banner.remove(); p.sharedRecovery=null; }
   clearEffectiveProcessing(p,keepEnhancementStatus);
   // Settle first, then flush, then stop — in that order, because each step
   // destroys the means of the one before it. `abandonPreparedReplacement`

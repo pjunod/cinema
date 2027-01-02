@@ -319,14 +319,9 @@ class PlaybackSurfaceFenceTest(unittest.TestCase):
             r"@Published\s+(?:private(?:\(set\))?\s+)?var\s+(\w+)", local)))
         shared = sorted(set(re.findall(
             r"@Published\s+(?:private(?:\(set\))?\s+)?var\s+(\w+)", shared_source)))
-        # The Shared player owns its own fixed state and never reaches Local
-        # recovery. Whether its `failure` text should render through the one
-        # PlaybackSurfaceModel instead is an open question for its lane.
-        # `busy`, `playing` and `plan` drive its server-accepted controls;
-        # `notice` is a refused control or change, never a playback fault.
-        # `preparing` only lets a viewer action interrupt a prepared change
-        # that has not reached its switch; it draws no surface.
-        self.assertEqual(shared, ["busy", "failure", "notice", "plan", "playback", "playing", "preparing", "starting", "statusSummary"])
+        # Shared delivery delegates to the local renderer. Reconnecting is
+        # informational: buffered playback stays visible while B retries.
+        self.assertEqual(shared, ["busy", "failure", "notice", "plan", "playback", "playing", "preparing", "reconnecting", "starting", "statusSummary"])
         self.assertEqual(published, [
             # Caption placement refreshes the Level 5 diagnostic in Playback Info.
             "captionPlacement",

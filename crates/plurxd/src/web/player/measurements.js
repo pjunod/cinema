@@ -481,6 +481,19 @@ async function persistentWait(v,p,began,generation,actionGeneration){
      (p.controlIntentGeneration||0)!==actionGeneration ||
      p.wantsPlayback===false || (p.wantsPlayback==null&&v.paused) ||
      (v.seeking&&!p.controlSeek?.executed&&!p.progressWatch?.fired)) return;
+  // A typed reconnect has an outstanding, paced load. Defer the existing
+  // reopen decision only for its remaining recovery window. Playing, a new
+  // seek and attachment teardown still cancel the same stall owner.
+  const outage=p.sharedRecovery;
+  if(outage&&outage.attachment===p.mediaAttachment&&!p.sessionTerminal){
+    const since=outage.channels.get("media")??outage.channels.get("playlist");
+    const left=SHARED_RECOVERY_MS-(performance.now()-since);
+    if(since!=null&&left>0){
+      p.waitTimer=setTimeout(()=>persistentWait(v,p,began,generation,actionGeneration).catch(()=>{}),
+        Math.min(PERSISTENT_STALL_MS,left));
+      return;
+    }
+  }
   const pending=p.controlSeek;
   if(pending?.localVodSeekFallbackPending&&pending.executed
      &&!playbackSeekBufferCovers(v,p,pending.targetMs)){

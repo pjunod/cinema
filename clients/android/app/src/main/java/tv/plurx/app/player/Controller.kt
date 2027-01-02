@@ -505,9 +505,10 @@ class Controller internal constructor(
     /** One reconnect of the exact HDR recipe; a repeated failure is visible. */
     private var sameHdrRetryUsed = false
 
-    private val stallReopenBudget = StallReopenBudget()
-    private val openStallTracker = OpenPlaybackStallTracker()
-    private val stallGuard = ControllerStallGuard(stallReopenBudget, openStallTracker)
+    private val deliveryController = PlaybackDeliveryController()
+    private val stallReopenBudget = deliveryController.budget
+    private val openStallTracker = deliveryController.tracker
+    private val stallGuard = deliveryController.guard
     private var sessionlessStallRecoveryUsed = false
     private var sessionlessStallRecoveryPositionMs: Long? = null
     private var seekJob: Job? = null
@@ -2534,49 +2535,46 @@ class Controller internal constructor(
                 delay(targetPresentationDeadline.nextSampleDelayMs(monotonicNowMs()))
             }
         }
-        stallWatchdogJob = scope.launch {
-            while (isActive) {
-                settleAudioPlaybackIntentIfPresented()
-                progressiveCaptions.clockChanged()
-                playbackControlPlayerChanged()
-                val observedAtMs = monotonicNowMs()
-                // Retrospective telemetry still records the final interruption
-                // duration, but recovery is owned by the open deadline below.
-                playbackTelemetry.sampleStall(establishedPlayback, observedAtMs)
-                val videoCounters = player.videoDecoderCounters
-                videoCounters?.ensureUpdated()
-                tunneling.progress(player, tunnelingClockMs(), player.isPlaying, videoCounters?.renderedOutputBufferCount)
-                retryOverdueTunneledStart(observedAtMs)
-                val mediaPositionMs = realPosition()
-                val openStall = openStallTracker.sample(
-                    playbackRequested = player.playWhenReady && audible() &&
-                        playbackIntent.pendingSeek == null,
-                    playbackEnded = player.playbackState == Player.STATE_ENDED,
-                    establishedPlayback = establishedPlayback,
-                    positionMs = mediaPositionMs,
-                    observedAtMs = observedAtMs,
-                )
-                // The surface's presentation evidence is this same film-clock
-                // sample (contract §3.4): no second detector and no second
-                // timer, just the reading the stall tracker already took.
-                sampleSurface(mediaPositionMs, observedAtMs)
-                sampleFrameDropFinding(mediaPositionMs, observedAtMs)
-                if (openStall != null) {
-                    autoUpgradeEvidence.bind(autoTransfersByPlayer[player], mediaMutationEpoch, observedAtMs)
-                    autoUpgradeEvidence.stalled(observedAtMs)
-                    autoUpgradeSinceMs = null
-                    if (openStall.controlMayDefer) {
-                        playbackStallCount += 1
-                    }
-                    onStall(openStall)
+        stallWatchdogJob = deliveryController.run(scope, { establishedPlayback }) {
+            settleAudioPlaybackIntentIfPresented()
+            progressiveCaptions.clockChanged()
+            playbackControlPlayerChanged()
+            val observedAtMs = monotonicNowMs()
+            // Retrospective telemetry still records the final interruption
+            // duration, but recovery is owned by the open deadline below.
+            playbackTelemetry.sampleStall(establishedPlayback, observedAtMs)
+            val videoCounters = player.videoDecoderCounters
+            videoCounters?.ensureUpdated()
+            tunneling.progress(player, tunnelingClockMs(), player.isPlaying, videoCounters?.renderedOutputBufferCount)
+            retryOverdueTunneledStart(observedAtMs)
+            val mediaPositionMs = realPosition()
+            val openStall = deliveryController.stalled(
+                playbackRequested = player.playWhenReady && audible() &&
+                    playbackIntent.pendingSeek == null,
+                playbackEnded = player.playbackState == Player.STATE_ENDED,
+                establishedPlayback = establishedPlayback,
+                positionMs = mediaPositionMs,
+                observedAtMs = observedAtMs,
+            )
+            // The surface's presentation evidence is this same film-clock
+            // sample (contract §3.4): no second detector and no second
+            // timer, just the reading the stall tracker already took.
+            sampleSurface(mediaPositionMs, observedAtMs)
+            sampleFrameDropFinding(mediaPositionMs, observedAtMs)
+            if (openStall != null) {
+                autoUpgradeEvidence.bind(autoTransfersByPlayer[player], mediaMutationEpoch, observedAtMs)
+                autoUpgradeEvidence.stalled(observedAtMs)
+                autoUpgradeSinceMs = null
+                if (openStall.controlMayDefer) {
+                    playbackStallCount += 1
                 }
-                sessionlessStallRecoveryPositionMs?.let { recoveredAt ->
-                    if (kotlin.math.abs(realPosition() - recoveredAt) >= 5_000) {
-                        sessionlessStallRecoveryUsed = false
-                        sessionlessStallRecoveryPositionMs = null
-                    }
+                onStall(openStall)
+            }
+            sessionlessStallRecoveryPositionMs?.let { recoveredAt ->
+                if (kotlin.math.abs(realPosition() - recoveredAt) >= 5_000) {
+                    sessionlessStallRecoveryUsed = false
+                    sessionlessStallRecoveryPositionMs = null
                 }
-                delay(openStallTracker.nextSampleDelayMs(monotonicNowMs(), establishedPlayback))
             }
         }
     }
@@ -4017,10 +4015,7 @@ class Controller internal constructor(
         // stop reopening — but do not leave the viewer on a frozen picture.
         // The server cannot step further down, so this is a visible terminal
         // failure with a retry affordance rather than silent infinite wait.
-        if (!stallReopenBudget.canReopen()) {
-            surfaceOwner.exhaustedAfterReopenBudget(mediaMutationEpoch, positionMs)
-            return
-        }
+        if (!deliveryController.admitReopen { surfaceOwner.exhaustedAfterReopenBudget(mediaMutationEpoch, positionMs) }) return
         // The reopen is certain now; a recovery that stops above must not spend it.
         selectRefusedStepDownForStall()
         val reason = "stall"
@@ -9289,9 +9284,17 @@ internal fun statusPollIntervalMs(visible: Boolean): Long = if (visible) 2_000L 
 /** Fixed Shared player owner; numeric Local PlanLike/history/recovery are unreachable.
  * The ExoPlayer half of [SharedPlaybackOwner]: it renders what the owner attaches
  * and reports what the player does, and decides nothing itself. */
-internal class SharedPlayerController(private val context: android.content.Context, private val vm: AppViewModel) {
+internal class SharedPlayerController(
+    private val context: android.content.Context,
+    private val vm: AppViewModel,
+    incumbent: BuiltPlayer = buildPlayer(context, vm),
+) {
     /** The pipeline on the surface. A committed handoff makes the successor this. */
-    private var active: ExoPlayer = buildPlayer(context, vm).player
+    private val transfers = java.util.WeakHashMap<ExoPlayer, AutoTransferEvidence>()
+    private var active: ExoPlayer = incumbent.let { built ->
+        transfers[built.player] = built.autoTransfers
+        built.player
+    }
     private var activeOriginMs = 0L
     private var activeIsVod = true
     private var activeTitleDurationMs: Long? = null
@@ -9316,6 +9319,13 @@ internal class SharedPlayerController(private val context: android.content.Conte
     /** B's direct byte URL already carries its narrow session binding; no account header rides with it. */
     private val directSource = androidx.media3.exoplayer.source.ProgressiveMediaSource.Factory(
         androidx.media3.datasource.okhttp.OkHttpDataSource.Factory(tv.plurx.app.data.Net.capabilityClient))
+        .setLoadErrorHandlingPolicy(SharedMediaPolicy())
+
+    private fun playlist(player: ExoPlayer, media: MediaItem) =
+        androidx.media3.exoplayer.hls.HlsMediaSource.Factory(
+            Net.dataSourceFactory().setTransferListener(requireNotNull(transfers[player])))
+            .setLoadErrorHandlingPolicy(SharedMediaPolicy())
+            .createMediaSource(media)
     private var reachedTimeline = false
     private val frameEvidence = SharedFrameEvidence()
     private var retainedFramePresented = false
@@ -9352,7 +9362,7 @@ internal class SharedPlayerController(private val context: android.content.Conte
             activeTitleDurationMs = start.duration_ms
             reachedTimeline = false; bindActiveFrameEvidence()
             val media = MediaItem.Builder().setUri(url).setMimeType(androidx.media3.common.MimeTypes.APPLICATION_M3U8).build()
-            active.setMediaItem(media, successorAttachPositionMs(activeOriginMs, positionMs)); active.prepare(); active.playWhenReady = playWhenReady
+            active.setMediaSource(playlist(active, media), successorAttachPositionMs(activeOriginMs, positionMs)); active.prepare(); active.playWhenReady = playWhenReady
         }
         override fun attachDirect(url: String, positionMs: Long, playWhenReady: Boolean) {
             activeOriginMs = 0L; activeIsVod = true; activeTitleDurationMs = null
@@ -9361,6 +9371,7 @@ internal class SharedPlayerController(private val context: android.content.Conte
         }
         override fun seekTo(positionMs: Long) = active.seekTo(successorAttachPositionMs(activeOriginMs, positionMs))
         override fun setPlaying(playing: Boolean) { active.playWhenReady = playing }
+        override fun latestTransfer() = transfers[active]?.latest()
         override fun snapshot() = SharedRendererSnapshot(
             positionMs = successorFilmPositionMs(activeOriginMs, active.currentPosition),
             bufferedMs = successorFilmPositionMs(activeOriginMs, active.bufferedPosition),
@@ -9387,7 +9398,10 @@ internal class SharedPlayerController(private val context: android.content.Conte
             successorIsVod = sharedFilmLocalVod(start)
             successorTitleDurationMs = start.duration_ms
             dropSuccessor()
-            val built = buildSuccessorPlayer(context, vm).player
+            val built = buildSuccessorPlayer(context, vm).let { pipeline ->
+                transfers[pipeline.player] = pipeline.autoTransfers
+                pipeline.player
+            }
             // Register ownership before any setup that can throw on a TV.
             successor = built
             try {
@@ -9399,7 +9413,7 @@ internal class SharedPlayerController(private val context: android.content.Conte
                 // Parked from the start: a successor that runs keeps whatever lead
                 // it lands with. It still loads while paused.
                 built.playWhenReady = false
-                built.setMediaItem(MediaItem.Builder().setUri(url).setMimeType(androidx.media3.common.MimeTypes.APPLICATION_M3U8).build(), successorAttachPositionMs(successorOriginMs, positionMs))
+                built.setMediaSource(playlist(built, MediaItem.fromUri(url)), successorAttachPositionMs(successorOriginMs, positionMs))
                 built.prepare()
             } catch (error: Throwable) {
                 dropSuccessor()
@@ -9424,6 +9438,7 @@ internal class SharedPlayerController(private val context: android.content.Conte
             val next = successor ?: return
             val previous = active
             previous.removeListener(activeListener)
+            previous.removeAnalyticsListener(mediaListener)
             next.volume = previous.volume
             next.playbackParameters = previous.playbackParameters
             next.playWhenReady = previous.playWhenReady
@@ -9441,6 +9456,7 @@ internal class SharedPlayerController(private val context: android.content.Conte
             val previous = retained ?: return
             val dropped = active
             dropped.removeListener(activeListener)
+            dropped.removeAnalyticsListener(mediaListener)
             successorListener?.let(dropped::removeListener)
             previous.playWhenReady = dropped.playWhenReady
             dropped.playWhenReady = false
@@ -9493,16 +9509,36 @@ internal class SharedPlayerController(private val context: android.content.Conte
     val sharedCaptions = SharedProgressiveCaptions(api = { vm.api() }, scope = scope,
         currentBinding = { owner.captionReadBinding.value }, player = { active }, mediaOriginMs = { activeOriginMs })
 
+    private fun mediaListenerFor(expected: ExoPlayer, generation: Long) = object : AnalyticsListener {
+        private fun current() = !stopped && active === expected && frameEvidence.accepts(generation)
+        override fun onLoadError(eventTime: AnalyticsListener.EventTime, loadEventInfo: LoadEventInfo,
+                                 mediaLoadData: MediaLoadData, error: java.io.IOException, wasCanceled: Boolean) {
+            if (current() && !wasCanceled) error.deliveryAnswer()?.let(owner::mediaAnswer)
+        }
+        override fun onLoadCompleted(eventTime: AnalyticsListener.EventTime, loadEventInfo: LoadEventInfo, mediaLoadData: MediaLoadData) {
+            if (current() && mediaLoadData.dataType == C.DATA_TYPE_MEDIA)
+                owner.mediaAnswer(tv.plurx.app.data.SharedDeliveryAnswer(200, null))
+        }
+    }
+    private var mediaListener = mediaListenerFor(active, frameEvidence.generation)
     private var activeListener = activeListenerFor(active, frameEvidence.generation)
     private fun bindActiveFrameEvidence(alreadyPresented: Boolean = false) {
         active.removeListener(activeListener)
+        active.removeAnalyticsListener(mediaListener)
         val generation = frameEvidence.attach(alreadyPresented)
+        mediaListener = mediaListenerFor(active, generation)
+        active.addAnalyticsListener(mediaListener)
         activeListener = activeListenerFor(active, generation)
         active.addListener(activeListener)
     }
     private fun activeListenerFor(expected: ExoPlayer, generation: Long): androidx.media3.common.Player.Listener = object : androidx.media3.common.Player.Listener {
         private fun current() = active === expected && frameEvidence.accepts(generation)
-        override fun onRenderedFirstFrame() { if (current()) frameEvidence.frameRendered(generation) }
+        override fun onRenderedFirstFrame() {
+            if (current()) {
+                frameEvidence.frameRendered(generation)
+                owner.framePresented()
+            }
+        }
         override fun onPlaybackStateChanged(state: Int) {
             if (!current()) return
             if (state == androidx.media3.common.Player.STATE_READY && !reachedTimeline) { reachedTimeline = true; owner.timelineReached() }
@@ -9524,9 +9560,9 @@ internal class SharedPlayerController(private val context: android.content.Conte
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) { if (current()) sharedCaptions.reconcile() }
         override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
             if (!current()) return
-            val status = generateSequence(error.cause) { it.cause }
-                .filterIsInstance<androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException>().firstOrNull()?.responseCode
-            owner.rendererFailed(status, error.message)
+            val answer = error.deliveryAnswer()
+            answer?.let(owner::mediaAnswer)
+            owner.rendererFailed(answer?.status, error.message)
         }
     }
 

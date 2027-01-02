@@ -105,6 +105,7 @@ function harness({ native = true, send = request => Promise.resolve(answer(reque
   for (const name of ["PREPARED_RETIRE_MAX_MS", "PREPARED_RETIRE_IDLE_TIMEOUT_MS", "PREPARED_RETIRE_ADVANCING_FRAMES"])
     vm.runInContext(source("player/prepared-replacement.js", name), context);
   for (const [file, names] of [
+    ["player/player.js", ["sharedPlaybackActive", "playbackAttemptTerminallyStopped", "showSharedRecovery"]],
     ["player/stall-diagnosis.js", ["playbackOwnsAttachedMedia"]],
     ["player/session.js", ["playbackControlBufferedRange", "playbackControlObservationOverride", "playbackControlSnapshot"]],
     ["player/prepared-replacement.js", ["preparedState", "pendingPlaybackControlAcknowledgement",

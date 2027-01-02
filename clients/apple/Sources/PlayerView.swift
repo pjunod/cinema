@@ -5209,6 +5209,10 @@ struct SharedPlayerSessionView: View {
             PlayerSurface(player: controller.player, pictureInPicture: sharedPictureInPicture,
                           pgsOverlay: nil, captionWindow: controller.captions.window,
                           captionHint: controller.captionHintSource, allowsPictureInPicture: false).ignoresSafeArea()
+            if controller.reconnecting {
+                EncoreSharedReconnectBanner(server: serverName ?? EncoreSharedHeading.known(plan).server)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            }
             #if os(tvOS)
             if !sharedChromeVisible && controller.failure == nil {
                 PlayerRevealSurface(state: sharedInputState, apply: applySharedInput, identifier: "shared-player-reveal")

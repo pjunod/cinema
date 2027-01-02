@@ -29,6 +29,7 @@ test('first real control POST during delayed native readiness uses the target an
   fetch:(_url,options)=>{requests.push(JSON.parse(options.body));return new Promise(()=>{});}});
  vm.runInContext(fs.readFileSync('crates/plurxd/src/web/player/surface.js','utf8'),c);
  for(const [file,names] of [
+  ['player.js',['sharedPlaybackActive']],
   ['stall-diagnosis.js',['playbackOwnsAttachedMedia']],
   ['session.js',['playbackControlBufferedRange','playbackControlObservationOverride','playbackControlSnapshot']],
   ['prepared-switch-measurement.js',['sendPlaybackControl']],

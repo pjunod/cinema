@@ -785,6 +785,10 @@ struct ControlProtocolError: Error, Equatable {
     var reason: String
 }
 
+/// The endpoint explicitly declined this ask without ending the session.
+/// Unlike a lost reply, it must never block newer captures behind a replay.
+struct ControlAskDeclined: Error {}
+
 // MARK: - Reporter
 
 /// Local ownership is deliberately separate from the server's 409 generation.
@@ -1254,6 +1258,10 @@ actor PlaybackControlReporter {
                 sentAt: sentAt
             )
         )
+        if failure is ControlAskDeclined {
+            retryRequest = nil
+            return
+        }
         if failure is ControlProtocolError {
             stop()
             return
@@ -1340,6 +1348,7 @@ actor PlaybackControlReporter {
     }
 
     private func describe(_ error: Error) -> String {
+        if error is ControlAskDeclined { return "declined" }
         if let error = error as? ControlProtocolError { return "protocol:\(error.reason)" }
         if let error = error as? ControlTransportError {
             return "transport:\(error.status.map(String.init) ?? "none"):\(error.code ?? "-")"

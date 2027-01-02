@@ -27,6 +27,7 @@ import tv.plurx.app.ui.theme.OverPicture
 /** Measurements in the playing window, shared by the overlay, subtitle menu and caption renderers. */
 internal class EncoreTransportBounds {
     var subtitleButton by mutableStateOf<Rect?>(null)
+    var headingHeight by mutableStateOf(0.dp)
     var stripTop by mutableStateOf<Int?>(null)
     var stripHeight by mutableStateOf(0.dp)
     /** How much of About's words is showing in the strip, in dp as it animates, for the player to lift the picture by. */
@@ -84,13 +85,16 @@ internal fun EncoreTouchTransport(
     val density = LocalDensity.current
     DisposableEffect(bounds) {
         onDispose {
+            bounds?.headingHeight = 0.dp
             bounds?.stripTop = null
             bounds?.stripHeight = 0.dp
         }
     }
     Box(Modifier.fillMaxSize()) {
         Row(
-            Modifier.align(Alignment.TopStart).fillMaxWidth().background(Color.Black.copy(alpha = .78f))
+            Modifier.align(Alignment.TopStart).fillMaxWidth().onGloballyPositioned {
+                bounds?.headingHeight = with(density) { it.size.height.toDp() }
+            }.background(Color.Black.copy(alpha = .78f))
                 .edgePadding(WindowInsetsSides.Horizontal + WindowInsetsSides.Top).padding(horizontal = 12.dp, vertical = 4.dp),
             verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {

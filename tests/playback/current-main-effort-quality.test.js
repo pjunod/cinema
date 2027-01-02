@@ -167,7 +167,7 @@ test("a05 changed delivery origin cannot lend positive Link evidence", () => {
     producer_paced:false,attachment:player.mediaAttachment,session_id:"session",candidate_id:"candidate",
     receipt:"00000000-0000-0000-0000-000000000001",etag:"etag",linkPositiveReported:true,origin:"http://server"};
   const context=vm.createContext({URL,location:{href:"http://server/"},PLAYER:player,PlaybackPolicy:policy,
-    playbackOwnsAttachedMedia:()=>true,qualityForce:()=>"auto",performance:{now:()=>200,
+    sharedPlaybackActive:()=>false,playbackOwnsAttachedMedia:()=>true,qualityForce:()=>"auto",performance:{now:()=>200,
       getEntriesByName:()=>[{encodedBodySize:4096,transferSize:4500,responseStart:100,responseEnd:5100,startTime:90}]}});
   vm.runInContext(source.slice(start,end),context);
   assert.equal(context.candidateLinkReceipt(player,7),player.abr.qualityTransfer.receipt);
@@ -231,7 +231,7 @@ test("a05 request header uses only this installed incumbent nonce", async () => 
   player.abr.qualityTransfer={bytes:4096,elapsed_ms:1000,atMs:100,completed:true,from_cache:false,
     producer_paced:false,attachment:player.mediaAttachment,session_id:"session",candidate_id:"candidate",
     receipt:"00000000-0000-0000-0000-000000000001",etag:"etag",linkPositiveReported:true,origin:"http://server"};
-  const context=vm.createContext({URL,location:{href:"http://server/"},PLAYER:player,PlaybackPolicy:policy,playbackOwnsAttachedMedia:()=>true,
+  const context=vm.createContext({URL,location:{href:"http://server/"},PLAYER:player,PlaybackPolicy:policy,sharedPlaybackActive:()=>false,playbackOwnsAttachedMedia:()=>true,
     qualityForce:()=>"auto",window:{},performance:{now:()=>200},AUTH_GENERATION:1,TOKEN:"token",API:"/api/v1",
     fetch:async (path,options)=>{requests.push(options);return {status:200,ok:true,headers:{get:()=>null},json:async()=>({})};}});
   vm.runInContext(source.slice(begin,end),context);

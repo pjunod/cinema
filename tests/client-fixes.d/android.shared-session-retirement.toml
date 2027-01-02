@@ -1,0 +1,8 @@
+# A retired Receiver session blocked Play and canceled prepared commit replay.
+[[fixes]]
+id = "android.shared-session-retirement"
+commits = ["91dcf79ad77e053b21c40f53812755efd8b14466"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/SharedPlaybackOwner.kt"
+source_anchor = "private fun retireBinding()"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/SharedPreparedHandoffTest.kt"
+test_anchor = "fun retiredPredecessorDuringCommitReplaysWithoutDeletingTheSuccessor()"
