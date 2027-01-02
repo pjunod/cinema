@@ -287,6 +287,7 @@ function settlePlaybackControlAcknowledgement(p,request){
       if(pending.sharedContext&&p.sessionId===pending.sessionId){
         p.fileContext=pending.sharedContext;
         p.meta={...(p.meta||{}),fileContext:pending.sharedContext};
+        if(typeof sharedDeliveryCommitted==="function") sharedDeliveryCommitted(p);
       }
       if(pending.bootstrap&&p.sessionId===pending.sessionId){
         // The predecessor reporter owns the commit response; start the

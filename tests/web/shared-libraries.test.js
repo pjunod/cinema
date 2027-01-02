@@ -468,8 +468,6 @@ test("a Shared play begun on its page takes that page's slot and never the local
 
 test("shared grid shows the available resolution from import facts without a title request",()=>{
  const {context:c,requests}=harness();
- c.resLabel=(_,h)=>c.sharedHeight(h);
- c.resClass=()=>"r4k";
  // The local policy in C5's import fixture is not the merged policy.
  const {maya,tom,alex}={
   maya:{"effective":{"max_bitrate_kbps":40000},"source_limits":{"max_height":1080,"max_bitrate_kbps":20000,"allow_hdr":true,"allow_dolby_vision":false,"allow_dv_processing":false,"when_over_limit":"convert","max_streams":4}},
@@ -547,7 +545,6 @@ test("assignment rows provide viewer facts across one share without an admin rea
   source_limits:{max_height:1080,max_bitrate_kbps:20000}}]));
  const groups=await fixture.context.sharedCatalogueAssigned(fixture.capture());
  const group=[...groups.values()][0];
- await fixture.context.sharedCatalogueLimits(group,fixture.capture());
  assert.equal(fixture.context.sharedLimitSummary(group),"Up to 1080p · 20 Mb/s");
  assert.deepEqual(fixture.requests,["/shared/libraries"]);
 });
@@ -579,4 +576,73 @@ test("the original override is consumed before player metadata can be reused by 
  }
  assert.deepEqual(requests,["original","transcode"]);
  assert.equal(meta.sharedOriginal,true);
+});
+
+test("a missing viewer projection never sends an administrator to management before Play",async()=>{
+ const fixture=harness(shareSource(path=>path.startsWith("/sharing/")?new Promise(()=>{}):
+   reply({item:movie(ref,"Film"),files:[{file_id:"77",reference:{item:ref,file_id:"77"},duration_ms:90000}],delivery_status:"available"})));
+ fixture.context.ME={is_admin:true};
+ fixture.context.location.hash=fixture.h.href(ref);
+ const view=fixture.h.view(1);
+ await settle();
+ assert.deepEqual(fixture.requests.filter(path=>path.startsWith("/sharing/")),[]);
+ await view;
+ assert.match(fixture.elements.get("shared-catalogue").innerHTML,/data-shared-play/);
+});
+
+test("the library page shows the assigned source and 4K cap with production labels",async()=>{
+ const fixture=harness(shareSource(()=>reply({...ref,items:[movie(ref,"Film",{resolution:2160})],next_cursor:null}),
+  [{...ref,effective:{},source_limits:{max_height:1080}}]));
+ fixture.context.location.hash=fixture.h.href(ref,"library");
+ await fixture.h.view(1);await settle();
+ const grid=[...fixture.elements.values()].map(el=>el.innerHTML).join("");
+ assert.match(grid,/4K → 1080p/);
+ assert.match(grid,/shared-card-source[^>]*>Anna/);
+ assert.equal(fixture.requests.filter(path=>path.includes("/items?")).length,1);
+});
+
+
+test("only accepted shared session delivery replaces opening quality and link demand",()=>{
+ const {context:c}=harness();
+ const opening={height:1080,fit:{delivered_kbps:12000,measured:true,link_kbps:18000,link_bound:true,original_kbps:44000},
+   original:{height:2160},limits:{effective:{max_height:1080}},cinema:"Maya"};
+ const p=c.PLAYER={paused:true,sharedPlan:opening,sessionId:"next",deliveredSelection:{sessionId:"next",selection:{height:720}}};
+ let refreshed=0;
+ c.updateStats=()=>refreshed++;
+ const row={textContent:"1080p · 12 Mb/s"};
+ c.document.getElementById=()=>({querySelector:()=>row});
+ const script=(file,name)=>{
+  const text=fs.readFileSync("crates/plurxd/src/web/player/"+file,"utf8");
+  const start=text.indexOf("function "+name+"(");
+  assert.ok(start>=0,name);
+  return text.slice(start,text.indexOf("\n}",start)+2);
+ };
+ vm.runInContext(script("prepared-replacement.js","settlePlaybackControlAcknowledgement")+"\n"+
+   script("menus.js","sharedDeliveryCommitted"),c);
+ for(const [state,id] of [["aborted","next"],["committed","old"],["committed","next"]]){
+  const acknowledgement={action_id:"step",state};
+  p.preparedControlPending={actionId:"step",sessionId:id,sharedContext:{session_id:id}};
+  p.controlAcknowledgements=[acknowledgement];
+  c.settlePlaybackControlAcknowledgement(p,{acknowledgement:{...acknowledgement,action_id:"other"}});
+  assert.equal(p.sharedPlan,opening);
+  c.settlePlaybackControlAcknowledgement(p,{acknowledgement});
+  c.settlePlaybackControlAcknowledgement(p,{acknowledgement});
+  if(state==="aborted"||id==="old"){
+    assert.equal(p.sharedPlan,opening);assert.equal(refreshed,0);continue;
+  }
+  assert.equal(p.fileContext,p.meta.fileContext);
+  assert.equal(p.preparedControlPending,null);
+  assert.equal(p.sharedPlan.height,720);
+  assert.equal(row.textContent,"720p");
+  assert.equal(p.sharedPlan.limits,opening.limits);
+  assert.equal(p.sharedPlan.fit.original_kbps,44000);
+  assert.equal(p.sharedPlan.fit.link_bound,null);
+  assert.equal(c.sharedLinkLine(p.sharedPlan.fit),"18 Mb/s measured");
+  assert.equal(refreshed,1);
+ }
+ c.document.getElementById=()=>null;
+ p.deliveredSelection={sessionId:"old",selection:{height:1080}};
+ c.sharedDeliveryCommitted(p);
+ assert.equal(p.sharedPlan.height,null);
+ assert.equal(refreshed,2);
 });

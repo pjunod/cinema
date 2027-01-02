@@ -96,6 +96,26 @@ function refreshPlayerSettingsMenu(focusId){
   const target=focusId&&document.getElementById(focusId);
   if(target) target.focus({preventScroll:true});
 }
+// Called only after the receiver accepts the prepared session. Exposure
+// before the first frame is reversible and must keep the previous facts.
+function sharedDeliveryCommitted(p){
+  const plan=p?.sharedPlan;
+  if(!plan)return;
+  const delivered=p.deliveredSelection;
+  const selection=delivered?.sessionId===p.sessionId?delivered?.selection:null;
+  // A height offer contains no successor rate or fresh link verdict.
+  const height=selection?.height>0?selection.height:null;
+  const fit=plan.fit?{...plan.fit,delivered_kbps:null,link_bound:null,original_fits:null}:null;
+  p.sharedPlan={...plan,height,fit,hdr:null,method:p.method};
+  if(PLAYER!==p)return;
+  // Preserve focus and keep the menu open when its Auto fact changes.
+  // A dismissed panel must not interrupt the next reporter.
+  try{
+    const row=document.getElementById("pmenu")?.querySelector('[data-remote-track="auto"].sx-quality span:last-child');
+    if(row)row.textContent=sharedHeight(height);
+    updateStats();
+  }catch{/* Both panels read sharedPlan again on the next open. */}
+}
 function toggleMenu(kind,low){
   const m=document.getElementById("pmenu"); if(!m) return;
   if(m.classList.contains("on") && m.dataset.kind===kind){ closeMenu(); return; }

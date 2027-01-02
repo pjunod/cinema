@@ -4494,7 +4494,7 @@ async function main() {
       "TOKEN", "setTimeout", "clearTimeout", "setInterval", "clearInterval",
       "notifyPlaybackControl", "clientLog", "nativeHls", "wirePlayerMedia",
       "armHitchDetector", "setupAirplay", "playbackProgressTick", "probeDecode",
-      "handleEnded", "renderPlayerInfo", "pbTick", "pbSyncPlayIcon", "SHARED_DECISION",
+      "handleEnded", "renderPlayerInfo", "pbTick", "pbSyncPlayIcon", "SHARED_DECISION", "sharedDeliveryCommitted",
       [
         "let PLAYER=null; let quality='auto';const localStorage={getItem:()=>quality,setItem:(key,value)=>{quality=value;}};",
         "const SERVER={playback_display_aware_auto:true,display_aware_auto_protocol:'route-v1'};",
@@ -4714,7 +4714,7 @@ async function main() {
       async () => { adopted.push(["ended"]); },
       () => adopted.push(["render"]),
       () => {}, () => {},
-      options.sharedDecision || null,
+      options.sharedDecision || null, options.sharedDeliveryCommitted,
     );
     const current = () => {
       const player = api.current();
@@ -4970,10 +4970,24 @@ async function main() {
     }
     }),
 
+    test("a stale Shared session cannot publish a delivery",()=>{
+      const h=preparedHarness({sharedDeliveryCommitted(){assert.fail("stale publication");}});
+      const committed={action_id:PREPARE_ACTION_ID,state:"committed"};
+      const incumbent={session_id:"incumbent"};
+      const p=h.set(preparedPlayer({sessionId:"newer",fileContext:incumbent,meta:{fileContext:incumbent},
+        controlAcknowledgements:[committed],preparedControlPending:{actionId:PREPARE_ACTION_ID,
+          sessionId:PREPARE_SESSION,sharedContext:{session_id:PREPARE_SESSION}}}));
+      h.settle({acknowledgement:committed});
+      assert.equal(p.fileContext,incumbent);
+      assert.equal(p.meta.fileContext,incumbent);
+    }),
     test("prepared HLS rollback restores the predecessor's recovery owner",()=>{
-    const h=preparedHarness();
+    const fileContext={session_id:"incumbent",source_ref:{kind:"shared"}};
+    const h=preparedHarness({sharedDecision:{successor:()=>({...fileContext,session_id:PREPARE_SESSION})},
+      sharedDeliveryCommitted(){assert.fail("rollback cannot publish");}});
     const incumbent={destroy(){}},oldStartup={hls:incumbent,state:"presenting"};
-    const p=h.set(preparedPlayer({hls:incumbent,hlsStartup:oldStartup,hlsRetryUsed:1}));
+    const p=h.set(preparedPlayer({hls:incumbent,hlsStartup:oldStartup,hlsRetryUsed:1,
+      sessionId:fileContext.session_id,fileContext,meta:{fileContext}}));
     const state=h.handle(prepareAction());
     const staged=h.instances[0];
     staged.events.manifest();h.spare.ranges=[[0,30]];staged.events.append();h.provePrepared(false);
@@ -4986,6 +5000,8 @@ async function main() {
     h.fireAll();
     assert.equal(p.hls,incumbent);
     assert.equal(p.hlsStartup,oldStartup,"rollback restores the exact predecessor episode");
+    assert.equal(p.fileContext,fileContext);
+    assert.equal(p.meta.fileContext,fileContext);
     assert.equal(p.hlsRetryUsed,1,"rollback cannot renew the predecessor's spent retry");
     const recorded=h.logs.length;
     staged.events.error(null,{fatal:true,type:"networkError",details:"fragLoadError"});
@@ -6427,8 +6443,10 @@ async function main() {
     // player's Shared context to it. Nothing releases the predecessor here
     // (this harness has no `releaseSession`): B supersedes it.
     const successorContext = Object.freeze({ session_id: PREPARE_SESSION, source_ref: { kind: "shared" } });
-    const bound = [];
-    const h = preparedHarness({ sharedDecision: {
+    const bound = [], publications=[];
+    const h = preparedHarness({ sharedDeliveryCommitted(player){
+      publications.push([player,player.fileContext,player.meta.fileContext,player.preparedControlPending]);
+    },sharedDecision: {
       successor(context, action) { bound.push([context, action.session_id]); return successorContext; } } });
     const fileContext = Object.freeze({ session_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
       source_ref: { kind: "shared" } });
@@ -6454,7 +6472,18 @@ async function main() {
     const committed = h.pending("active");
     assert.equal(committed.state, "committed");
     assert.equal(committed.committed_media_origin_ms, 0, "the offer's origin, echoed");
+    assert.equal(publications.length,0,"visible is not acknowledged");
+    h.settle({acknowledgement:{...committed,state:"buffer_ready"}});
+    h.settle({acknowledgement:{...committed,action_id:"other"}});
+    assert.equal(publications.length,0,"older states and unrelated actions cannot publish");
     h.settle({ acknowledgement: committed });
+    h.settle({ acknowledgement: {...committed} });
+    assert.equal(publications.length,1,"the accepted commit publishes once despite a replay");
+    const [owner,context,reopen,pendingAtPublish]=publications[0];
+    assert.equal(owner,p);
+    assert.equal(context,successorContext);
+    assert.equal(reopen,successorContext);
+    assert.equal(pendingAtPublish,null);
     assert.equal(p.fileContext, successorContext,
       "B accepted the commit: progress and status now name the successor");
     assert.equal(p.meta.fileContext, successorContext, "and a later reopen starts from it");

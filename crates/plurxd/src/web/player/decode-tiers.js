@@ -1061,10 +1061,13 @@ function beginPlayAttempt(fileId,title,resumeMs,knownDurMs,meta,reservedOpenAtte
     // here would put a second fault of a lower class over its prompt.
     if(error&&error.surfaceRaised) return;
     if(!showSessionOpenFailure(error,surfaceContext)){
+      const reason=attempt.fileContext?.source_ref?.import_id&&typeof sharedRefusalText==="function"
+        ?sharedRefusalText(error?.code,meta?.sharedSourceName):"";
+      const detail=reason||error.message;
       if(surfaceContext==="change"){
         raisePlaybackSurface("change_failed",{context:"change",
           intent:playbackSurfaceIntent(PLAYER),
-          title:"Playback could not prepare.",detail:error.message,actions:["retry"]});
+          title:"Playback could not prepare.",detail,actions:["retry"]});
       }else{
         // The sharing host refused the file itself for a copy: a retry meets
         // the same refusal. Offer the conversion instead; the viewer chooses.
@@ -1073,7 +1076,7 @@ function beginPlayAttempt(fileId,title,resumeMs,knownDurMs,meta,reservedOpenAtte
         if(convertible)PLAYER.surfaceTranscodeReason="stall-manual";
         stopPlayerForExhaustion();
         raisePlaybackSurface("owner_stopped",{context:"start",player_stopped:true,
-          title:"Playback could not prepare.",detail:error.message,
+          title:"Playback could not prepare.",detail,
           actions:convertible?["force_transcode","close"]:["retry","close"]});
       }
     }
@@ -1184,7 +1187,7 @@ async function decideForPlay(attempt){
   // inherit the remembered verdict.
   if(decision && (decision.method==='remux'||decision.method==='direct_play')){
     const learned=PlaybackPolicy.learnedDecodeLimitAction({
-      quality:playQuality(),source:decision.source||{},limits:decodeLimits(),
+      quality:attempt.sharedOriginal?"original":playQuality(),source:decision.source||{},limits:decodeLimits(),
       nowMs:Date.now(),ttlMs:DECODE_LIMIT_TTL_MS,retestMs:DECODE_LIMIT_RETEST_MS
     });
     const lim=learned.limit;
@@ -1244,7 +1247,7 @@ function preparePlayOutgoing(attempt,decision,selection=attempt.selection){
   const startSec=(resumeMs||0)/1000;
   const ladder=decision.ladder||[];
   const priorKbps=decision.prior_kbps||null;
-  const autoStartHeight=qualityForce()==='auto' && decision.method==='transcode'
+  const autoStartHeight=!attempt.sharedOriginal&&qualityForce()==='auto' && decision.method==='transcode'
     && !Array.isArray(decision.quality_candidates)
     // The decision ladder does not know this node's grade-specific hardware
     // ceiling. Let the session endpoint choose its highest proved HDR10 rung
@@ -1496,6 +1499,8 @@ function attachPlayRoute(attempt,decided,prepared,openedPlayer,openIsAttached,in
   const routePosition=attempt.requestedAttemptReason==="audio-route"&&attempt.followLocalClock&&attempt.predecessor
     ?()=>positionForPlaybackIntent(video,attempt.predecessor):null;
   const startSec=routePosition?routePosition():prepared.startSec;
+  // Start uses the choice made for this launch. Later reopens use the menu.
+  const original=attempt.sharedOriginal?{overrides:{force:"original"}}:null;
   const nativeHls=prepared.nativeHls;
   if(initialRoute==='transcode_hls') return (async()=>{
     // Transcode: start an HLS session (server re-encodes + tone-maps).
@@ -1505,6 +1510,10 @@ function attachPlayRoute(attempt,decided,prepared,openedPlayer,openIsAttached,in
     raisePlaybackSurface("client_preparing",{context:"start",
       title:"Starting the transcoder…",detail:transcodeReason(PLAYER)});
     const options=transcodeOpts(startSec,initialAudio);
+    if(original){
+      delete options.height;
+      Object.assign(options,original);
+    }
     const retryContext=playbackCreateRetryContext();
     let info; try{info=await preparation.run(
       signal=>openSessionRetryingNotYet(attempt.fileContext||fileId,options,signal,{context:retryContext,preparation}),
@@ -1532,7 +1541,7 @@ function attachPlayRoute(attempt,decided,prepared,openedPlayer,openIsAttached,in
     raisePlaybackSurface("client_preparing",{context:"start",
       title:"Loading…",detail:"direct play — no conversion needed"});
     let info; try{info=await preparation.run(
-      signal=>openSession(attempt.fileContext,{presentation:"direct",start:startSec,audio:initialAudio},signal),
+      signal=>openSession(attempt.fileContext,{presentation:"direct",start:startSec,audio:initialAudio,...original},signal),
       late=>releaseSession(late&&late.session_id));}catch(e){
       if(openIsAttached())failPreparation(e,attempt);
       return false;
@@ -1563,7 +1572,7 @@ function attachPlayRoute(attempt,decided,prepared,openedPlayer,openIsAttached,in
     raisePlaybackSurface("client_preparing",{context:"start",title:"Preparing the stream…",
       detail:why? `${why} — sending it as HLS so the player can buffer ahead`
                 : "remuxing to HLS — keeping the original video"});
-    try{ if(!await startCopyHls(video,startSec,openIsAttached,openAttempt,preparation,retireOutgoing,undefined,null,routePosition)) return false; }
+    try{ if(!await startCopyHls(video,startSec,openIsAttached,openAttempt,preparation,retireOutgoing,undefined,original,routePosition)) return false; }
     catch(e){
       if(openIsAttached())failPreparation(e,attempt);
       return false;

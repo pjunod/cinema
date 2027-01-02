@@ -816,23 +816,34 @@ function sharingLimitsPath(key){
   return "/sharing/"+kind+"/"+sharingUUID(id)+"/limits";
 }
 async function sharingLoadLimits(s){
-  if(s.limitRows)return;
-  const rows=s.limitRows=new Map();
+  if(!s.limitRows)s.limitRows=new Map();
+  const rows=s.limitRows;
   const current=()=>SHARING_MANAGEMENT===s&&sharingCurrent(s.capture)&&s.limitRows===rows;
-  try{
-    const defaults=await sharingRequest("/sharing/limits",{capture:s.capture});
-    if(!current())return;
-    if(!defaults?.source_default||!defaults.receiver_default)throw new Error("Missing defaults");
-    rows.set("defaults",defaults);
-  }catch{
-    if(current()){rows.set("defaults",null);sharingPaint();}
-    return;
+  if(!rows.has("defaults")){
+    rows.set("defaults",undefined);
+    try{
+      const defaults=await sharingRequest("/sharing/limits",{capture:s.capture});
+      if(!current())return;
+      if(!defaults?.source_default||!defaults.receiver_default)throw new Error("Missing defaults");
+      rows.set("defaults",defaults);
+    }catch{
+      if(current()){rows.set("defaults",null);sharingPaint();}
+      return;
+    }
+    sharingPaint();
   }
-  sharingPaint();
-  const pending=[
+  if(!rows.get("defaults"))return;
+  const active=new Set([
     ...s.imports.filter(r=>r.import.state==="active").map(r=>"imports/"+sharingUUID(r.import.id)),
     ...s.exports.filter(r=>r.grant.state==="active").map(r=>"exports/"+sharingUUID(r.grant.id))
-  ];
+  ]);
+  // Keep the generation backing an editor. Only newly active rows need a read.
+  for(const key of rows.keys()){
+    if(key!=="defaults"&&!active.has(key)&&key!==s.editor?.key)rows.delete(key);
+  }
+  const pending=[...active].filter(key=>!rows.has(key));
+  if(!pending.length)return;
+  for(const key of pending)rows.set(key,undefined);
   let next=0;
   await Promise.all(Array.from({length:Math.min(4,pending.length)},async()=>{
     while(current()&&next<pending.length){
@@ -843,7 +854,7 @@ async function sharingLoadLimits(s){
         if(!data?.effective||typeof data.generation!=="bigint")data=null;
       }catch{/* Other shares remain editable. */}
       if(!current())return;
-      rows.set(key,data);
+      if(rows.has(key))rows.set(key,data);
     }
   }));
   if(current())sharingPaint();
@@ -932,12 +943,13 @@ function sharingLinkText(link){
 function sharingLimitBadges(l){
   if(!l||l==="unknown")return "Limits cannot be listed";
   const badge=(label,cls)=>`<span class="vbadge ${cls}">${esc(label)}</span>`;
-  if(!l.max_height&&!l.max_bitrate_kbps&&l.allow_hdr==null&&l.allow_dolby_vision==null&&l.allow_dv_processing==null)return "No limits";
+  if(!l.max_streams&&!l.max_height&&!l.max_bitrate_kbps&&l.allow_hdr==null&&l.allow_dolby_vision==null&&l.allow_dv_processing==null)return "No limits";
   return (l.max_height?badge("Up to "+sharingLimitLabel("max_height",l.max_height),"res"):"")+
     (l.max_bitrate_kbps?badge(sharingLimitLabel("max_bitrate_kbps",l.max_bitrate_kbps),"codec"):"")+
     (l.allow_hdr==null?"":badge("HDR",l.allow_hdr?"hdr":"off"))+
     (l.allow_dolby_vision==null?"":badge("DV",l.allow_dolby_vision?"dv":"off"))+
-    (l.allow_dv_processing===true?badge("DV processing","enh"):"");
+    (l.allow_dv_processing==null?"":badge("DV processing",l.allow_dv_processing?"enh":"off"))+
+    (l.max_streams?badge(String(l.max_streams)+(Number(l.max_streams)===1?" stream":" streams"),"codec"):"");
 }
 function sharingLimitsRow(s,key,name){
   const data=s.limitRows?.get(key);
@@ -950,8 +962,7 @@ function sharingLimitsRow(s,key,name){
   const summary=source?line("",sharingLimitBadges(data.effective)+" "+own):
     line("They allow",data.source_limits==="unknown"?`Not shown. ${esc(name)} is on an older version, so its limits still apply but cannot be listed here.`:sharingLimitBadges(data.source_limits))+(data.source_limits==="unknown"?"":
     line("Link",sharingLinkText(data.link))+
-    line("Your limits",data.limits?sharingLimitBadges(data.limits)+" "+own:
-      own+" ("+([defaults.max_height&&sharingLimitLabel("max_height",defaults.max_height),defaults.max_bitrate_kbps&&sharingLimitLabel("max_bitrate_kbps",defaults.max_bitrate_kbps)].filter(Boolean).join(" · ")||"No limit")+")"));
+    line("Your limits",sharingLimitBadges(data.effective)+" "+own));
   if(s.editor?.mode!=="limits"||s.editor.key!==key)return summary;
   const e=s.editor;
   return summary+`<form class="sx-panel" data-limits onchange="sharingRememberLimits(this)" onsubmit="sharingSaveLimits(event,'${key}')"><h3>Limits for ${esc(name)}</h3>

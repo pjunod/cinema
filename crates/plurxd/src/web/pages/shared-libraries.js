@@ -107,8 +107,9 @@ function sharedPlanHtml(plan){
     <div class="sx-link"><span>${esc(link?"Original "+initial:rate?"Needs "+rate:"")}</span><span>${esc(measured?(link?"Link ":originalQuality?"Link to "+cinema+": ":"Link: ")+speed:"Link not measured yet")}</span></div>
     ${link&&!blocked?`<button class="ghost sm" data-original>Play the original anyway</button> <small>It may buffer.</small>`:""}</div>`;
 }
-function sharedRefusalHtml(code,source,sourceLimits=null,file=null){
+function sharedRefusalText(code,source,sourceLimits=null,file=null){
   const cinema=sharedCinema(source);
+  source=source||"the sharer";
   const owner=source?.replace(/(?:’s|'s|’) Cinema$/i,"")||"the sharer";
   const cap=Number(sourceLimits?.max_height),height=Number(file?.height);
   const resolution=cap>0&&height>cap;
@@ -119,7 +120,11 @@ function sharedRefusalHtml(code,source,sourceLimits=null,file=null){
     sharing_limits_unsatisfiable:"Ask "+source+" or this server’s administrator to raise the limits or allow a compatible format.",
     sharing_share_streams_full:cinema+" has no streams left for this share. Wait for a viewer to stop or ask "+source+" to allow more streams."
   };
-  const reason=Object.hasOwn(reasons,code)?reasons[code]:"";
+  return Object.hasOwn(reasons,code)?reasons[code]:"";
+}
+function sharedRefusalHtml(code,source,sourceLimits=null,file=null){
+  const owner=source?.replace(/(?:’s|'s|’) Cinema$/i,"")||"the sharer";
+  const reason=sharedRefusalText(code,source,sourceLimits,file);
   if(!reason)return "Couldn’t check right now";
   return `<div class="sx-plan bad"><strong>Can’t play on this share</strong> <span class="pill bad">${code==="sharing_limits_not_offered"?"Over "+esc(owner)+"’s limits":"Playback limit"}</span><p>${esc(reason)}</p></div>`;
 }
@@ -150,7 +155,7 @@ async function sharedCheckPlan(mount,ref,capture,trail,first,crumbs){
   }
 }
 function sharedGridBadge(item,height,share){
-  const original=resLabel(0,height);
+  const original=Number(height)===2160?"4K":resLabel(0,height);
   const facts=share?.effective||share?.source_limits?share:item;
   const limits=sharedImportCaps(facts);
   if(!limits)return original;
@@ -225,6 +230,7 @@ function sharedCatalogueItemHtml(item,expected,capture=null,sourceName="",histor
   const art=SHARED_ARTWORK.markup(item,expected,capture);
   const height=Number.isSafeInteger(item.resolution)&&item.resolution>0&&item.resolution<=65535?item.resolution:0;
   const share=capture?.shares?.get(ref.import_id)||expected;
+  if(!sourceName&&share?.source_name)sourceName=sharedCatalogueSourceName(share);
   const res=height?`<span class="resbadge resgrad ${resClass(height)}">${esc(sharedGridBadge(item,height,share))}</span>`:"";
   const given=history===undefined?item.watch:history,watch=given&&typeof given==="object"?given:null,pct=watch?progressPct(watch):0;
   const watched=watch?.watched===true?'<span class="badge">✓</span>':"",prog=!watched&&pct>0&&pct<100?`<div class="prog"><i style="width:${pct}%"></i></div>`:"";
@@ -296,7 +302,6 @@ async function viewSharedCatalogue(generation=++PAGE_RENDER_GENERATION){
     capture.shares=new Map([...groups.values()].map(group=>[group.import_id,group]));
     const ref=parsed.reference,group=groups.get(sharedCatalogueGroupKey(ref));
     if(!group||!group.assigned.has(ref.library_id)) throw new Error("This shared library is not assigned to you.");
-    await sharedCatalogueLimits(group,capture);
     if(!sharedCatalogueCurrent(capture))return;
     const source=sharedCatalogueSourceName(group),base=`/shared/imports/${ref.import_id}`;
     // Watch history is kept per episode, so Show applies to movie libraries.
@@ -333,20 +338,6 @@ function sharedCatalogueWireLibbar(parsed,ref,capture){
   for(const id of ["shared-sort","shared-show"]){const el=document.getElementById(id);if(el)el.onchange=go;}
 }
 // The viewer's assigned shared libraries, grouped by the share they come from.
-// Limit reads are local, once per assigned import per view. A legacy server
-// can still browse while its limits are unavailable. Never query per title.
-async function sharedCatalogueLimits(group,capture){
-  // C5's management read is admin-only. Assigned viewers use the limits
-  // projected by the catalogue, without making an administrative request.
-  if(!sharedCatalogueCurrent(capture)||group.effective||typeof ME==="undefined"||!ME?.is_admin)return;
-  try{
-    const facts=await api("/sharing/imports/"+sharedCatalogueUuid(group.import_id)+"/limits");
-    if(sharedCatalogueCurrent(capture)&&facts?.effective){
-      group.effective=facts.effective;
-      group.source_limits=facts.source_limits;
-    }
-  }catch{/* An older receiver still serves its catalogue. */}
-}
 async function sharedCatalogueAssigned(capture){
   const assigned=await sharedCatalogueRead("/shared/libraries",capture);
   if(!Array.isArray(assigned.libraries)||assigned.libraries.length>2048) throw new Error("Shared assignments unavailable");
@@ -358,10 +349,7 @@ async function sharedCatalogueAssigned(capture){
 }
 // One share's library labels, limited to the libraries assigned to the viewer.
 async function sharedCatalogueGroupLibraries(group,capture){
-  const [reply]=await Promise.all([
-    sharedCatalogueRead(`/shared/imports/${group.import_id}/libraries`,capture),
-    sharedCatalogueLimits(group,capture)
-  ]);
+  const reply=await sharedCatalogueRead(`/shared/imports/${group.import_id}/libraries`,capture);
   if(sharedCatalogueGroupKey(reply)!==sharedCatalogueGroupKey(group)||!Array.isArray(reply.libraries)||reply.libraries.length>64) throw new Error("Shared source changed");
   return reply.libraries.filter(lib=>group.assigned.has(sharedCatalogueId(lib.library_id)));
 }

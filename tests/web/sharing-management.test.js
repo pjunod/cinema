@@ -1354,3 +1354,33 @@ test("unspecified HDR flags stay absent and the 1080p conversion note requires e
  s.hardwareEncoder=false;
  assert.match(h.c.sharingLimitsCard(s),/This server has none/);
 });
+
+test("limits refresh discovers active shares and preserves an open generation",async()=>{
+ const defaults={source_default:{},receiver_default:{}};
+ const h=harness(async path=>reply(path.endsWith("/sharing/limits")?defaults:{effective:{},generation:4n}));
+ const s=h.m.state(),key="imports/"+id;
+ s.limitRows=new Map([["defaults",defaults],[key,{effective:{},generation:3n}]]);
+ h.c.sharingOpenLimits(key);
+ const editor=s.editor;
+ s.imports=[imported()];
+ s.exports=[{...exported(),grant:{...exported().grant,state:"active"}}];
+ await Promise.all([h.c.sharingLoadLimits(s),h.c.sharingLoadLimits(s)]);
+ assert.equal(s.limitRows.get("exports/"+grant)?.generation,4n);
+ assert.equal(s.editor,editor);
+ assert.equal(s.editor.generation,3n);
+ assert.equal(h.requests.length,1);
+});
+
+test("effective summaries include inherited denials and source stream limits",()=>{
+ const h=harness(),s=h.m.state(),key="imports/"+id;
+ const data={limits:null,effective:{allow_hdr:false},generation:large,source_limits:{max_streams:2}};
+ s.limitRows=new Map([["defaults",{source_default:{},receiver_default:{allow_hdr:false}}],[key,data]]);
+ const row=()=>h.c.sharingLimitsRow(s,key,"Friend");
+ assert.match(row(),/2 streams/);
+ assert.match(row(),/off[^>]*>HDR/);
+ assert.doesNotMatch(row(),/No limit/);
+ data.limits={max_bitrate_kbps:12000};
+ data.effective.max_bitrate_kbps=12000;
+ assert.match(row(),/12 Mb\/s.*off[^>]*>HDR/s);
+ assert.match(h.c.sharingLimitBadges({allow_dv_processing:false}),/off[^>]*>DV processing/);
+});

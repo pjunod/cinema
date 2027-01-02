@@ -543,3 +543,64 @@ test("an unanswered shared start is a network error, and nothing is recorded onc
  await assert.rejects(h.start(context,startBody(h)));
  assert.equal(h.observed().length,1,"only the details read made under the first account");
 });
+
+test("shared preview and Start expose only closed playback limit refusals",async()=>{
+ const surfaces=[];
+ const context=vm.createContext({
+   WATCH_CLOSE_PROMISE:null,PLAYER:null,play(){},document:{getElementById:()=>null},cancelNextEpisodePreparation(){},
+   PENDING_LIBRARY_CHANNEL_PLAYBACK:null,PLAY_OPEN_GATE:{begin(){},current:()=>true},
+   beginPlaybackPreparation:()=>({finish(){}}),samePlaybackFile:()=>false,showSessionOpenFailure:()=>false,
+   stopPlayerForExhaustion(){},raisePlaybackSurface:(_,surface)=>surfaces.push(surface)
+ });
+ vm.runInContext(fs.readFileSync(WEB+"pages/shared-libraries.js","utf8")+"\n"+fn("player/decode-tiers.js","beginPlayAttempt"),context);
+ for(const code of ["sharing_limits_unsatisfiable", "sharing_limits_not_offered", "sharing_share_streams_full"]){
+  for(const status of [409,403])for(const mode of ["decision","start"]){
+   const h=harness((url,o)=>o.method==="GET"?response(detail(),url):response(JSON.stringify({code,message:"private peer text"}),url,status),{warn(){}},require("node:crypto").webcrypto);
+   const file=(await h.details(ref)).files[0].context;
+   const run=mode==="decision"?()=>h.decision(file):()=>h.start(file,startBody(h));
+   await assert.rejects(run,error=>{
+     assert.equal(error.code,status===403?undefined:code);
+     assert.doesNotMatch(error.message,/private peer text/);
+     const opening=context.beginPlayAttempt("77","Film",0,0,{sharedSourceName:"Maya"});
+     opening.failPreparation(error,{fileContext:file});
+     const detail=surfaces.at(-1).detail;
+     if(status===409)assert.match(detail,/Ask Maya|ask Maya/);
+     else assert.doesNotMatch(detail,/Maya|private peer/);
+     return true;
+   });
+  }
+ }
+});
+
+test("Original bypasses learned Auto limits and survives the shared Start with a saved cap",async()=>{
+ const h=harness((url,o)=>response(o.method==="GET"?detail():url.endsWith("/hls/sessions")?JSON.stringify(startReply()):wire(),url),console,require("node:crypto").webcrypto);
+ const file=(await h.details(ref)).files[0].context;
+ const forces=[],policy=require("../../"+WEB+"playback-policy.js");
+ const source={video_codec:"hevc",video_profile:"Main 10",width:3840,height:2160,bit_depth:10,bitrate:44000000};
+ const now=Date.now(),limits={[policy.decodeLimitIdentity(source)]:{at:now,rate:23}};
+ assert.equal(policy.learnedDecodeLimitAction({quality:"auto",source,limits,nowMs:now}).action,"apply");
+ const ctx=vm.createContext({
+  PLAYER:{},PlaybackPolicy:policy,playQuality:()=>"auto",qualityForce:()=>"auto",decodeLimits:()=>limits,
+  DECODE_LIMIT_TTL_MS:86400000,DECODE_LIMIT_RETEST_MS:3600000,transcodeOpts:()=>({height:480}),
+  askDecision:async(f,force)=>{
+    forces.push(force);
+    const decision=await h.decision(f,{force});
+    return {...decision,source,method:force==="transcode"?"transcode":"remux"};
+  },
+  raisePlaybackSurface(){},openSession:h.openSession,openSessionRetryingNotYet:(f,opts,signal)=>h.openSession(f,opts,signal),
+  playbackCreateRetryContext:()=>({}),transcodeReason:()=>"",PLAY_OPEN_GATE:{acceptResource:()=>false},
+  releaseSession(){}
+ });
+ const script=["decideForPlay","attachPlayRoute"].map(name=>fn("player/decode-tiers.js",name)).join("\n");
+ vm.runInContext(script,ctx);
+ const attempt={fileContext:file,sharedOriginal:true,preparation:{run:f=>f(null)},openIsCurrent:()=>true,failPreparation:e=>{throw e;}};
+ const decided=await ctx.decideForPlay(attempt);
+ assert.deepEqual(forces,["original"]);
+ assert.equal(decided.decision.method,"remux");
+ await ctx.attachPlayRoute(attempt,decided,{startSec:0},{},()=>true,0,"transcode_hls");
+ const body=JSON.parse(h.requests.at(-1).options.body);
+ assert.equal(body.overrides.force,"original");
+ assert.equal(body.height,undefined);
+ await ctx.decideForPlay({...attempt,sharedOriginal:false});
+ assert.deepEqual(forces,["original","auto","transcode"],"the next launch still uses the stored Auto limit");
+});
