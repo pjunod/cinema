@@ -1,0 +1,16 @@
+[[fixes]]
+id = "android.shared-replay-retirement"
+commits = ["feef2ba22eb2e8aac7350300dc0350d315577630"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/SharedPlaybackOwner.kt"
+source_anchor = "if (stopped || closing || sessionEnded || !currentAttachment()) return@withLock"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/SharedPlaybackOwnerTest.kt"
+test_anchor = "fun queuedRangeEndCannotRestartRetiredReplay()"
+
+[[fixes]]
+id = "apple.shared-replay-pause"
+supplements = "android.shared-replay-retirement"
+commits = []
+source = "clients/apple/Sources/SharedPlayerController.swift"
+source_anchor = "if predecessor == nil { playing = true }"
+test = "clients/apple/Tests/SubtitleReplaySharedPlayerTests.swift"
+test_anchor = "func testReplayFallbackPreservesPauseOnTheReplacement()"
