@@ -437,6 +437,22 @@ struct Handover {
     output: DrainedOutput,
 }
 
+impl Handover {
+    /// Until registration the window slot cannot reap this child. If the
+    /// fence changed, transfer the proof of reap to the run's retirement.
+    async fn verify_source(self, source: &SourceFence, owners: &RunOwners) -> Result<Self, String> {
+        if let Err(cause) = check_source(source) {
+            let owner = owners.start();
+            kill_and_reap(self.child, self.child_job)
+                .await
+                .map_err(|error| error.to_string())?;
+            owner.finished();
+            return Err(cause);
+        }
+        Ok(self)
+    }
+}
+
 /// One pre-started encoder counted in [`RunHelper::prestarts`] until it is
 /// a window's (attached and registered) encoder or has been reaped.
 struct LiveReader(Arc<watch::Sender<usize>>);
@@ -1124,9 +1140,13 @@ impl WindowRun {
                 // The generation published its fresh reader's observer; the
                 // run's reader, which does the reading, takes its place.
                 self.input.adopt_observer_publication(&own).await?;
+                // The outer close will find an empty lease even if this
+                // first close failed. Only this attempt can prove it joined.
+                let reader = self.helper.owners.start();
                 own.close_and_wait()
                     .await
                     .map_err(|error| format!("DV unused window source close: {error}"))?;
+                reader.finished();
             }
         }
         stream.request.source_input = Some(Arc::clone(&self.input));
@@ -1261,7 +1281,14 @@ impl WindowRun {
             Ok(reservation) => reservation,
             Err(error) => return abandon(prestart, error.to_string()).await,
         };
-        let Some(Handover {
+        let Some(handover) = prestart.take().await else {
+            return abandon(
+                prestart,
+                "DV pre-started window encoder did not start".into(),
+            )
+            .await;
+        };
+        let Handover {
             child,
             child_job,
             spawned,
@@ -1270,20 +1297,9 @@ impl WindowRun {
             directory,
             held,
             output,
-        }) = prestart.take().await
-        else {
-            return abandon(
-                prestart,
-                "DV pre-started window encoder did not start".into(),
-            )
-            .await;
-        };
-        if let Err(cause) = check_source(&request.source) {
-            kill_and_reap(child, child_job)
-                .await
-                .map_err(|error| error.to_string())?;
-            return Err(cause);
-        }
+        } = handover
+            .verify_source(&request.source, &self.helper.owners)
+            .await?;
         // The encoder started before this window was asked for.
         stages.mark_at(WindowStage::EncoderSpawned, spawned);
         let (registration, writers) = reservation.attach_registered_job_owned(
@@ -1845,6 +1861,33 @@ mod tests {
         assert!(f.family.clone().try_claim_worker().is_some());
         drop(writer);
         drop(run);
+        f.finish().await;
+    }
+
+    #[tokio::test]
+    async fn source_drift_after_handover_reaps_the_unregistered_encoder() {
+        let mut f = fixture().await;
+        let mut run = f.run.take().expect("run");
+        let owners = run.helper.owners.clone();
+        let claim = f.family.clone().try_claim_worker().expect("claim");
+        run.start_prestart(prestart_request(f.cache.path(), 1), claim);
+        let writer = helper_writer(&f);
+        let mut prestart = run.prestart.take().expect("pre-start");
+        assert!(prestart.spawned().await);
+        let handover = prestart.take().await.expect("unregistered encoder");
+        let file = tempfile::tempfile().expect("source");
+        let source = SourceFence::clone_current_held(&file).expect("fence");
+        file.set_len(1).expect("change source");
+        assert!(matches!(
+            handover.verify_source(&source, &owners).await,
+            Err(error) if error.contains("segment source fence")
+        ));
+        run.kill().await;
+        tokio::time::timeout(Duration::from_secs(5), owners.wait())
+            .await
+            .expect("rejected encoder settled");
+        assert!(f.family.clone().try_claim_worker().is_some());
+        drop(writer);
         f.finish().await;
     }
 

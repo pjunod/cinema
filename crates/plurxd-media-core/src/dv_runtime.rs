@@ -1667,7 +1667,18 @@ async fn run_private_window(
             let (producer, run) = crate::dv_segment::spawn_streaming_run(request, launch).await?;
             (producer, Some(run))
         }
-        window_run::Launch::Continue(run) => (run.attach(request).await?, None),
+        window_run::Launch::Continue(run) => match run.attach(request).await {
+            Ok(producer) => (producer, None),
+            Err(cause) => {
+                // No encoder registered. The run accounts for unattached
+                // children, including a rejected handover. Dropping the
+                // attach future still leaves the window pending.
+                if let Some((_, closed)) = original_settlement {
+                    *closed = true;
+                }
+                return Err(cause);
+            }
+        },
     };
     let source_settlement = producer.take_source_settlement();
     let mut reaped = false;
