@@ -13,7 +13,8 @@ pub(crate) struct OriginalProcessedRoot {
     driver: Mutex<OriginalDriver>,
     released_owners: AtomicU8,
     // Set by the actual DV graph before entry and cleared only by its
-    // encoder, helper, writer and SourceInput settlement path.
+    // registered encoder, writer and per-window source settlement path.
+    // Shared renderers and unattached encoders settle after the driver joins.
     pub(super) window_pending: AtomicBool,
     pub(super) cancellation: CancellationToken,
 }
@@ -130,6 +131,24 @@ impl OriginalProcessedRoot {
                 .driver
                 .lock()
                 .map_err(|_| "processed driver join is uncertain")? = OriginalDriver::Joined(owner);
+        }
+        // No generation can start after the join. A verified window can
+        // leave a renderer and the following encoder alive between requests.
+        if let Some(runtime) = rendition
+            .recipe
+            .encoding
+            .as_ref()
+            .and_then(|e| e.dv_runtime.as_ref())
+        {
+            if tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                runtime.window_run.retire(),
+            )
+            .await
+            .is_err()
+            {
+                return Ok(false);
+            }
         }
         if self.window_pending.load(Ordering::Acquire) {
             return Err(

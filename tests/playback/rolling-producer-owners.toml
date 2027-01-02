@@ -5718,7 +5718,9 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/dv_disk/tests.rs" = 4
 "crates/plurxd-media-core/src/dv_runtime.rs" = 8
 "crates/plurxd-media-core/src/dv_segment.rs" = 15
-"crates/plurxd-media-core/src/dv_segment/window_run.rs" = 13
+# FEL renderer retirement: three test bounds for the rejected handover, a
+# detached pre-start, and final retirement. Each waits for the existing owner.
+"crates/plurxd-media-core/src/dv_segment/window_run.rs" = 16
 "crates/plurxd-media-core/src/ffmpeg.rs" = 12
 "crates/plurxd-media-core/src/ffmpeg/linux_dolby.rs" = 1
 # The probe pause test owns two stop polls, one bounded hold and the outer timeout.
@@ -5885,7 +5887,9 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/vod/init.rs" = 1
 # The cold hardware test waits for the live waiter before releasing indexing.
 "crates/plurxd-media-core/src/vod/preparation_storage.rs" = 3
-"crates/plurxd-media-core/src/vod/processed_terminal.rs" = 2
+# Once the exact driver joins, bound each attempt to observe run retirement.
+# Expiry leaves the original storage charged and the caller may check again.
+"crates/plurxd-media-core/src/vod/processed_terminal.rs" = 3
 "crates/plurxd-media-core/src/vod/ready_file.rs" = 1
 # The fixture bounds and polls retained cleanup before checking the released charge.
 "crates/plurxd-media-core/src/vod/resume_preparation.rs" = 1
@@ -9990,7 +9994,10 @@ pattern = "\\.(?:kill|start_kill|wait|try_wait|exec)\\s*\\("
 "crates/plurxd-media-core/src/dv_segment.rs" = 4
 # 8 -> 9: the pre-started encoder graph test kills its own run and checks that
 # its encoder left the process list. No production kill was added.
-"crates/plurxd-media-core/src/dv_segment/window_run.rs" = 9
+# FEL runs: wait on the ownership counter in retirement and its test, plus
+# the fixture's run.kill() after the drift refusal. The existing child wait
+# now checks its result. No new process is started.
+"crates/plurxd-media-core/src/dv_segment/window_run.rs" = 12
 "crates/plurxd-media-core/src/ffmpeg.rs" = 14
 "crates/plurxd-media-core/src/fontenv_tests.rs" = 1
 "crates/plurxd-media-core/src/fragindex.rs" = 8
@@ -10171,7 +10178,9 @@ pattern = "(?:(?:[A-Za-z_]\\w*::)+(?:kill|signal|raise|wait|waitpid|waitid|wait3
 "crates/plurxd-media-core/src/dv_disk/capacity_tests.rs" = 1
 "crates/plurxd-media-core/src/dv_disk/nfs_lab.rs" = 1
 "crates/plurxd-media-core/src/dv_segment.rs" = 1
-"crates/plurxd-media-core/src/dv_segment/window_run.rs" = 2
+# RunOwners::wait is a watch on the owners of the run. The declaration
+# matches this sentinel, with no waitpid or new process.
+"crates/plurxd-media-core/src/dv_segment/window_run.rs" = 3
 "crates/plurxd-media-core/src/ffmpeg/tests.rs" = 3
 "crates/plurxd-media-core/src/fragindex.rs" = 2
 "crates/plurxd-media-core/src/fragindex/tests.rs" = 1
