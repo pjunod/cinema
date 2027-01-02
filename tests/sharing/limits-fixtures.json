@@ -1,0 +1,203 @@
+{
+  "defaults": {
+    "source_default": {
+      "max_height": 1080,
+      "max_bitrate_kbps": 20000,
+      "allow_hdr": true,
+      "allow_dolby_vision": false,
+      "allow_dv_processing": false,
+      "when_over_limit": "convert",
+      "max_streams": 4
+    },
+    "receiver_default": {
+      "max_bitrate_kbps": 40000
+    }
+  },
+  "exports": {
+    "dana": {
+      "limits": null,
+      "effective": {
+        "max_height": 1080,
+        "max_bitrate_kbps": 20000,
+        "allow_hdr": true,
+        "allow_dolby_vision": false,
+        "allow_dv_processing": false,
+        "when_over_limit": "convert",
+        "max_streams": 4
+      },
+      "generation": 1
+    },
+    "rob": {
+      "limits": {
+        "max_height": 2160,
+        "max_bitrate_kbps": 60000,
+        "allow_dolby_vision": true,
+        "allow_dv_processing": true
+      },
+      "effective": {
+        "max_height": 2160,
+        "max_bitrate_kbps": 60000,
+        "allow_hdr": true,
+        "allow_dolby_vision": true,
+        "allow_dv_processing": true,
+        "when_over_limit": "convert",
+        "max_streams": 4
+      },
+      "generation": 3
+    }
+  },
+  "imports": {
+    "maya": {
+      "limits": null,
+      "effective": {
+        "max_bitrate_kbps": 40000
+      },
+      "generation": 2,
+      "source_limits": {
+        "max_height": 1080,
+        "max_bitrate_kbps": 20000,
+        "allow_hdr": true,
+        "allow_dolby_vision": false,
+        "allow_dv_processing": false,
+        "when_over_limit": "convert",
+        "max_streams": 4
+      },
+      "link": {
+        "down_kbps": 38000,
+        "age_ms": 120000,
+        "samples": 3
+      }
+    },
+    "tom": {
+      "limits": {
+        "max_height": 1080,
+        "max_bitrate_kbps": 12000
+      },
+      "effective": {
+        "max_bitrate_kbps": 12000,
+        "max_height": 1080
+      },
+      "generation": 4,
+      "source_limits": {},
+      "link": {
+        "down_kbps": null,
+        "age_ms": null,
+        "samples": 0
+      }
+    },
+    "alex": {
+      "limits": null,
+      "effective": {
+        "max_bitrate_kbps": 40000
+      },
+      "generation": 1,
+      "source_limits": "unknown",
+      "link": {
+        "down_kbps": null,
+        "age_ms": null,
+        "samples": 0
+      }
+    }
+  },
+  "decisions": {
+    "original": {
+      "limits": {
+        "effective": {},
+        "bound_by": {
+          "max_height": null,
+          "max_bitrate_kbps": null,
+          "allow_hdr": null,
+          "allow_dolby_vision": null,
+          "allow_dv_processing": null
+        },
+        "reduced": []
+      },
+      "fit": {
+        "measured": true,
+        "link_kbps": 84000,
+        "delivered_kbps": 52000,
+        "original_kbps": 52000,
+        "link_bound": false,
+        "original_fits": true
+      }
+    },
+    "limited": {
+      "limits": {
+        "effective": {
+          "max_height": 1080,
+          "max_bitrate_kbps": 20000,
+          "allow_hdr": true,
+          "allow_dolby_vision": false,
+          "allow_dv_processing": false,
+          "when_over_limit": "convert",
+          "max_streams": 4
+        },
+        "bound_by": {
+          "max_height": "source",
+          "max_bitrate_kbps": "source",
+          "allow_hdr": null,
+          "allow_dolby_vision": "source",
+          "allow_dv_processing": "source"
+        },
+        "reduced": [
+          "resolution",
+          "bitrate",
+          "dolby_vision"
+        ]
+      },
+      "fit": {
+        "measured": true,
+        "link_kbps": 38000,
+        "delivered_kbps": 12000,
+        "original_kbps": 78000,
+        "link_bound": false,
+        "original_fits": false
+      }
+    },
+    "link_bound": {
+      "limits": {
+        "effective": {},
+        "bound_by": {
+          "max_height": null,
+          "max_bitrate_kbps": null,
+          "allow_hdr": null,
+          "allow_dolby_vision": null,
+          "allow_dv_processing": null
+        },
+        "reduced": []
+      },
+      "fit": {
+        "measured": true,
+        "link_kbps": 38000,
+        "delivered_kbps": 25000,
+        "original_kbps": 66000,
+        "link_bound": true,
+        "original_fits": false
+      }
+    },
+    "not_offered": {
+      "code": "sharing_limits_not_offered"
+    },
+    "unmeasured": {
+      "limits": {
+        "effective": {},
+        "bound_by": {
+          "max_height": null,
+          "max_bitrate_kbps": null,
+          "allow_hdr": null,
+          "allow_dolby_vision": null,
+          "allow_dv_processing": null
+        },
+        "reduced": []
+      },
+      "fit": {
+        "measured": false,
+        "link_kbps": null,
+        "delivered_kbps": 9000,
+        "original_kbps": 9000,
+        "link_bound": false,
+        "original_fits": null
+      }
+    }
+  }
+}

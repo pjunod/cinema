@@ -1182,7 +1182,14 @@ impl PeerConnection {
             let _ = (&mut self.connection).await;
             Body::from(bytes)
         } else {
-            bounded_resource_body(self, Body::new(response.into_body()), head.length, deadline)
+            relay_body(
+                bounded_resource_body(self, Body::new(response.into_body()), head.length, deadline),
+                BodyBounds {
+                    head_deadline: deadline,
+                    idle: direct::DIRECT_BODY_IDLE,
+                },
+                |_| {},
+            )
         };
         Ok(SourcePeerResource {
             body,
