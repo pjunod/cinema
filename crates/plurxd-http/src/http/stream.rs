@@ -1642,7 +1642,8 @@ fn shared_auto_encode(
     ceiling: i64,
     budget: u32,
     audio: u32,
-    hdr: bool,
+    cadence: Option<(u32, u32)>,
+    hdr_heights: &[i64],
 ) -> Option<(crate::transcode::Rung, bool)> {
     use crate::transcode::{
         shared_encode_rung_with_audio, shared_encode_rung_with_width, LADDER_HEIGHTS, MIN_HEIGHT,
@@ -1657,15 +1658,41 @@ fn shared_auto_encode(
         ceiling
     };
     let floor = shared_encode_rung_with_audio(MIN_HEIGHT, u32::MAX, audio)?;
-    let codec = if hdr { "hevc" } else { "h264" };
+    use playback::Transfer;
     let choose = |available: u32| {
         let budget = available
             .max(floor.peak_kbps)
             .min(q.shared_max_kbps.unwrap_or(u32::MAX));
         caps.video
             .iter()
-            .filter(|v| v.codec == codec)
             .filter_map(|entry| {
+                // A single decoder claim must cover the encoded profile,
+                // transfer, dimensions, preserved cadence and peak rate.
+                // An absent rate cannot prove a cadence-limited entry.
+                if cadence.is_none() && entry.max_frame_rate.is_some() {
+                    return None;
+                }
+                let hdr = match entry.codec.as_str() {
+                    "h264"
+                        if entry.accepts_h264_profile(Some("high"))
+                            && entry.present.contains(&Transfer::Sdr) =>
+                    {
+                        false
+                    }
+                    "hevc"
+                        if !hdr_heights.is_empty()
+                            && entry.present.contains(&Transfer::Pq)
+                            && (entry.profiles.is_empty()
+                                || entry.profiles.iter().any(|p| {
+                                    p.split_whitespace()
+                                        .collect::<String>()
+                                        .eq_ignore_ascii_case("main10")
+                                })) =>
+                    {
+                        true
+                    }
+                    _ => return None,
+                };
                 let rate_limit = entry.max_bitrate_bps.map_or(u32::MAX, |bps| {
                     u32::try_from(bps.max(0) / 1000).unwrap_or(u32::MAX)
                 });
@@ -1678,12 +1705,13 @@ fn shared_auto_encode(
                         |h| plurx_core::transcode::output_size(file, h).map(|(width, _)| width),
                     )?;
                     let (width, height_px) = plurx_core::transcode::output_size(file, rung.height)?;
-                    if caps.video_geometry_admission(
-                        entry,
-                        u32::try_from(width).ok()?,
-                        u32::try_from(height_px).ok()?,
-                        None,
-                    ) != Some(false)
+                    if hdr_heights.contains(&rung.height) == hdr
+                        && caps.video_geometry_admission(
+                            entry,
+                            u32::try_from(width).ok()?,
+                            u32::try_from(height_px).ok()?,
+                            cadence,
+                        ) != Some(false)
                     {
                         return Some(rung);
                     }
@@ -2368,15 +2396,52 @@ async fn decision_for_file(
         let budget = source_link.map_or(u32::MAX, |link| {
             crate::transcode::shared_link_budget(link.down_kbps)
         });
+        let cadence = geometry
+            .as_ref()
+            .and_then(|facts| facts.frame_rate().value())
+            .map(|rate| (rate.numerator(), rate.denominator()));
+        // Use the encoder's own route proof at each possible HDR height.
+        // A lower rung can require a different codec and decoder claim.
+        use plurx_core::transcode::OutputGrade;
+        let mut hdr_heights = Vec::new();
+        if decision.delivered_dynamic_range == "hdr10" && q.hdr10t != Some(0) {
+            let burn = selected_subtitle.filter(|_| selected_subtitle_requires_burn);
+            for height in [
+                crate::transcode::HDR10_HEIGHT,
+                crate::transcode::HDR10_4K_HEIGHT,
+            ] {
+                if height <= fallback_height.min(q.shared_max_height.unwrap_or(i64::MAX))
+                    && state
+                        .transcode
+                        .grade_preview(&file, true, height, burn)
+                        .await
+                        == OutputGrade::Hdr10
+                {
+                    hdr_heights.push(height);
+                }
+            }
+        }
         let (rung, constrained) = shared_auto_encode(
             &file,
             &q,
             fallback_height,
             budget,
             audio,
-            decision.delivered_dynamic_range == "hdr10",
+            cadence,
+            &hdr_heights,
         )
         .ok_or_else(|| ApiError::Conflict("no shared encode fits the decoder and limits".into()))?;
+        if decision.delivered_dynamic_range == "hdr10" && !hdr_heights.contains(&rung.height) {
+            decision.transcode_grade = OutputGrade::Sdr;
+            decision.delivered_dynamic_range = "sdr";
+            decision.delivered_hdr10plus = None;
+            decision
+                .reasons
+                .retain(|reason| !reason.starts_with("HDR kept:"));
+            decision
+                .reasons
+                .push("selected shared rendition delivers SDR".into());
+        }
         shared_link_bound |= constrained;
         Some(rung)
     } else {

@@ -1482,6 +1482,96 @@ fn explicit_dolby_vision_profiles_override_the_legacy_all_profiles_bit() {
     assert!(profile.remux_dolby_vision);
 }
 
+fn shared_decoder_fixture(video: serde_json::Value) -> (MediaFile, Caps) {
+    let mut file = hevc_file(None);
+    file.width = Some(1920);
+    file.height = Some(1080);
+    let caps = Caps {
+        caps_v2: Some(
+            serde_json::from_value(serde_json::json!({
+                "v": 2, "video": video, "audio": ["aac"],
+                "containers": ["mp4"], "transports": ["hls"]
+            }))
+            .unwrap(),
+        ),
+        ..Default::default()
+    };
+    (file, caps)
+}
+
+#[test]
+fn shared_auto_preserves_successor_height_on_an_unchanged_link() {
+    let (file, mut caps) = shared_decoder_fixture(serde_json::json!([
+        {"codec":"h264", "max_height":1080, "present":["sdr"]}
+    ]));
+    for (limit, expected) in [(None, 1080), (Some(720), 720), (Some(700), 480)] {
+        caps.shared_max_height = limit;
+        let (rung, _) = shared_auto_encode(
+            &file,
+            &caps,
+            1080,
+            crate::transcode::shared_link_budget(24_000),
+            160,
+            None,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(rung.height, expected);
+    }
+}
+
+#[test]
+fn shared_auto_requires_a_single_decoder_for_profile_transfer_rate_and_cadence() {
+    let (file, caps) = shared_decoder_fixture(serde_json::json!([
+        {"codec":"h264","max_height":1080,"max_width":1920,"profiles":["High"],"present":["sdr"],
+         "max_frame_rate":{"numerator":30,"denominator":1}},
+        {"codec":"h264","max_height":1080,"profiles":["baseline"],"present":["sdr"]},
+        {"codec":"h264","max_height":1080,"profiles":["high"],"present":["pq"]},
+        {"codec":"h264","max_height":1080,"present":["sdr"],"max_bitrate_bps":100000},
+        {"codec":"h264","max_height":720,"max_width":1280,"profiles":["High"],"present":["sdr"],
+         "max_frame_rate":{"numerator":60,"denominator":1}}
+    ]));
+    let select = |rate| {
+        shared_auto_encode(&file, &caps, 1080, 48_000, 160, rate, &[]).map(|(rung, _)| rung.height)
+    };
+    assert_eq!(select(Some((30, 1))), Some(1080));
+    assert_eq!(select(Some((60, 1))), Some(720));
+    assert_eq!(select(None), None);
+}
+
+#[test]
+fn shared_auto_admits_the_actual_codec_below_the_hdr_rung() {
+    let (mut file, caps) = shared_decoder_fixture(serde_json::json!([
+        {"codec":"hevc","max_height":1080,"profiles":["Main 10"],"present":["pq"]},
+        {"codec":"h264","max_height":480,"profiles":["High"],"present":["sdr"]}
+    ]));
+    file.hdr = Some("hdr10".into());
+    let select = |rate| {
+        shared_auto_encode(
+            &file,
+            &caps,
+            1080,
+            crate::transcode::shared_link_budget(rate),
+            160,
+            None,
+            &[1080],
+        )
+        .unwrap()
+        .0
+        .height
+    };
+    assert_eq!(select(24_000), 1080);
+    // 720p fits the budget, but only a 480p AVC decoder is available.
+    assert_eq!(select(8_500), 480);
+    assert_eq!(
+        shared_auto_encode(&file, &caps, 1080, 48_000, 160, None, &[])
+            .unwrap()
+            .0
+            .height,
+        480
+    );
+}
+
 #[test]
 fn shared_link_bound_reports_only_a_change_to_the_encode() {
     let mut file = hevc_file(None);
@@ -1504,7 +1594,8 @@ fn shared_link_bound_reports_only_a_change_to_the_encode() {
             1600,
             crate::transcode::shared_link_budget(rate),
             160,
-            false,
+            None,
+            &[],
         )
         .unwrap();
         (rung.height, rung.total_kbps, bound)

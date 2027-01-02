@@ -10239,6 +10239,7 @@ async fn plan_source_playback(
         shared_max_kbps: body.shared_max_kbps.filter(|_| shared_auto),
         shared_max_height: body.height.filter(|_| shared_auto),
         shared_encode_only: shared_auto && (!bounded || body.copy == Some(false)),
+        hdr10t: (shared_auto && body.hdr10 == Some(false)).then_some(0),
         subtitle: body.subtitle_burn.or(body.subtitle),
         audio_offset_ms: body.audio_offset_ms,
         force: body.overrides.as_ref().and_then(|o| o.force.clone()),
@@ -10254,6 +10255,7 @@ async fn plan_source_playback(
     if let Some(rung) = decision.shared_rung {
         body.copy = Some(false);
         body.height = Some(rung.height);
+        body.hdr10 = Some(decision.decision.delivered_dynamic_range == "hdr10");
         body.quality_auto = Some(true);
         body.split_audio = Some(false);
     } else if shared_auto {
@@ -10300,6 +10302,8 @@ async fn plan_source_playback(
             (None, crate::transcode::SessionKind::Copy { .. }) => true,
             (Some(rung), crate::transcode::SessionKind::Transcode { height }) => {
                 *height == rung.height
+                    && resolved.request.hdr10
+                        == (decision.decision.delivered_dynamic_range == "hdr10")
             }
             _ => false,
         };
