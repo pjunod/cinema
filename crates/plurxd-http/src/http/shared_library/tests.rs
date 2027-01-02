@@ -3820,6 +3820,63 @@ async fn sharing_catalogue_page_failures_keep_typed_reopen_and_absence_results()
         );
     }
 }
+#[tokio::test]
+async fn sharing_catalogue_source_http_sends_range_only_on_v3() {
+    let _serial = BODY_FIXTURES.lock().await;
+    let fixture = body_fixture().await;
+    rusqlite::Connection::open(&fixture.path)
+        .expect("catalogue")
+        .execute(
+            "INSERT INTO files(id,item_id,path,size,mtime,width,height,hdr)
+             VALUES(0,?1,'/fixture/range.mkv',20,1000,1920,1080,'dolby_vision')",
+            [fixture.item],
+        )
+        .expect("one known edition");
+    let router = sharing::peer_router(fixture.state.clone());
+    for version in ["", "&browse=2", "&browse=3"] {
+        let response = router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!(
+                        "/sharing/v1/libraries/{}/items?limit=1{version}",
+                        fixture.library
+                    ))
+                    .header(
+                        "authorization",
+                        format!("CinemaShare {}", fixture.secret.expose()),
+                    )
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("browse");
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("authorized page")
+            .to_bytes();
+        let page: Value = serde_json::from_slice(&bytes).expect("page");
+        let item = &page["items"][0];
+        assert_eq!(item["item_id"], fixture.item.to_string());
+        if version.is_empty() {
+            assert!(item.get("resolution").is_none());
+        } else {
+            assert_eq!(item["resolution"], 1080);
+        }
+        if version == "&browse=3" {
+            assert_eq!(item["dynamic_range"], "dv");
+        } else {
+            assert!(
+                item.get("dynamic_range").is_none(),
+                "closed legacy row {version}"
+            );
+        }
+    }
+}
+
 #[test]
 fn sharing_catalogue_http_rejects_unknown_duplicate_and_oversized_queries() {
     for raw in [
