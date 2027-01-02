@@ -1232,7 +1232,8 @@ jobs:
       - cluster_transport_recovery_learner
     if: github.server_url != 'https://github.com' && (always() && needs.scope.outputs.cluster_auth == 'true')
     runs-on: [ci-nonvoter-store]
-    timeout-minutes: 30
+    # Building the validator alone took up to 27 minutes on a busy host.
+    timeout-minutes: 60
     steps:
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:

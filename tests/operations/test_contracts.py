@@ -4681,6 +4681,7 @@ assert.equal(context.ACT_TIMER, null);
         voter = jobs["cluster_transport_recovery_voter"]
         learner = jobs["cluster_transport_recovery_learner"]
         recovery = jobs["cluster_transport_recovery"]
+        self.assertRegex(recovery, r"(?m)^    timeout-minutes: 60$")
         contract_commands = make_dry_run_commands(
             "cluster-transport-recovery-contracts"
         )
