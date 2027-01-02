@@ -1189,6 +1189,7 @@ impl PeerConnection {
                     head_deadline: deadline,
                     idle: direct::DIRECT_BODY_IDLE,
                 },
+                head.length,
                 observer,
             )
         };

@@ -15832,11 +15832,23 @@ async fn sharing_http_isolates_peer_routes_and_saves_without_readiness() {
 async fn sharing_link_three_completed_segments_track_the_shaped_hop() {
     use super::shared_receiver_fixture::shaped_link::{Link, Profile};
     use plurxd_app::sharing_client::{observed_relay, BodyBounds};
-    use tokio::{io::AsyncWriteExt, net::{TcpListener, TcpStream}, time::{Duration, Instant}};
+    use tokio::{
+        io::AsyncWriteExt,
+        net::{TcpListener, TcpStream},
+        time::{Duration, Instant},
+    };
     let source = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let link = Link::between(&source, Profile {
-        mbps: 8, delay: Duration::from_millis(20), loss_percent: 0, outage: None,
-    }).await.unwrap();
+    let link = Link::between(
+        &source,
+        Profile {
+            mbps: 8,
+            delay: Duration::from_millis(20),
+            loss_percent: 0,
+            outage: None,
+        },
+    )
+    .await
+    .unwrap();
     let links = crate::sharing_link::Links::default();
     let import = uuid::Uuid::new_v4();
     for (index, wait) in [0, 1, 3].into_iter().enumerate() {
@@ -15853,16 +15865,54 @@ async fn sharing_link_three_completed_segments_track_the_shaped_hop() {
                 head_deadline: Instant::now() + Duration::from_secs(15),
                 idle: Duration::from_secs(10),
             },
+            1_000_000,
             Some(Box::new(links.observer(import))),
         );
-        let bytes = tokio::time::timeout(Duration::from_secs(15), axum::body::to_bytes(body, 1_000_000))
-            .await.expect("shaped hop").expect("complete segment");
+        // An HTTP/1 viewer consumes exactly Content-Length. The dispatcher
+        // is free to drop the body without polling once more for EOF.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let viewer = tokio::spawn(async move {
+            reqwest::Client::builder()
+                .no_proxy()
+                .http1_only()
+                .build()
+                .unwrap()
+                .get(format!("http://{address}/segment"))
+                .header("connection", "close")
+                .timeout(Duration::from_secs(15))
+                .send()
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap()
+        });
+        let (socket, _) = listener.accept().await.unwrap();
+        let response = axum::http::Response::builder()
+            .header("content-length", 1_000_000)
+            .body(body)
+            .unwrap();
+        let response = std::sync::Mutex::new(Some(response));
+        let service = hyper::service::service_fn(move |_| {
+            std::future::ready(Ok::<_, std::convert::Infallible>(
+                response.lock().unwrap().take().unwrap(),
+            ))
+        });
+        hyper::server::conn::http1::Builder::new()
+            .serve_connection(hyper_util::rt::TokioIo::new(socket), service)
+            .await
+            .unwrap();
+        let bytes = viewer.await.unwrap();
         assert_eq!(bytes.len(), 1_000_000);
         producer.await.expect("producer");
         let estimate = serde_json::to_value(links.estimate(import)).unwrap();
         assert_eq!(estimate["samples"], index as u32 + 1);
         if index == 2 {
-            assert!(estimate["down_kbps"].as_u64().unwrap().abs_diff(8000) <= 1600, "{estimate}");
+            assert!(
+                estimate["down_kbps"].as_u64().unwrap().abs_diff(8000) <= 1600,
+                "{estimate}"
+            );
         }
     }
 }

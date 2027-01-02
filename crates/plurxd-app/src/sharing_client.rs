@@ -275,25 +275,37 @@ pub type BodyObserver = Box<dyn FnOnce(BodyReceipt) + Send + Sync>;
 pub fn observed_relay(
     incoming: Body,
     bounds: BodyBounds,
-    mut observer: Option<BodyObserver>,
+    expected: u64,
+    observer: Option<BodyObserver>,
 ) -> Body {
     use futures_util::{stream::poll_fn, Stream};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::task::{ready, Poll};
     use tokio::time::Instant;
 
-    if observer.is_none() {
+    let Some(observe) = observer else {
         return relay_body(incoming, bounds, |_| {});
-    }
-    // The relay completes the receipt synchronously at EOF. Retain it until
-    // this same poll knows whether the viewer paced the transfer.
-    let (send, mut receive) = tokio::sync::oneshot::channel();
-    let mut stream = relay_body(incoming, bounds, move |receipt| {
-        let _ = send.send(receipt);
+    };
+    // Hyper can drop a length-delimited HTTP/1 body immediately after the
+    // final frame. The C2 callback runs at both EOF and drop. Only the
+    // authenticated body length (including a direct range) proves delivery.
+    let paused_at_last_byte = Arc::new(AtomicU64::new(0));
+    let pacing = Arc::clone(&paused_at_last_byte);
+    let mut stream = relay_body(incoming, bounds, move |mut receipt| {
+        if receipt.bytes != expected || expected == 0 {
+            return;
+        }
+        let span = receipt
+            .last_byte_at
+            .saturating_duration_since(receipt.first_byte_at);
+        if Duration::from_nanos(pacing.load(Ordering::Relaxed)) <= span / 10 {
+            receipt.complete = true;
+            observe(receipt);
+        }
     })
     .into_data_stream();
     let mut yielded: Option<Instant> = None;
     let mut paused = Duration::ZERO;
-    let mut paused_at_last_byte = Duration::ZERO;
     Body::from_stream(poll_fn(move |cx| {
         // Take once: the Pending interval after the first poll belongs to
         // the Source. Empty frames and a delayed EOF are not data.
@@ -301,22 +313,12 @@ pub fn observed_relay(
             paused += at.elapsed();
         }
         let frame = ready!(std::pin::Pin::new(&mut stream).poll_next(cx));
-        match &frame {
-            Some(Ok(bytes)) if !bytes.is_empty() => {
-                yielded = Some(Instant::now());
-                paused_at_last_byte = paused;
-            }
-            None => {
-                if let (Some(observe), Ok(receipt)) = (observer.take(), receive.try_recv()) {
-                    let span = receipt
-                        .last_byte_at
-                        .saturating_duration_since(receipt.first_byte_at);
-                    if paused_at_last_byte <= span / 10 {
-                        observe(receipt);
-                    }
-                }
-            }
-            _ => {}
+        if matches!(&frame, Some(Ok(bytes)) if !bytes.is_empty()) {
+            yielded = Some(Instant::now());
+            paused_at_last_byte.store(
+                u64::try_from(paused.as_nanos()).unwrap_or(u64::MAX),
+                Ordering::Relaxed,
+            );
         }
         Poll::Ready(frame)
     }))
@@ -1317,6 +1319,91 @@ mod tests {
             server,
         )
     }
+    // HTTP/1's length encoder may drop the body after its final data frame.
+    // Exercise the actual dispatcher, including an upstream short write.
+    #[tokio::test]
+    async fn sharing_link_http1_records_only_the_complete_content_length() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+        use tokio::time::Instant;
+
+        const LENGTH: u64 = 4 * 65536;
+        for chunks in [4, 3] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut viewer = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (socket, _) = listener.accept().await.unwrap();
+            let (send, mut receipt) = tokio::sync::oneshot::channel();
+            let incoming =
+                Body::from_stream(futures_util::stream::unfold(0, move |i| async move {
+                    if i == chunks {
+                        return None;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    Some((
+                        Ok::<_, std::io::Error>(Bytes::from_static(&[7; 65536])),
+                        i + 1,
+                    ))
+                }));
+            let body = observed_relay(
+                incoming,
+                BodyBounds {
+                    head_deadline: Instant::now() + Duration::from_secs(10),
+                    idle: Duration::from_secs(10),
+                },
+                LENGTH,
+                Some(Box::new(move |sample| {
+                    let _ = send.send(sample);
+                })),
+            );
+            let body = Mutex::new(Some(body));
+            let server = tokio::spawn(async move {
+                let service = hyper::service::service_fn(move |_| {
+                    let response = Response::builder()
+                        .header(header::CONTENT_LENGTH, LENGTH)
+                        .body(body.lock().unwrap().take().unwrap())
+                        .unwrap();
+                    std::future::ready(Ok::<_, std::convert::Infallible>(response))
+                });
+                hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(socket), service)
+                    .await
+            });
+            viewer
+                .write_all(b"GET /segment HTTP/1.1\r\nHost: receiver\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let mut wire = Vec::new();
+            tokio::time::timeout(Duration::from_secs(5), viewer.read_to_end(&mut wire))
+                .await
+                .unwrap()
+                .unwrap();
+            let result = server.await.unwrap();
+            let start = wire
+                .windows(4)
+                .position(|part| part == b"\r\n\r\n")
+                .unwrap()
+                + 4;
+            let delivered = (wire.len() - start) as u64;
+            if chunks == 3 {
+                // On a short write Hyper can discard the last buffered frame.
+                assert!(result.is_err());
+                assert!(delivered > 0 && delivered < LENGTH);
+                assert!(receipt.try_recv().is_err());
+            } else {
+                result.unwrap();
+                assert_eq!(delivered, LENGTH);
+                let sample = receipt
+                    .try_recv()
+                    .expect("HTTP/1 delivered all declared bytes");
+                assert!(sample.complete);
+                assert_eq!(sample.bytes, LENGTH);
+                assert!(sample.last_byte_at > sample.first_byte_at);
+            }
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn sharing_link_viewer_pacing_skips_the_rate_but_does_not_change_delivery() {
         use tokio::time::{advance, Instant};
@@ -1338,6 +1425,7 @@ mod tests {
                     head_deadline: Instant::now() + Duration::from_secs(10),
                     idle: Duration::from_secs(10),
                 },
+                3 * 131072,
                 Some(Box::new(move |receipt| {
                     let _ = send.send(receipt);
                 })),

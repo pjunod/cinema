@@ -188,6 +188,7 @@ mod tests {
                     head_deadline: Instant::now() + Duration::from_secs(30),
                     idle: Duration::from_secs(30),
                 },
+                1_000_000,
                 Some(Box::new(links.observer(import))),
             );
             assert_eq!(to_bytes(body, 1_000_000).await.unwrap().len(), 1_000_000);
