@@ -1905,7 +1905,11 @@ async fn decision_for_file(
     // Only an explicit subtitle choice may change the delivery verdict. An
     // audio-only request still echoes the effective policy subtitle below,
     // but delivery does not burn that track unless the caller chose it.
-    if q.subtitle.is_some() {
+    // An SDR burn can require an encode independently of the link. For
+    // shared HDR, settle the no-burn route and grade under the same budget
+    // first. A copy stays protected, but its fallback might already be SDR.
+    let defer_hdr_burn = shared_auto && base_delivered_range != "sdr";
+    if q.subtitle.is_some() && !defer_hdr_burn {
         apply_selected_subtitle(
             &mut decision,
             &file,
@@ -1997,7 +2001,7 @@ async fn decision_for_file(
     let draws_images = draws_images && player_draws_images(q.transport.as_deref(), decision.method);
     if burn_unless_drawn && !draws_images && !selected_subtitle_requires_burn {
         selected_subtitle_requires_burn = true;
-        if q.subtitle.is_some() {
+        if q.subtitle.is_some() && !defer_hdr_burn {
             apply_selected_subtitle(
                 &mut decision,
                 &file,
@@ -2008,7 +2012,7 @@ async fn decision_for_file(
             );
         }
     }
-    let subtitle_burn_in_blocked_by_hdr = plurx_core::playback::burn_would_discard_hdr(
+    let mut subtitle_burn_in_blocked_by_hdr = plurx_core::playback::burn_would_discard_hdr(
         base_delivered_range,
         selected_subtitle_requires_burn,
         burn_keeps_hdr10,
@@ -2121,64 +2125,6 @@ async fn decision_for_file(
             decision.transcode_audio = decision.delivered_audio.transcodes();
         }
     }
-
-    let caps_v2_version = q.caps_v2.as_ref().map(|caps| caps.v);
-    let caps_v2_transports = q.caps_v2.as_ref().map(|caps| caps.transports.as_slice());
-    let caps_v2_dv_transport = q
-        .caps_v2
-        .as_ref()
-        .and_then(|caps| caps.dv_transport.as_deref());
-    let caps_v2_dv_profiles = q
-        .caps_v2
-        .as_ref()
-        .map(|caps| {
-            caps.video
-                .iter()
-                .flat_map(|video| video.dv_profiles.iter().copied())
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    tracing::info!(
-        user_id = user.map(|user| user.id),
-        username = user.map(|user| user.username.as_str()),
-        file_id = id,
-        client = q.client.as_deref().unwrap_or("unknown"),
-        device = q.device.as_deref().unwrap_or("unknown"),
-        vcodec = q.vcodec.as_deref().unwrap_or(""),
-        vmaxheight = q.vmaxheight.as_deref().unwrap_or(""),
-        acodec = q.acodec.as_deref().unwrap_or(""),
-        container = q.container.as_deref().unwrap_or(""),
-        hdr = q.hdr.unwrap_or_default(),
-        dv = q.dv.unwrap_or_default(),
-        dvprofile = q.dvprofile.as_deref().unwrap_or(""),
-        dvhls = q.dvhls.unwrap_or_default(),
-        hdr10t = q.hdr10t.unwrap_or_default(),
-        capver = q.capver.as_deref().unwrap_or(""),
-        hdrtypes = q.hdrtypes.as_deref().unwrap_or(""),
-        dvdecoders = q.dvdecoders.as_deref().unwrap_or(""),
-        dvraw = q.dvraw.as_deref().unwrap_or(""),
-        dvlevels = q.dvlevels.as_deref().unwrap_or(""),
-        dvstatus = q.dvstatus.as_deref().unwrap_or(""),
-        caps_v2_version,
-        caps_v2_transports = ?caps_v2_transports,
-        caps_v2_dv_transport = caps_v2_dv_transport.unwrap_or(""),
-        caps_v2_dv_profiles = ?caps_v2_dv_profiles,
-        force = q.force.as_deref().unwrap_or("auto"),
-        audio = selected_audio,
-        subtitle = selected_subtitle,
-        subtitle_requires_burn_in = selected_subtitle_requires_burn,
-        subtitle_burn_in_blocked_by_hdr,
-        source_hdr = file.hdr.as_deref().unwrap_or("sdr"),
-        source_hdr_format = file.hdr_format.as_deref().unwrap_or(""),
-        method = ?decision.method,
-        delivered_dynamic_range = decision.delivered_dynamic_range,
-        delivered_dolby_vision_profile = decision.delivered_dolby_vision_profile,
-        preserve_dolby_vision = decision.preserve_dolby_vision,
-        convert_dolby_vision = decision.convert_dolby_vision,
-        requires_hls,
-        reasons = ?decision.reasons,
-        "playback capability decision"
-    );
 
     let (play_url, delivery) = delivery_plan(id, &decision, requested_audio, requires_hls);
     // Only a remux has a transport choice to make. Direct play is already a
@@ -2417,7 +2363,8 @@ async fn decision_for_file(
         use plurx_core::transcode::OutputGrade;
         let mut hdr_heights = Vec::new();
         if shared_hdr {
-            let burn = selected_subtitle.filter(|_| selected_subtitle_requires_burn);
+            // Establish the grade without the burn so adding a subtitle
+            // cannot silently substitute a lower SDR rung for playable HDR.
             for height in [
                 crate::transcode::HDR10_HEIGHT,
                 crate::transcode::HDR10_4K_HEIGHT,
@@ -2425,7 +2372,7 @@ async fn decision_for_file(
                 if height <= fallback_height.min(q.shared_max_height.unwrap_or(i64::MAX))
                     && state
                         .transcode
-                        .grade_preview(&file, true, height, burn)
+                        .grade_preview(&file, true, height, None)
                         .await
                         == OutputGrade::Hdr10
                 {
@@ -2454,11 +2401,90 @@ async fn decision_for_file(
                 .reasons
                 .push("selected shared rendition delivers SDR".into());
         }
+        if defer_hdr_burn && selected_subtitle_requires_burn {
+            let range = decision.delivered_dynamic_range;
+            let keeps_hdr = range == "hdr10"
+                && state
+                    .transcode
+                    .grade_preview(&file, true, rung.height, selected_subtitle)
+                    .await
+                    == OutputGrade::Hdr10;
+            subtitle_burn_in_blocked_by_hdr =
+                playback::burn_would_discard_hdr(range, true, keeps_hdr);
+            if q.subtitle.is_some() {
+                apply_selected_subtitle(
+                    &mut decision,
+                    &file,
+                    selected_subtitle,
+                    true,
+                    range,
+                    keeps_hdr,
+                );
+            }
+        }
         shared_link_bound |= constrained;
         Some(rung)
     } else {
         None
     };
+    let caps_v2_version = q.caps_v2.as_ref().map(|caps| caps.v);
+    let caps_v2_transports = q.caps_v2.as_ref().map(|caps| caps.transports.as_slice());
+    let caps_v2_dv_transport = q
+        .caps_v2
+        .as_ref()
+        .and_then(|caps| caps.dv_transport.as_deref());
+    let caps_v2_dv_profiles = q
+        .caps_v2
+        .as_ref()
+        .map(|caps| {
+            caps.video
+                .iter()
+                .flat_map(|video| video.dv_profiles.iter().copied())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    tracing::info!(
+        user_id = user.map(|user| user.id),
+        username = user.map(|user| user.username.as_str()),
+        file_id = id,
+        client = q.client.as_deref().unwrap_or("unknown"),
+        device = q.device.as_deref().unwrap_or("unknown"),
+        vcodec = q.vcodec.as_deref().unwrap_or(""),
+        vmaxheight = q.vmaxheight.as_deref().unwrap_or(""),
+        acodec = q.acodec.as_deref().unwrap_or(""),
+        container = q.container.as_deref().unwrap_or(""),
+        hdr = q.hdr.unwrap_or_default(),
+        dv = q.dv.unwrap_or_default(),
+        dvprofile = q.dvprofile.as_deref().unwrap_or(""),
+        dvhls = q.dvhls.unwrap_or_default(),
+        hdr10t = q.hdr10t.unwrap_or_default(),
+        capver = q.capver.as_deref().unwrap_or(""),
+        hdrtypes = q.hdrtypes.as_deref().unwrap_or(""),
+        dvdecoders = q.dvdecoders.as_deref().unwrap_or(""),
+        dvraw = q.dvraw.as_deref().unwrap_or(""),
+        dvlevels = q.dvlevels.as_deref().unwrap_or(""),
+        dvstatus = q.dvstatus.as_deref().unwrap_or(""),
+        caps_v2_version,
+        caps_v2_transports = ?caps_v2_transports,
+        caps_v2_dv_transport = caps_v2_dv_transport.unwrap_or(""),
+        caps_v2_dv_profiles = ?caps_v2_dv_profiles,
+        force = q.force.as_deref().unwrap_or("auto"),
+        audio = selected_audio,
+        subtitle = selected_subtitle,
+        subtitle_requires_burn_in = selected_subtitle_requires_burn,
+        subtitle_burn_in_blocked_by_hdr,
+        source_hdr = file.hdr.as_deref().unwrap_or("sdr"),
+        source_hdr_format = file.hdr_format.as_deref().unwrap_or(""),
+        method = ?decision.method,
+        delivered_dynamic_range = decision.delivered_dynamic_range,
+        delivered_dolby_vision_profile = decision.delivered_dolby_vision_profile,
+        preserve_dolby_vision = decision.preserve_dolby_vision,
+        convert_dolby_vision = decision.convert_dolby_vision,
+        requires_hls,
+        reasons = ?decision.reasons,
+        "playback capability decision"
+    );
+
     Ok(DecisionResponse {
         shared_rung,
         shared_peak_kbps,

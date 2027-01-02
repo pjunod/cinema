@@ -4494,9 +4494,82 @@ async fn shared_hdr_link_fit_and_start(
         "sha",
         crate::fragindex::identity_for(&file, video),
     );
-    state.store.put_fragment_index(0, &index).await.unwrap();
     let mut affirmed = headers.clone();
     affirmed.insert("x-plurx-receiver-link", "v1".parse().unwrap());
+    // Compare selecting PGS against leaving it off on the same link.
+    // First the unindexed title without HDR encoding, then a fitting
+    // indexed copy, then the QSV route below its lowest HDR rung.
+    for (source, down_kbps, protected) in [
+        (&fixture.state, 5_000, false),
+        (&fixture.state, 120_000, true),
+        (&state, 5_000, false),
+    ] {
+        if protected {
+            source.store.put_fragment_index(0, &index).await.unwrap();
+        }
+        let link = Some(LinkRate {
+            down_kbps,
+            age_ms: 100,
+        });
+        for subtitle in [None, Some(0)] {
+            let response = source_decision(
+                source,
+                &affirmed,
+                SourceDecisionRequest {
+                    reference: target.clone(),
+                    caps: caps.clone(),
+                    link,
+                    audio: None,
+                    subtitle,
+                    audio_offset_ms: None,
+                    force: None,
+                },
+            )
+            .await
+            .unwrap();
+            let payload: Value = serde_json::from_slice(
+                &to_bytes(response.into_body(), 4 * 1024 * 1024)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            let decision = &payload["decision"];
+            assert_eq!(
+                decision["delivered_dynamic_range"],
+                if protected { "hdr10" } else { "sdr" }
+            );
+            assert_eq!(decision["fit"]["link_bound"], !protected);
+            if protected {
+                assert_eq!(decision["fit"]["original_fits"], true);
+                assert_eq!(
+                    decision["method"],
+                    json!(plurx_core::playback::PlaybackMethod::Remux)
+                );
+            }
+            if subtitle.is_some() {
+                assert_eq!(decision["selection"]["subtitle_requires_burn_in"], true);
+                assert_eq!(
+                    decision["selection"]["subtitle_burn_in_blocked_by_hdr"],
+                    protected
+                );
+            }
+        }
+        if !protected {
+            let mut burn: CreateSession = serde_json::from_value(json!({
+                "playback_id":"shared-sdr-burn","request_id":uuid::Uuid::new_v4(),
+                "quality_auto":true,"presentation":"vod","caps":caps,
+                "copy":false,"subtitle_burn":0
+            }))
+            .unwrap();
+            burn.shared_link = link;
+            let start = prepare_source_playback(source, &affirmed, target.clone(), burn)
+                .await
+                .unwrap();
+            assert!(!start.request().hdr10);
+            assert_eq!(start.request().subtitle_burn, Some(0));
+            assert!(start.decision_for_test().shared_rung.unwrap().peak_kbps <= 4_000);
+        }
+    }
     caps.video
         .iter_mut()
         .find(|e| e.codec == "hevc")
@@ -4566,6 +4639,15 @@ async fn shared_auto_preserves_unindexed_hdr10_hevc_before_source_start() {
     std::fs::write(&source, b"planning fixture source presence").expect("source");
     let writer = rusqlite::Connection::open(&fixture.path).expect("writer");
     writer.execute("INSERT INTO files(id,item_id,path,size,mtime,duration_ms,container,video_codec,width,height,bit_depth,bitrate,hdr,audio_streams) VALUES(0,?1,?2,20,1000,60000,'mkv','hevc',3840,2160,10,1000000,'hdr10','[{\"index\":0,\"codec\":\"eac3\",\"channels\":6,\"default\":true}]')",rusqlite::params![fixture.item,source.to_str().expect("path")]).expect("Source file");
+    writer
+        .execute(
+            "UPDATE files SET subtitle_streams=?1 WHERE id=0",
+            [
+                json!([{"index":0,"codec":"hdmv_pgs_subtitle","default":false,"forced":false}])
+                    .to_string(),
+            ],
+        )
+        .unwrap();
     let caps: plurx_core::playback::DeviceCaps = serde_json::from_value(json!({
         "v":2,"video":[{"codec":"h264","max_height":2160,"present":["sdr"]},{"codec":"hevc","max_height":2160,"present":["sdr","pq"]}],
         "audio":["aac"],"containers":["mp4"],"transports":["hls","progressive"],"progressive_hevc_sample_entries":["hvc1"]
