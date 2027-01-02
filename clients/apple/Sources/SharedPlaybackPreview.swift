@@ -78,6 +78,7 @@ struct SharedVerdictCard: View {
     }
 
     var body: some View {
+        let card = RoundedRectangle(cornerRadius: 12)
         VStack(alignment: .leading, spacing: 8) {
             if let verdict {
                 ViewThatFits(in: .horizontal) {
@@ -124,7 +125,11 @@ struct SharedVerdictCard: View {
         .foregroundStyle(Palette.onBg)
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(tint.opacity(0.09), in: RoundedRectangle(cornerRadius: 12))
+        .background(tint.opacity(0.09), in: card)
+        #if os(tvOS)
+        // The TV title can extend across both light and dark hero artwork.
+        .background(Palette.surface, in: card)
+        #endif
         .overlay(alignment: .leading) { Capsule().fill(tint).frame(width: 4) }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("shared:playback-preview")

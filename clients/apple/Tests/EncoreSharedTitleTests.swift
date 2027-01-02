@@ -396,6 +396,26 @@ final class EncoreSharedTitleTests: XCTestCase {
         XCTAssertNil(screen.navigation.consumePlaybackRequest(films.identity.reference("7")))
     }
 
+    #if os(tvOS)
+    func testTVVerdictKeepsTheArtworkOutOfItsTextSurface() throws {
+        let refusal = SharedPlayVerdict.failure("sharing_limits_not_offered", server: "Dana’s Cinema")
+        for mode in [ColorScheme.light, .dark] {
+            let card = SharedVerdictCard(verdict: refusal, original: {}, admission: { nil }, prepare: {})
+                .frame(width: 1600)
+                .environment(\.colorScheme, mode)
+            let image = try XCTUnwrap(ImageRenderer(content: card).cgImage)
+            // Read the bottom inset away from text, focus rings and corners.
+            // Any transparency lets the hero artwork tint the card's text area.
+            let sample = try XCTUnwrap(CGContext(data: nil, width: 1, height: 1, bitsPerComponent: 8,
+                bytesPerRow: 4, space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            sample.draw(image, in: CGRect(x: -image.width / 2, y: -6, width: image.width, height: image.height))
+            let bytes = try XCTUnwrap(sample.data).assumingMemoryBound(to: UInt8.self)
+            XCTAssertEqual(bytes[3], 255, "\(mode) card exposes artwork")
+        }
+    }
+    #endif
+
     #if DEBUG
     func testSharingLimitProductionPages() async throws {
         guard let path = ProcessInfo.processInfo.environment["SHARED_LIMIT_PROOFS"] else { throw XCTSkip("Simulator screenshots") }
