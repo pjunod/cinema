@@ -2382,7 +2382,7 @@ async fn decision_for_file(
             )
         });
     let shared_rung = if shared_auto && decision.method == playback::PlaybackMethod::Transcode {
-        let audio = playback::audio::resolve_program_audio(
+        decision.delivered_audio = playback::audio::resolve_program_audio(
             &file.audio_streams,
             &file.audio_equivalence,
             selected_audio
@@ -2391,8 +2391,9 @@ async fn decision_for_file(
             &q.profile(decision_now_ms),
             playback::audio::AudioRoute::EncodedVod,
             file.audio_offset_ms,
-        )
-        .budget_kbps();
+        );
+        decision.transcode_audio = decision.delivered_audio.transcodes();
+        let audio = decision.delivered_audio.budget_kbps();
         let budget = source_link.map_or(u32::MAX, |link| {
             crate::transcode::shared_link_budget(link.down_kbps)
         });
