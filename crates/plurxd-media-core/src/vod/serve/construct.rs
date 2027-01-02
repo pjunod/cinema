@@ -782,7 +782,9 @@ impl VodServe {
                         *slot = listed;
                     }
                 }
-                Err(error) => tracing::debug!(%error, "shared copy coverage is unavailable"),
+                Err(error) => {
+                    tracing::debug!(target: "plurxd::vodserve", %error, "shared copy coverage is unavailable")
+                }
             }
         }
         Ok(present)

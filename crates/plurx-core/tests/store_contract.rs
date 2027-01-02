@@ -812,6 +812,7 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "supersede_whole_file_subtitle_jobs",
     "analysis_completions_executed_by",
     "analysis_source_admission",
+    "copy_index_v3_candidates",
     // Both-backend title publication/cancellation/reprobe and priority
     // contracts in store_contract/dv_title_jobs.rs exercise these five.
     // The source-fenced FEL verdict, staleness and pre-v4 retirement
@@ -24807,7 +24808,10 @@ fn contract_inventory_matches_every_store_method() {
     // IDs and file paths for the duplicate-show finder. Named in MEDIA_METHODS,
     // covered on both backends by scan_identity_repair_contract. No new trait or
     // supertrait of `Store`.
-    assert_eq!(declared.len(), 737, "review the Store method count");
+    // 737 -> 738: copy_index_v3_candidates reads the shared heads for
+    // preparation. Named in BACKGROUND_JOB_METHODS and exercised by
+    // coverage_needs_a_holder_and_the_exact_observed_object_for_the_owners_head.
+    assert_eq!(declared.len(), 738, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"
