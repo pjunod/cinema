@@ -60,24 +60,38 @@ internal data class PlayPreview(
     val offerOriginal: Boolean = false,
     val originalLinkName: String? = null,
     val refused: Boolean = false,
+    val before: List<String> = emptyList(),
+    val after: List<String> = emptyList(),
+    val path: String? = null,
+    val reduced: Boolean = false,
+    val legacy: Boolean = false,
+    val tvSummary: String? = null,
 )
 
-internal fun refusalPreview(code: String?, server: String) = when (code) {
-    "sharing_share_streams_full" -> PlayPreview("Couldn't check right now", "Share busy",
-        "All streams on this share are in use. Try again when a stream finishes or ask the sharer to allow more streams.")
-    "sharing_limits_not_offered" -> PlayPreview("Can't play on this share", "Over $server's limits",
-        "$server does not convert titles that are over its limits. Ask the sharer to raise the limits or allow conversion for your share.", refused = true)
-    "sharing_limits_unsatisfiable" -> PlayPreview("Can't play on this share", "Playback limits",
-        "$server can't produce a version within the limits. Ask the sharer or this server's administrator to raise the limits.", refused = true)
-    else -> PlayPreview("Couldn't check right now")
+internal fun refusalPreview(code: String?, server: String, policy: SharedLimits? = null, height: Int? = null): PlayPreview {
+    val who = server.removeSuffix("'s Cinema").removeSuffix("’s Cinema")
+    return when (code) {
+        "sharing_share_streams_full" -> PlayPreview("Couldn't check right now", "Share busy",
+            "All streams on this share are in use. Try again when a stream finishes or ask the sharer to allow more streams.")
+        "sharing_limits_not_offered" -> {
+            val cap = policy?.max_height
+            val resolution = if (cap != null && height != null && height > cap) " allows up to ${pixels(cap)} and" else ""
+            val request = if (resolution.isNotEmpty()) pixels(requireNotNull(height)) else "this title"
+            PlayPreview("Can't play on this share", "Over $who's limits",
+                "$server$resolution does not convert titles that are over its limits. Ask $who to allow $request or conversion for your share.", refused = true)
+        }
+        "sharing_limits_unsatisfiable" -> PlayPreview("Can't play on this share", "Playback limits",
+            "$server can't produce a version within the limits. Ask the sharer or this server's administrator to raise the limits.", refused = true)
+        else -> PlayPreview("Couldn't check right now")
+    }
 }
 
-internal fun SharedDecision.preview(server: String, auto: Boolean): PlayPreview {
+internal fun SharedDecision.preview(server: String, auto: Boolean, file: MediaFileDto? = null): PlayPreview {
     val limits = limitDecision()
     val fit = linkFit()
     val reduced = limits?.reduced.orEmpty()
     val original = method != "transcode" && reduced.isEmpty() && fit?.link_bound != true
-    val sourceHeight = presentation.source?.height?.takeIf { it in 1..65535 }?.toInt()
+    val sourceHeight = (presentation.source?.height ?: file?.height)?.takeIf { it in 1..65535 }?.toInt()
     val height = if (original) sourceHeight else {
         val cap = limits?.effective?.max_height
         val advertised = presentation.ladder.firstOrNull { it.total_kbps.toLong() == fit?.delivered_kbps }?.height
@@ -92,14 +106,18 @@ internal fun SharedDecision.preview(server: String, auto: Boolean): PlayPreview 
         else -> null
     }
     val format = listOfNotNull(height?.let(::pixels), range).joinToString(" ")
-    val sourceRange = when (presentation.source?.hdr_format) {
-        "dolby_vision" -> "DV"
+    val sourceRange = when (presentation.source?.hdr_format ?: file?.hdr_format) {
+        "dolby_vision", "dv" -> "DV"
         "hdr10" -> "HDR10"
         "hlg" -> "HLG"
         else -> null
     }
-    val from = listOfNotNull(sourceHeight?.let(::pixels), sourceRange, fit?.original_kbps?.let(::rate)).joinToString(" ")
-    val to = listOfNotNull(format.takeIf(String::isNotBlank), fit?.delivered_kbps?.let(::rate)).joinToString(" ")
+    val from = when {
+        original -> emptyList()
+        fit?.link_bound == true && reduced.isEmpty() -> listOfNotNull(fit.original_kbps?.let { rate(it) + " original" })
+        else -> listOfNotNull(sourceHeight?.let(::pixels), sourceRange, fit?.original_kbps?.let(::rate))
+    }
+    val to = listOfNotNull(height?.let(::pixels), range, fit?.delivered_kbps?.let(::rate))
     val title = when {
         original -> "Plays as the original"
         format.isEmpty() -> "Plays a converted version"
@@ -112,33 +130,38 @@ internal fun SharedDecision.preview(server: String, auto: Boolean): PlayPreview 
         fit?.original_fits == true && original -> "Fits your link"
         else -> null
     }
+    val path = when (method) { "direct_play" -> "Direct Play"; "remux" -> "Direct Stream"; else -> "Transcode" }
+    val linkReason = if (fit?.link_bound == true && fit.original_kbps != null && fit.link_kbps != null) {
+        "The original needs ${rate(fit.original_kbps)} and the link to $server has been ${rate(fit.link_kbps)}."
+    } else null
     val note = buildList {
-        val path = when (method) { "direct_play" -> "Direct Play"; "remux" -> "Direct Stream"; else -> "Transcode" }
-        val version = if (!original && from.isNotBlank() && to.isNotBlank()) "$from → $to" else to
-        add(listOf(version, path).filter(String::isNotBlank).joinToString(" · "))
         if (reduced.isNotEmpty()) {
             val explanation = requireNotNull(limits).explanation(server)
             add(if (method == "transcode" && reduced.all { limits.party(it) == "source" })
                 "$explanation It converts this title as you watch." else explanation)
         }
-        if (fit?.link_bound == true && fit.original_kbps != null && fit.link_kbps != null) {
-            add("The original needs ${rate(fit.original_kbps)} and the link to $server has been ${rate(fit.link_kbps)}. Auto picked a version that fits.")
-        }
+        if (linkReason != null) add("$linkReason Auto picked a version that fits.")
         if (fit?.measured == false) add("Link not measured yet.")
-        if (fit == null && limits == null) add("The sharer's limits can't be listed on this version.")
+        if (limits == null) add(LegacyLimits)
     }
-    return PlayPreview(title, badge, note.joinToString(" "), fit,
-        auto && fit?.link_bound == true && fit.original_fits == false && reduced.isEmpty() && limits != null, originalLinkName = server.takeIf { original })
+    return PlayPreview(title, badge, note.joinToString(" ").ifBlank { null }, fit,
+        auto && fit?.link_bound == true && fit.original_fits == false && reduced.isEmpty() && limits != null, originalLinkName = server.takeIf { original },
+        before = from, after = to, path = path, reduced = reduced.isNotEmpty(), legacy = limits == null, tvSummary = linkReason)
 }
 
+internal const val LegacyLimits = "The sharer's limits can't be listed on this version."
+internal enum class PreviewLayout { Full, Phone, Television }
+
 @Composable
-internal fun PlayPreviewCard(preview: PlayPreview?, onOriginal: () -> Unit) {
+internal fun PlayPreviewCard(preview: PlayPreview?, layout: PreviewLayout = PreviewLayout.Full, onOriginal: () -> Unit) {
     val colors = MaterialTheme.colorScheme
-    val accent = when {
-        preview?.refused == true -> colors.error
-        preview?.offerOriginal == true -> colors.tertiary
-        else -> colors.primary
+    val tone = when {
+        preview?.refused == true -> LimitTone.Error
+        preview?.reduced == true -> LimitTone.Accent
+        preview?.fit?.link_bound == true -> LimitTone.Warning
+        else -> LimitTone.Good
     }
+    val accent = tone.ink()
     Surface(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.medium, color = colors.surfaceVariant.copy(alpha = .85f),
         border = BorderStroke(1.dp, accent.copy(alpha = .5f))) {
         Box {
@@ -150,22 +173,39 @@ internal fun PlayPreviewCard(preview: PlayPreview?, onOriginal: () -> Unit) {
                     Text("Checking how this will play…")
                     return@Column
                 }
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                val fit = preview.fit
+                if (layout == PreviewLayout.Television && preview.tvSummary != null && !preview.reduced) {
+                    Text(preview.title + ". " + preview.tvSummary)
+                    if (preview.legacy) Text(LegacyLimits)
+                    return@Column
+                }
+                if (layout == PreviewLayout.Phone && preview.reduced && fit?.link_kbps != null && fit.measured) {
                     Text(preview.title, style = MaterialTheme.typography.titleMedium)
-                    preview.badge?.let { LimitPill(it, accent = true) }
+                    Text("${preview.badge}. Needs ${rate(fit.delivered_kbps)}; your link has been ${rate(fit.link_kbps)}.")
+                    return@Column
+                }
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp), itemVerticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                    Text(preview.title, style = MaterialTheme.typography.titleMedium)
+                    preview.badge?.let { LimitPill(it, tone = tone) }
+                }
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp),
+                    itemVerticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                    preview.before.forEach { LimitPill(it, denied = true) }
+                    if (preview.before.isNotEmpty() && preview.after.isNotEmpty()) Text("→")
+                    preview.after.forEach { LimitPill(it, tone = if (it == "HDR10") LimitTone.Hdr else null) }
+                    preview.path?.let { Text(it, style = MaterialTheme.typography.labelMedium) }
                 }
                 preview.detail?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
-                val fit = preview.fit
                 if (fit?.measured == true && fit.link_kbps != null && fit.link_kbps > 0) {
                     LinearProgressIndicator(progress = { (fit.delivered_kbps.toFloat() / fit.link_kbps).coerceIn(0f, 1f) },
                         modifier = Modifier.fillMaxWidth(), color = accent)
                     FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text("Needs " + rate(fit.delivered_kbps), style = MaterialTheme.typography.labelMedium)
-                        Text((preview.originalLinkName?.let { "Link to $it: " } ?: "Link: ") + rate(fit.link_kbps), style = MaterialTheme.typography.labelMedium)
+                        val original = fit.original_kbps?.takeIf { fit.link_bound && !preview.reduced }
+                        Text(if (original != null) "Original " + rate(original) else "Needs " + rate(fit.delivered_kbps), style = MaterialTheme.typography.labelMedium)
+                        Text((preview.originalLinkName?.let { "Link to $it: " } ?: if (original != null) "Link " else "Link: ") + rate(fit.link_kbps), style = MaterialTheme.typography.labelMedium)
                     }
                 }
-                if (preview.offerOriginal) {
-                    Text("The original may buffer.", style = MaterialTheme.typography.bodySmall)
+                if (preview.offerOriginal && layout != PreviewLayout.Television) {
                     TvTextButton(onClick = onOriginal) { Text("Play the original anyway") }
                 }
             }
@@ -177,7 +217,9 @@ internal fun PlayPreviewCard(preview: PlayPreview?, onOriginal: () -> Unit) {
 @Composable
 internal fun SharedPlayPreview(vm: AppViewModel, page: SharedPage, file: MediaFileDto, tracks: PreplayTracks) {
     val shared = file.sharedFile?.reference ?: return
-    FilePreview(vm, shared, page.serverName, tracks) { page.playOriginal(file.id, tracks) }
+    val preview = rememberFilePreview(vm, shared, page.serverName, tracks, file)
+    val tablet = androidx.compose.ui.platform.LocalConfiguration.current.smallestScreenWidthDp >= 600
+    PlayPreviewCard(preview, if (tablet) PreviewLayout.Full else PreviewLayout.Phone) { page.playOriginal(file.id, tracks) }
 }
 
 @Composable
@@ -188,24 +230,32 @@ internal fun FilePreview(
     tracks: PreplayTracks,
     onOriginal: () -> Unit,
 ) {
+    PlayPreviewCard(rememberFilePreview(vm, shared, serverName, tracks), onOriginal = onOriginal)
+}
+
+@Composable
+internal fun rememberFilePreview(
+    vm: AppViewModel, shared: SharedPlaybackFileReference, serverName: String, tracks: PreplayTracks,
+    file: MediaFileDto? = null,
+): PlayPreview? {
     val quality = vm.preferences.collectAsStateWithLifecycle().value.playbackQuality
     val selection = SharedSelection(quality, tracks.audio?.toInt(), tracks.subtitle?.index?.toInt())
     val app = LocalContext.current.applicationContext
     val session = Session.playbackAuthorization().generation
-    val preview by key(shared, selection, session, serverName) {
+    val preview by key(shared, selection, session, serverName, file?.height, file?.hdr_format) {
         produceState<PlayPreview?>(null) {
             value = try {
                 val context = PlaybackFileContext.authenticatedDetail(shared.item, shared.file_id)
                 shared.validate(context)
                 check(Session.playbackAuthorization().generation == session)
                 val result = SharedDecisionClient.create().decision(context, app, selection.decisionQuery())
-                result.decision.preview(serverName, quality == PlaybackQuality.Auto)
+                result.decision.preview(serverName, quality == PlaybackQuality.Auto, file)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                refusalPreview((failure as? RefusalException)?.code, serverName)
+                refusalPreview((failure as? RefusalException)?.code, serverName, height = file?.height?.toInt())
             }
         }
     }
-    PlayPreviewCard(preview, onOriginal)
+    return preview
 }

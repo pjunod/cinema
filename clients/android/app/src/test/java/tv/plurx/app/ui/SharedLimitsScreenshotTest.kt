@@ -2,25 +2,18 @@ package tv.plurx.app.ui
 
 import android.graphics.Bitmap
 import androidx.activity.ComponentActivity
-import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.*
 import androidx.compose.ui.input.key.Key
-import androidx.compose.ui.semantics.SemanticsActions
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.input.InputMode
-import androidx.compose.ui.platform.LocalInputModeManager
+import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
-import androidx.compose.ui.unit.dp
 import java.io.File
 import kotlinx.serialization.json.*
-import org.junit.Assert.*
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -28,12 +21,9 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import tv.plurx.app.data.*
-import tv.plurx.app.player.SharedPlaybackInfoRows
-import tv.plurx.app.player.sharedQualityRows
-import tv.plurx.app.ui.components.TvButton
 import tv.plurx.app.ui.theme.PlurxTheme
 
-/** Draw production Composables from T7's replies without starting a server or a player. */
+/** The management page uses its normal authenticated client against local fixture replies. */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(sdk = [35], application = android.app.Application::class)
@@ -42,160 +32,147 @@ class SharedLimitsScreenshotTest {
     @get:Rule val compose = createAndroidComposeRule<ComponentActivity>()
     private val out = System.getenv("PLURX_SCREENSHOT_DIR")?.let(::File)
     private val data = limitsFixture()
-    private val defaults = sharingJson.decodeFromJsonElement<SharedDefaults>(data.getValue("defaults"))
-    private fun row(name: String, source: Boolean) = sharingJson.decodeFromJsonElement<ShareLimitsReply>(
-        data.getValue(if (source) "exports" else "imports").jsonObject.getValue(name))
-    private val server = "Maya’s Cinema"
-    private val limited = sampleDecision("limited")
-    private val fitted = sampleDecision("link_bound")
-    private var shot by mutableStateOf("")
+    private var server: com.sun.net.httpserver.HttpServer? = null
+    private val rig by lazy { EncoreTvRig(compose) }
     private var mode by mutableStateOf(Appearance.Dark)
-    private var played = false
-
-    @Composable
-    private fun Page(name: String) {
-        val appearance = mode
-        PlurxTheme(ThemeId.Classic, appearance) {
-            Surface(Modifier.fillMaxSize()) {
-                Column(Modifier.verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    when (name) {
-                        "01" -> OutlinedCard(Modifier.fillMaxWidth()) {
-                            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                DefaultLimitFields(defaults) {}
-                                TvButton(onClick = {}, enabled = false) { Text("Save limits") }
-                            }
-                        }
-                        "02" -> {
-                            Text("Libraries you are sharing", style = MaterialTheme.typography.headlineMedium)
-                            Text("With other Cinemas. Each one sees only the libraries you choose.")
-                            for ((id, who) in listOf("dana" to "Dana's Cinema", "rob" to "Rob's Cinema")) {
-                                Text(who, style = MaterialTheme.typography.titleLarge)
-                                ShareLimitsSummary(who, true, row(id, true))
-                            }
-                            HorizontalDivider()
-                            val rob = row("rob", true)
-                            ShareLimitsEditor("Rob's Cinema", true, rob, defaults, rob.limits, false, false, {}, {}, {})
-                        }
-                        "03" -> {
-                            Text("Libraries shared with you", style = MaterialTheme.typography.headlineMedium)
-                            Text("From other Cinemas. Choose who on this server can watch each one.")
-                            for ((id, who) in listOf("maya" to server, "tom" to "Tom's Cinema", "alex" to "Alex's Cinema")) {
-                                Text(who, style = MaterialTheme.typography.titleMedium)
-                                ShareLimitsSummary(who, false, row(id, false))
-                                HorizontalDivider()
-                            }
-                        }
-                        "03-edit" -> {
-                            val tom = row("tom", false)
-                            Text("Libraries shared with you", style = MaterialTheme.typography.headlineMedium)
-                            Text("Tom's Cinema", style = MaterialTheme.typography.titleLarge)
-                            ShareLimitsSummary("Tom's Cinema", false, tom)
-                            ShareLimitsEditor("Tom's Cinema", false, tom, defaults, tom.limits, false, false, {}, {}, {})
-                        }
-                        "04" -> {
-                            listOf("The Salt Road" to sampleDecision("original").preview("Rob's Cinema", true),
-                                "Harbour Lights" to limited.preview(server, true),
-                                "Northern Line" to fitted.preview("Tom's Cinema", true),
-                                "Glass Orchard" to refusalPreview("sharing_limits_not_offered", "Dana's Cinema")).forEach { (title, value) ->
-                                Text(title, style = MaterialTheme.typography.titleLarge)
-                                PlayPreviewCard(value) {}
-                            }
-                            PlayPreviewCard(null) {}
-                            PlayPreviewCard(refusalPreview(null, server)) {}
-                        }
-                        "05" -> {
-                            val share = row("maya", false)
-                            Text("Movies", style = MaterialTheme.typography.headlineMedium)
-                            Text(server)
-                            LibraryLimitsHeading(share)
-                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                listOf(2160 to "Harbour Lights", 1080 to "Paper Kites", 2160 to "Low Tide", 720 to "The Long Field", 1080 to "Ember Street").forEachIndexed { index, (height, title) ->
-                                    Column(Modifier.weight(1f)) {
-                                        Box(Modifier.fillMaxWidth().aspectRatio(.68f).background(androidx.compose.ui.graphics.Brush.linearGradient(listOf(
-                                            listOf(0xff5e83b8, 0xffd98a50, 0xff4c966f, 0xff758799, 0xffad5744)[index].let { androidx.compose.ui.graphics.Color(it) },
-                                            androidx.compose.ui.graphics.Color(0xff202038)))).padding(5.dp)) {
-                                            LimitPill(requireNotNull(deliveredBadge(height, "sdr", share)), accent = true)
-                                        }
-                                        Text(title)
-                                        Text(server, style = MaterialTheme.typography.labelSmall)
-                                    }
-                                }
-                            }
-                        }
-                        "06" -> {
-                            Text("Quality", style = MaterialTheme.typography.titleLarge)
-                            sharedQualityRows(limited, PlaybackQuality.Auto, server) {}.forEach {
-                                EncoreRow(it.label, it.detail, enabled = it.enabled, onClick = { it.activate() })
-                            }
-                            HorizontalDivider()
-                            Text("Playback info", style = MaterialTheme.typography.titleLarge)
-                            SharedPlaybackInfoRows(limited.limitDecision(), limited.linkFit(), server)
-                        }
-                        else -> {
-                            val television = name == "07-tv"
-                            val modeManager = LocalInputModeManager.current
-                            val primary = remember { FocusRequester() }
-                            if (television) SideEffect { modeManager.requestInputMode(InputMode.Keyboard) }
-                            Text(if (television) "Northern Line" else "Harbour Lights", style = MaterialTheme.typography.headlineLarge)
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                LimitPill("4K", accent = true)
-                                LimitPill(if (television) "HDR10" else "Dolby Vision")
-                                Text(if (television) "Shared by Tom" else "Shared by Maya")
-                            }
-                            TvButton(onClick = {}, modifier = Modifier.focusRequester(primary).then(if (television) Modifier else Modifier.fillMaxWidth())) { Text("Play") }
-                            PlayPreviewCard(if (television) fitted.preview("Tom's Cinema", true) else limited.preview(server, true)) { played = true }
-                            if (television) LaunchedEffect(Unit) { primary.requestFocus() }
-                            Text(if (television) "Audio and subtitles" else "Version · Audio · Subtitles")
-                        }
-                    }
+    private val names = listOf("maya", "tom", "alex", "dana", "rob")
+    private fun id(name: String) = "11111111-1111-4111-8111-11111111111" + names.indexOf(name)
+    private fun endpoint(path: String): String {
+        val key = names.firstOrNull { path.endsWith("/${id(it)}/limits") }
+        val code = "0123456789abcdef"
+        return when {
+            key != null -> data.getValue(if ("exports" in path) "exports" else "imports").jsonObject.getValue(key).toString()
+            path.endsWith("/sharing/limits") -> data.getValue("defaults").toString()
+            "/sharing/imports/" in path && (path.endsWith("/assignments") || path.endsWith("/libraries")) -> {
+                val uuid = path.substringBeforeLast('/').substringAfterLast('/')
+                val users = if (uuid == id("maya")) "[1,2,3]" else if (uuid == id("tom")) "[1]" else "[1,2]"
+                val libraries = if (uuid == id("tom")) listOf("Movies") else listOf("Movies", "TV")
+                val rows = libraries.mapIndexed { index, label ->
+                    val kind = if (index == 0) "movies" else "shows"
+                    """{"library_id":"${index + 1}","name":"$label","kind":"$kind","anime":false}"""
                 }
+                """{"state":"active","import_id":"$uuid","server_id":"$uuid","catalogue_epoch":"$uuid",
+                    "lifecycle_generation":1,"expected_assignment_generation":1,"libraries":[${rows.joinToString(",")}],
+                    "assignments":[{"library_id":"1","user_ids":$users}]}"""
             }
+            path.endsWith("/libraries") -> """[{"id":1,"name":"Movies","kind":"movies"},{"id":2,"name":"TV","kind":"shows"}]"""
+            path.endsWith("/sharing/imports") -> names.take(3).joinToString(",", """{"imports":[""", "]}") {
+                val uuid = id(it)
+                val name = it.replaceFirstChar { c -> c.uppercase() } + "'s Cinema"
+                """{"import":{"id":"$uuid","source_server_id":"$uuid","catalogue_epoch":"$uuid","source_name":"$name",
+                    "claim_id":"$uuid","remote_grant_id":"$uuid","state":"active","assignment_generation":1,
+                    "lifecycle_generation":1,"endpoint_generation":1,"endpoints":[{"ipv4":"100.64.0.1","ts_fqdn":"fixture.home.ts.net",
+                    "port":8443,"spki_sha256":"${"a".repeat(64)}"}]},"pairing_code":"$code"}"""
+            }
+            path.endsWith("/sharing/exports") -> names.takeLast(2).joinToString(",", """{"exports":[""", "]}") {
+                val uuid = id(it)
+                val name = it.replaceFirstChar { c -> c.uppercase() } + "'s Cinema"
+                val libraries = if (it == "rob") """["1"]""" else """["1","2"]"""
+                """{"grant":{"id":"$uuid","recipient_server_id":"$uuid","state":"active","scope_generation":1,
+                    "credential_generation":1,"catalogue_generation":1,"mutation_generation":1,"pending_expires_at_ms":0},
+                    "recipient_name":"$name","invitation_id":"$uuid","claim_id":"$uuid","library_ids":$libraries,"pairing_code":"$code"}"""
+            }
+            else -> "{}"
         }
     }
 
-    private fun capture(vararg pages: String) {
-        compose.setContent { key(shot, mode) { if (shot.isNotEmpty()) Page(shot) } }
-        for (appearance in listOf(Appearance.Light, Appearance.Dark)) for (page in pages) {
-            compose.runOnIdle { mode = appearance; shot = page }
-            compose.mainClock.advanceTimeBy(600)
-            compose.waitForIdle()
+    private fun management() {
+        val calls = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val http = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        http.createContext("/") { exchange ->
+            calls += exchange.requestURI.path
+            val bytes = endpoint(exchange.requestURI.path).toByteArray()
+            exchange.responseHeaders.add("Content-Type", "application/json")
+            exchange.sendResponseHeaders(200, bytes.size.toLong())
+            exchange.responseBody.use { it.write(bytes) }
+        }
+        http.start()
+        server = http
+        Session.origin = "http://127.0.0.1:${http.address.port}"
+        Session.token = "fixture"
+        rig.host { PlurxTheme(ThemeId.Classic, mode) { Surface { SharedSharingManagementScreen {} } } }
+        try {
+            compose.waitUntil(12_000) {
+                rig.settle()
+                compose.onAllNodesWithText("Limits").fetchSemanticsNodes().size == 5
+            }
+        } catch (timeout: Throwable) {
+            val words = compose.onAllNodes(hasText("", substring = true)).fetchSemanticsNodes().map {
+                it.config.getOrNull(androidx.compose.ui.semantics.SemanticsProperties.Text)
+            }
+            throw AssertionError("Sharing management routes $calls visible $words", timeout)
+        }
+        rig.settle()
+    }
+
+    @org.junit.After fun close() {
+        server?.stop(0)
+        Session.token = ""
+    }
+
+    private fun capture(name: String, row: String) {
+        compose.onNodeWithText("This server's endpoints").performScrollTo()
+        compose.onNodeWithText(row).performScrollTo()
+        rig.settle()
+        for (theme in listOf(Appearance.Dark, Appearance.Light)) {
+            compose.runOnIdle { mode = theme }
+            rig.settle()
             val root = compose.activity.window.decorView
             val bitmap = Bitmap.createBitmap(root.width, root.height, Bitmap.Config.ARGB_8888)
             root.draw(android.graphics.Canvas(bitmap))
-            out?.let { dir ->
-                dir.mkdirs()
-                File(dir, "$page-${appearance.name.lowercase()}.png").outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
+            out?.let { folder ->
+                folder.mkdirs()
+                File(folder, "$name-${theme.name.lowercase()}.png").outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
             }
-            bitmap.recycle()
         }
     }
 
-    @Test @Config(qualifiers = "w800dp-h1560dp-port-mdpi")
-    fun sharedSurfaces() {
-        capture("01", "02", "03", "03-edit", "04", "05", "06")
-        compose.onNodeWithText("Original", substring = true).assertIsNotEnabled()
+    @Test @Config(qualifiers = "sw800dp-w1280dp-h1400dp-port-mdpi")
+    fun managementPages() {
+        management()
+        capture("01", "Sharing management")
+        capture("03", "Libraries shared with you")
+        compose.onAllNodesWithText("Limits")[4].performScrollTo().performClick()
+        rig.await("Limits for Rob's Cinema")
+        capture("02", "Libraries you are sharing")
     }
 
-    @Test @Config(qualifiers = "w412dp-h915dp-port-mdpi")
-    fun phone() {
-        capture("07-phone")
-        compose.onNodeWithText("Play").assertIsEnabled()
-        compose.onNodeWithText("Link:", substring = true).assertIsDisplayed()
-        compose.onNodeWithText("Version · Audio · Subtitles").assertIsDisplayed()
-    }
-
-    @Test @Config(qualifiers = "w960dp-h540dp-land-television-mdpi")
-    fun tvFocusReachesOriginalAndEditors() {
-        capture("07-tv")
-        compose.onNodeWithText("Play").assertIsFocused().performKeyInput { pressKey(Key.DirectionDown) }
-        compose.onNodeWithText("Play the original anyway").assertIsFocused().performKeyInput { pressKey(Key.DirectionCenter) }
-        compose.runOnIdle { assertTrue(played); shot = "01" }
-        compose.onAllNodesWithText("1080p", substring = true).onFirst().performScrollTo().performSemanticsAction(SemanticsActions.RequestFocus)
-        compose.onAllNodesWithText("1080p", substring = true).onFirst().assertIsFocused().performKeyInput { pressKey(Key.DirectionCenter) }
-        compose.onNodeWithText("4K").assertExists()
-        // The popup owns a separate Android window. Verify entering it with
-        // the remote, then choose the first advertised tier in that window.
-        compose.onNodeWithText("4K").assertHasClickAction().performClick()
-        compose.onNodeWithText("4K").assertDoesNotExist()
+    @Test @Config(qualifiers = "w960dp-h540dp-land-television-xhdpi-notouch")
+    fun tvTraversesManagementEditors() {
+        management()
+        fun reach(label: String) {
+            val route = mutableListOf<String>()
+            repeat(35) {
+                if (route.lastOrNull() != rig.focused) route.add(rig.focused)
+                if (label in rig.focused) return
+                if (label == "Convert it on this server" && "Don't offer it" in rig.focused) {
+                    rig.press(Key.DirectionLeft)
+                    assertTrue(rig.focused.contains(label))
+                    return
+                }
+                rig.press(Key.DirectionDown)
+            }
+            fail("Remote path $route stopped on the way to $label")
+        }
+        assertEquals("Back", rig.focused)
+        reach("Convert it on this server")
+        rig.press(Key.DirectionRight)
+        assertTrue(rig.focused.contains("Don't offer it"))
+        rig.press(Key.DirectionCenter)
+        reach("Limits")
+        rig.press(Key.DirectionCenter)
+        rig.await("Limits for Maya's Cinema")
+        reach("Use my default")
+        rig.press(Key.DirectionRight)
+        assertTrue(rig.focused.contains("Set for this share"))
+        rig.press(Key.DirectionCenter)
+        reach("Cancel")
+        rig.press(Key.DirectionCenter)
+        rig.settle()
+        reach("Libraries")
+        reach("Limits")
+        rig.press(Key.DirectionCenter)
+        rig.await("Limits for Dana's Cinema")
+        reach("Use my default")
     }
 }

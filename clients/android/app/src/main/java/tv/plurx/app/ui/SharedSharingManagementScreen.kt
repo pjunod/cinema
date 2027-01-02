@@ -12,6 +12,9 @@ import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import kotlinx.coroutines.delay
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -96,10 +99,81 @@ internal fun SharedSharingManagementScreen(onBack: () -> Unit) {
     LaunchedEffect(Unit) { load() }
     BackHandler { secrets.leave(); onBack() }
     Column(Modifier.fillMaxSize().windowInsetsPadding(safeDisplayInsets()).verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        TextButton(onClick = { secrets.leave(); onBack() }) { Text("Back") }
+        val entry = remember { FocusRequester() }
+        val back = remember { FocusRequester() }
+        tv.plurx.app.ui.components.RequestInitialFocus(back, reinforce = false)
+        TextButton(modifier = Modifier.focusRequester(back).focusProperties { if (defaults != null) down = entry },
+            onClick = { secrets.leave(); onBack() }) { Text("Back") }
         Text("Sharing management", style = MaterialTheme.typography.headlineMedium)
         if (draft == null) Text("Sharing authorization changed or was refused. Leave and reopen management.")
         else {
+            PlaybackDefaults(entry, onSaved = { defaults = it })
+            Text("Libraries shared with you", style = MaterialTheme.typography.titleLarge)
+            Text("From other Cinemas. Choose who on this server can watch each one.")
+            imports.forEach { row ->
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(row.`import`.source_name, style = MaterialTheme.typography.titleMedium)
+                    LimitPill(if (row.`import`.state == "active") "Active" else row.`import`.state, tone = LimitTone.Good.takeIf { row.`import`.state == "active" })
+                }
+                if (row.`import`.state == "active") key(row.`import`.id) {
+                    ImportScopeSummary(row.`import`)
+                    ShareLimitsRow(row.`import`.id, row.`import`.source_name, false, defaults)
+                }
+                tv.plurx.app.ui.components.Disclosure("Connection details") {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("${row.`import`.source_server_id} · ${row.`import`.catalogue_epoch}")
+                Text("${row.`import`.state} · Pairing code: ${row.pairing_code}")
+                Text("Compare this code with the exporting server before approval.")
+                SharedSharingEndpointSummary(row.`import`.endpoints)
+                TextButton(enabled = !busy && row.`import`.state in listOf("claiming", "pending", "active"), onClick = { editingEndpoints = SharedSharingEndpointTarget.Source(row.`import`) }) { Text("Edit Source endpoints") }
+                Text("Lifecycle ${row.`import`.lifecycle_generation} · Assignments ${row.`import`.assignment_generation} · Endpoints ${row.`import`.endpoint_generation}")
+                TextButton(enabled = !busy && row.`import`.state == "active", onClick = { scope.launch { run { client ->
+                    val result = client.rotate(row.`import`); client.requireCurrent(); if (secrets.snapshot() != null) { imports = imports.filterNot { it.`import`.id == result.`import`.id } + result; message = "Credential rotation completed." }
+                } } }) { Text("Rotate credential") }
+                TextButton(enabled = !busy && draft.invitation.isNotEmpty(), onClick = { scope.launch {
+                    val requested = secrets.snapshot() ?: return@launch
+                    run { client ->
+                        if (!connect(client, requested.invitation, requested.revision)) return@run
+                        val result = client.rePair(row.`import`, requested.invitation); client.requireCurrent()
+                        if (secrets.snapshot() != null) { imports = imports.filterNot { it.`import`.id == result.`import`.id } + result; secrets.clear(requested.revision); message = "Source re-paired. Compare current pairing code." }
+                    }
+                } }) { Text("Re-pair using entered invitation") }
+                    }
+                }
+                TextButton(enabled = !busy && row.`import`.state == "active", onClick = { editingImport = row }) { Text("Viewers") }
+                TextButton(enabled = !busy, onClick = { confirmation = "Disconnect ${row.`import`.source_name}" to { client -> client.disconnect(row.`import`.id); client.requireCurrent() } }) { Text("Delete") }
+            }
+            // Read-only: the app shows that the import exists, so it is neither
+            // mistaken for lost nor imported twice, but offers no action it
+            // could not check first.
+            unmanagedImports.forEach { row ->
+                Text(row.sourceName ?: "Imported Source", style = MaterialTheme.typography.titleMedium)
+                row.state?.let { Text(it) }
+                Text("This app can’t manage this imported Source. Manage it from the web app. Your other Sources are unaffected.")
+            }
+            if (imports.isEmpty() && unmanagedImports.isEmpty()) Text("No imported Sources.")
+            Text("Libraries you are sharing", style = MaterialTheme.typography.titleLarge)
+            Text("With other Cinemas. Each one sees only the libraries you choose.")
+            exports.forEach { row ->
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(row.recipient_name, style = MaterialTheme.typography.titleMedium)
+                    LimitPill(if (row.grant.state == "active") "Sharing" else row.grant.state,
+                        tone = LimitTone.Good.takeIf { row.grant.state == "active" })
+                }
+                val names = libraries.filter { it.id.toString() in row.library_ids }.map { it.name }
+                val count = row.library_ids.size
+                Text("$count " + (if (count == 1) "library" else "libraries") +
+                    if (names.isEmpty()) "" else names.joinToString(", ", " · "))
+                TextButton(onClick = { editingExport = row }) { Text("Libraries") }
+                if (row.grant.state == "active") key(row.grant.id) {
+                    ShareLimitsRow(row.grant.id, row.recipient_name, true, defaults)
+                }
+                TextButton(enabled = !busy, onClick = { confirmation = "Revoke ${row.recipient_name}" to { client -> client.revoke(row.grant.id); client.requireCurrent() } }) { Text("Delete") }
+            }
+            nextExport?.let { cursor -> TextButton(enabled = !busy, onClick = { scope.launch { run { client ->
+                require(cursor !in cursors); val page = client.exports(cursor); client.requireCurrent()
+                if (secrets.snapshot() != null && nextExport == cursor) { cursors += cursor; val known = exports.map { it.grant.id }.toSet(); exports += page.rows.filter { it.grant.id !in known }; nextExport = page.next?.takeUnless { it in cursors } }
+            } } }) { Text("Load more recipients") } }
             Text("Private network", style = MaterialTheme.typography.titleLarge)
             Text("Connect this server's Tailscale account once. The API key is encrypted on this server and never shared with recipients.")
             TextButton(onClick = { uriHandler.openUri("https://login.tailscale.com/admin/settings/keys") }) { Text("Create a Tailscale user API key") }
@@ -115,7 +189,6 @@ internal fun SharedSharingManagementScreen(onBack: () -> Unit) {
                 networkLinks.forEach { share -> TextButton(onClick = { uriHandler.openUri(share.url) }) { Text("Authorize connection to ${share.fqdn}") } }
                 TextButton(onClick = { networkWaiting = false; networkLinks = emptyList() }) { Text("Cancel connection") }
             }
-            PlaybackDefaults(onSaved = { defaults = it })
             Text("Invitations", style = MaterialTheme.typography.titleLarge)
             Text("Select this server's movie/show libraries. An invitation grants no access until the recipient's pairing code is explicitly approved.")
             libraries.forEach { library ->
@@ -156,62 +229,6 @@ internal fun SharedSharingManagementScreen(onBack: () -> Unit) {
                     if (secrets.snapshot() != null) { imports = imports.filterNot { it.`import`.id == result.`import`.id } + result; secrets.clear(requested.revision); message = "Source imported. Compare pairing code with the exporting server." }
                 }
             } }) { Text("Import entered invitation") }
-            Text("Libraries shared with you", style = MaterialTheme.typography.titleLarge)
-            Text("From other Cinemas. Choose who on this server can watch each one.")
-            imports.forEach { row ->
-                Text(row.`import`.source_name, style = MaterialTheme.typography.titleMedium)
-                if (row.`import`.state == "active") key(row.`import`.id) {
-                    ShareLimitsRow(row.`import`.id, row.`import`.source_name, false, defaults)
-                }
-                tv.plurx.app.ui.components.Disclosure("Connection details") {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("${row.`import`.source_server_id} · ${row.`import`.catalogue_epoch}")
-                Text("${row.`import`.state} · Pairing code: ${row.pairing_code}")
-                Text("Compare this code with the exporting server before approval.")
-                SharedSharingEndpointSummary(row.`import`.endpoints)
-                TextButton(enabled = !busy && row.`import`.state in listOf("claiming", "pending", "active"), onClick = { editingEndpoints = SharedSharingEndpointTarget.Source(row.`import`) }) { Text("Edit Source endpoints") }
-                Text("Lifecycle ${row.`import`.lifecycle_generation} · Assignments ${row.`import`.assignment_generation} · Endpoints ${row.`import`.endpoint_generation}")
-                TextButton(enabled = !busy && row.`import`.state == "active", onClick = { scope.launch { run { client ->
-                    val result = client.rotate(row.`import`); client.requireCurrent(); if (secrets.snapshot() != null) { imports = imports.filterNot { it.`import`.id == result.`import`.id } + result; message = "Credential rotation completed." }
-                } } }) { Text("Rotate credential") }
-                TextButton(enabled = !busy && draft.invitation.isNotEmpty(), onClick = { scope.launch {
-                    val requested = secrets.snapshot() ?: return@launch
-                    run { client ->
-                        if (!connect(client, requested.invitation, requested.revision)) return@run
-                        val result = client.rePair(row.`import`, requested.invitation); client.requireCurrent()
-                        if (secrets.snapshot() != null) { imports = imports.filterNot { it.`import`.id == result.`import`.id } + result; secrets.clear(requested.revision); message = "Source re-paired. Compare current pairing code." }
-                    }
-                } }) { Text("Re-pair using entered invitation") }
-                    }
-                }
-                TextButton(enabled = !busy && row.`import`.state == "active", onClick = { editingImport = row }) { Text("Viewers") }
-                TextButton(enabled = !busy, onClick = { confirmation = "Disconnect ${row.`import`.source_name}" to { client -> client.disconnect(row.`import`.id); client.requireCurrent() } }) { Text("Delete") }
-            }
-            // Read-only: the app shows that the import exists, so it is neither
-            // mistaken for lost nor imported twice, but offers no action it
-            // could not check first.
-            unmanagedImports.forEach { row ->
-                Text(row.sourceName ?: "Imported Source", style = MaterialTheme.typography.titleMedium)
-                row.state?.let { Text(it) }
-                Text("This app can’t manage this imported Source. Manage it from the web app. Your other Sources are unaffected.")
-            }
-            if (imports.isEmpty() && unmanagedImports.isEmpty()) Text("No imported Sources.")
-            Text("Libraries you are sharing", style = MaterialTheme.typography.titleLarge)
-            Text("With other Cinemas. Each one sees only the libraries you choose.")
-            exports.forEach { row ->
-                Text(row.recipient_name, style = MaterialTheme.typography.titleMedium)
-                val names = libraries.filter { it.id.toString() in row.library_ids }.map { it.name }
-                Text(if (row.grant.state == "active") "Sharing · " + names.joinToString(", ") else row.grant.state)
-                TextButton(onClick = { editingExport = row }) { Text("Libraries") }
-                if (row.grant.state == "active") key(row.grant.id) {
-                    ShareLimitsRow(row.grant.id, row.recipient_name, true, defaults)
-                }
-                TextButton(enabled = !busy, onClick = { confirmation = "Revoke ${row.recipient_name}" to { client -> client.revoke(row.grant.id); client.requireCurrent() } }) { Text("Delete") }
-            }
-            nextExport?.let { cursor -> TextButton(enabled = !busy, onClick = { scope.launch { run { client ->
-                require(cursor !in cursors); val page = client.exports(cursor); client.requireCurrent()
-                if (secrets.snapshot() != null && nextExport == cursor) { cursors += cursor; val known = exports.map { it.grant.id }.toSet(); exports += page.rows.filter { it.grant.id !in known }; nextExport = page.next?.takeUnless { it in cursors } }
-            } } }) { Text("Load more recipients") } }
             Text("This server's endpoints", style = MaterialTheme.typography.titleLarge)
             manifest?.let { Text("Revision ${it.revision}"); SharedSharingEndpointSummary(it.endpoints) } ?: Text("No configured endpoint manifest.")
             TextButton(enabled = !busy, onClick = { editingEndpoints = SharedSharingEndpointTarget.Server }) { Text("Edit this server’s endpoints") }
@@ -225,6 +242,27 @@ internal fun SharedSharingManagementScreen(onBack: () -> Unit) {
     editingEndpoints?.let { target -> SharedSharingEndpointEditor(target, onDone = { editingEndpoints = null }) }
     editingImport?.let { row -> SharedSharingAssignmentEditor(row.`import`, onDone = { editingImport = null }) }
     editingExport?.let { row -> SharedSharingExportEditor(row, libraries, onDone = { editingExport = null }) }
+}
+
+/** Use the same generation-checked admin data as Viewers. The viewer catalogue can be a subset. */
+@Composable
+private fun ImportScopeSummary(row: SharedSharingImportSummary) {
+    val generation = Session.playbackAuthorization().generation
+    val summary = key(row, generation) {
+        produceState<String?>(null) {
+            value = catchingUnlessCancelled {
+                val client = SharedSharingManagementClient.create()
+                val libraries = client.sourceLibraries(row).libraries
+                val viewers = client.assignments(row).assignments.flatMap { it.user_ids }.distinct().size
+                client.requireCurrent()
+                val count = libraries.size
+                val scope = if (count == 1) "1 library" else "$count libraries"
+                val audience = if (viewers == 1) "1 viewer" else "$viewers viewers"
+                listOf(scope, libraries.joinToString(", ") { it.name }, audience).filter(String::isNotEmpty).joinToString(" · ")
+            }.getOrNull()
+        }.value
+    }
+    summary?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
 }
 
 @Composable private fun SharedSharingEndpointSummary(endpoints: List<SharedSharingEndpoint>) {

@@ -10,6 +10,7 @@ import okio.Buffer
 import org.junit.Assert.*
 import org.junit.Test
 import tv.plurx.app.data.*
+import tv.plurx.app.player.qualityFooter
 import tv.plurx.app.player.sharedInfoRows
 import tv.plurx.app.player.sharedQualityRows
 
@@ -22,8 +23,8 @@ internal fun sampleDecision(case: String): SharedDecision {
     val original = Json.parseToJsonElement(text).jsonObject
     return SharedDecision.decode(buildJsonObject {
         original.forEach { (field, value) -> put(field, value) }
-        put("source", buildJsonObject { put("height", 2160); put("bitrate", 78000000L) })
-        put("delivered_dynamic_range", "hdr10")
+        put("source", buildJsonObject { put("height", 2160); put("hdr_format", if (case == "link_bound") "hdr10" else "dolby_vision"); put("bitrate", 78000000L) })
+        put("delivered_dynamic_range", if (case == "original") "dolby_vision" else "hdr10")
         put("ladder", buildJsonArray {
             add(buildJsonObject { put("height", if (case == "limited") 1080 else 2160); put("total_kbps", row.getValue("fit").jsonObject.getValue("delivered_kbps")) })
         })
@@ -66,6 +67,10 @@ class SharedLimitsTest {
         val fixture = limitsFixture()
         val defaults = sharingJson.decodeFromJsonElement<SharedDefaults>(fixture.getValue("defaults"))
         fun row(name: String) = sharingJson.decodeFromJsonElement<ShareLimitsReply>(fixture.getValue("imports").jsonObject.getValue(name))
+        val dana = sharingJson.decodeFromJsonElement<ShareLimitsReply>(fixture.getValue("exports").jsonObject.getValue("dana"))
+        assertEquals(true, defaults.source_default.allow_dolby_vision)
+        assertEquals(false, row("maya").source?.allow_dolby_vision)
+        assertEquals(defaults.source_default, dana.effective)
         val measured = row("maya")
         assertEquals(38000L, measured.link?.down_kbps)
         assertEquals(20000L, measured.combined.max_bitrate_kbps)
@@ -76,6 +81,26 @@ class SharedLimitsTest {
         assertEquals(SharedLimits(), row("tom").source)
         val override = sharingJson.decodeFromJsonElement<ShareLimitsReply>(fixture.getValue("exports").jsonObject.getValue("rob"))
         assertEquals(override.effective, requireNotNull(override.limits).inherit(defaults.source_default))
+    }
+
+    @Test fun olderLimitsAndProcessingOnlyRemainHonest() {
+        val original = sampleDecision("original")
+        fun decision(limits: JsonElement?) = SharedDecision.decode(buildJsonObject {
+            original.wire.forEach { (name, value) -> if (name != "limits") put(name, value) }
+            limits?.let { put("limits", it) }
+        }.toString())
+        val legacy = decision(null)
+        assertTrue(legacy.preview("Rob", true).detail.orEmpty().contains(LegacyLimits))
+        assertEquals(LegacyLimits, sharedInfoRows(null, legacy.linkFit(), "Rob").toMap()["Limited by"])
+        val processing = decision(buildJsonObject {
+            put("effective", buildJsonObject { put("allow_dv_processing", false) })
+            put("bound_by", buildJsonObject { put("allow_dv_processing", "source") })
+            put("reduced", buildJsonArray { add("dv_processing") })
+        })
+        assertTrue(sharedQualityRows(processing, PlaybackQuality.Auto, "Rob") {}.first { it.label == "Original" }.enabled)
+        val refusal = refusalPreview("sharing_limits_not_offered", "Dana's Cinema", SharedLimits(max_height = 1080), 2160)
+        assertEquals("Over Dana's limits", refusal.badge)
+        assertTrue(refusal.detail.orEmpty().contains("allow 4K or conversion"))
     }
 
     @Test fun verdictAndQualityFollowDecision() {
@@ -101,7 +126,11 @@ class SharedLimitsTest {
         val choices = sharedQualityRows(limited, PlaybackQuality.Auto, "Maya") { changes++ }
         val blocked = choices.first { it.label.startsWith("Original") }
         assertFalse(blocked.enabled)
-        assertTrue(blocked.detail.orEmpty().contains("Maya"))
+        assertTrue(blocked.detail.orEmpty().contains("4K Dolby Vision 78 Mb/s"))
+        assertEquals("Maya allows up to 1080p, 20 Mb/s.", limited.qualityFooter("Maya"))
+        assertTrue(choices.first().detail.orEmpty().contains("1080p · 12 Mb/s"))
+        assertFalse(choices.any { it.label.contains("1440p") || it.label.startsWith("4K") })
+        assertTrue(info.getValue("Limited by").contains("This server (none)"))
         blocked.activate()
         assertEquals(0, changes)
         choices.first { it.label.startsWith("1080p") }.activate()

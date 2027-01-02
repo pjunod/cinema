@@ -165,6 +165,7 @@ class EncoreSharedPlayerTest {
         SharedTitles.signOut()
     }
 
+    private var comparison: Appearance? = null
     private fun decision() = JsonObject(Json.parseToJsonElement(f.decision("remux")).jsonObject + mapOf(
         "audio" to buildJsonArray {
             add(buildJsonObject { put("index", 1); put("codec", "eac3"); put("channels", 6); put("language", "en"); put("default", true) })
@@ -177,7 +178,9 @@ class EncoreSharedPlayerTest {
         "source" to buildJsonObject { put("width", 3840); put("height", 2160); put("video_codec", "hevc"); put("hdr", "dolby_vision"); put("duration_ms", LENGTH) },
         "ladder" to buildJsonArray { add(buildJsonObject { put("height", 1080); put("total_kbps", 10_000) }) },
         "delivered_dynamic_range" to Json.parseToJsonElement("\"dolby_vision\""),
-    )).toString()
+    ) + if (comparison == null) emptyMap() else tv.plurx.app.ui.sampleDecision("limited").wire.filterKeys {
+        it in listOf("limits", "fit", "source", "ladder", "delivered_dynamic_range")
+    }).toString()
 
     /** The show and its episode, known as a title page leaves them. */
     private fun meet() {
@@ -198,7 +201,7 @@ class EncoreSharedPlayerTest {
                 okhttp3.Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(200).message("fixture").header("Content-Type", if (picture) "image/png" else "application/json")
                     .body(if (picture) picture().toResponseBody("image/png".toMediaType()) else body.toResponseBody("application/json".toMediaType())).build()
             }.build()
-            SharedLibraryClient.forTest(transport).detail(reference).item.asItem("Juniper")
+            SharedLibraryClient.forTest(transport).detail(reference).item.asItem(if (comparison != null) "Maya's Cinema" else "Juniper")
         }
         read("10", "Harbor Lights", "show", null); read("12", "Season 2", "season", "10"); read("124", "The Crossing", "episode", "12")
     }
@@ -240,7 +243,7 @@ class EncoreSharedPlayerTest {
 
     /** Waiting has let the controls hide themselves; this brings them back. */
     private fun reveal(touch: Boolean = false) {
-        if (rig.shows("From Juniper")) return
+        if (rig.shows(if (comparison != null) "From Maya's Cinema" else "From Juniper")) return
         if (touch) compose.onRoot().performTouchInput { click(center) } else rig.press(Key.DirectionDown)
         rig.settle()
     }
@@ -263,7 +266,17 @@ class EncoreSharedPlayerTest {
             if (view is android.view.ViewGroup) (0 until view.childCount).forEach { film(view.getChildAt(it)) }
         }
         if (still) film(root)
-        val image = Bitmap.createBitmap(root.width, root.height, Bitmap.Config.ARGB_8888).also { root.draw(Canvas(it)) }
+        val image = Bitmap.createBitmap(root.width, root.height, Bitmap.Config.ARGB_8888)
+        compose.runOnIdle {
+            val canvas = Canvas(image)
+            root.draw(canvas)
+            if (name.startsWith("06-")) {
+                val dialog = requireNotNull(org.robolectric.shadows.ShadowDialog.getLatestDialog())
+                require(dialog.isShowing)
+                requireNotNull(dialog.window).decorView.draw(canvas)
+            }
+        }
+        File(dir).mkdirs()
         File(dir, "$name.png").outputStream().use { image.compress(Bitmap.CompressFormat.PNG, 100, it) }
     }
 
@@ -420,6 +433,26 @@ class EncoreSharedPlayerTest {
         compose.onNodeWithTag("player-about-text").assertDoesNotExist()
         assertEquals(emptyList<String>(), exits)
     }
+
+    private fun limitsPanel(mode: Appearance) {
+        comparison = mode
+        open(appearance = mode)
+        rig.focus("Quality")
+        rig.press(Key.DirectionCenter)
+        until("quality summary") { rig.shows("1080p · 12 Mb/s") }
+        assertTrue(rig.shows("Maya's Cinema allows up to 1080p, 20 Mb/s."))
+        repeat(4) { rig.settle() }
+        keep("06-quality-" + mode.name.lowercase(), still = true)
+        rig.pressBack()
+        rig.focus("More")
+        rig.press(Key.DirectionCenter)
+        until("playback info") { rig.shows("Limited by") }
+        repeat(4) { rig.settle() }
+        keep("06-info-" + mode.name.lowercase(), still = true)
+    }
+
+    @Test fun limitsPanelLight() = limitsPanel(Appearance.Light)
+    @Test fun limitsPanelDark() = limitsPanel(Appearance.Dark)
 
     @Test fun theControlsHideThemselvesButNotUnderAPanel() {
         open()

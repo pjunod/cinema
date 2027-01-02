@@ -21,8 +21,6 @@ internal fun LibraryLimitsHeading(row: ShareLimitsReply) {
     val value = row.combined
     val facts = listOfNotNull(
         value.max_height?.let { "Up to " + pixels(it) }, value.max_bitrate_kbps?.let(::rate),
-        "SDR".takeIf { value.allow_hdr == false },
-        "No Dolby Vision".takeIf { value.allow_hdr != false && value.allow_dolby_vision == false },
     )
     if (facts.isNotEmpty()) Text(facts.joinToString(" · ") + " on this share", style = MaterialTheme.typography.labelMedium)
 }

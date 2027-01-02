@@ -3900,8 +3900,10 @@ internal fun PlayerScreen(vm: AppViewModel, plan: tv.plurx.app.data.SharedPlayba
             val decision = controller.owner.currentPlan?.decision ?: plan.decision
             val sharer = plan.subject.context.reference?.let { SharedItems.link(SharedItems.id(it)) }?.serverName ?: "The sharer"
             selection?.let { current ->
-                SharedChoiceMenu("Quality", current.quality.label, tv.plurx.app.data.PlaybackQuality.entries.map { it.label to current.copy(quality = it) }, !starting, { choice -> remoteClient?.physicalInput(); controller.change(choice) },
-                    restriction = { decision.qualityRestriction(it.quality, sharer) })
+                SharedChoiceMenu("Quality", current.quality.label, qualityOptions(decision.presentation.ladder).map {
+                    listOfNotNull(it.quality.label, decision.qualityDetail(it.quality)).joinToString(" · ") to current.copy(quality = it.quality)
+                }, !starting, { choice -> remoteClient?.physicalInput(); controller.change(choice) },
+                    restriction = { decision.qualityRestriction(it.quality, sharer) }, footer = decision.qualityFooter(sharer))
                 val audio = plan.decision.presentation.audio
                 if (audio.size > 1) SharedChoiceMenu("Audio", audio.firstOrNull { it.index.toInt() == current.audio }?.let(::sharedTrackLabel) ?: "Default",
                     audio.filter { it.index in 0..1024 }.map { sharedTrackLabel(it) to current.copy(audio = it.index.toInt()) }, !starting, { choice -> remoteClient?.physicalInput(); controller.change(choice) })
@@ -3961,6 +3963,7 @@ private fun sharedTrackLabel(language: String?, title: String?, codec: String): 
 private fun SharedChoiceMenu(
     label: String, current: String, options: List<Pair<String, tv.plurx.app.data.SharedSelection>>, enabled: Boolean,
     onChoose: (tv.plurx.app.data.SharedSelection) -> Unit,
+    footer: String? = null,
     restriction: (tv.plurx.app.data.SharedSelection) -> String? = { null },
 ) {
     var open by remember { mutableStateOf(false) }
@@ -3974,10 +3977,10 @@ private fun SharedChoiceMenu(
                 androidx.compose.material3.DropdownMenuItem(enabled = reason == null, text = {
                     Column {
                         Text(text)
-                        reason?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
                     }
                 }, onClick = { open = false; onChoose(choice) })
             }
+            footer?.let { Text(it, Modifier.padding(12.dp), style = MaterialTheme.typography.bodySmall) }
         }
     }
 }

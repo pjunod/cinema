@@ -248,15 +248,15 @@ private fun SharedLibraryItems(route: SharedBrowseRoute.Library, onItem: (Shared
         if (target != null) scope.launch { grid.scrollToItem(target) }
     }
     LazyColumn(state = grid, verticalArrangement = Arrangement.spacedBy(14.dp)) {
-        item { Text(route.title, style = MaterialTheme.typography.headlineMedium); Text(route.row.sourceName); limits?.let { LibraryLimitsHeading(it) } }
+        item { Text(route.title, style = MaterialTheme.typography.headlineMedium); LimitPill(route.row.sourceName, tone = LimitTone.Accent); limits?.let { LibraryLimitsHeading(it) } }
         item { OutlinedTextField(value = q, onValueChange = { q = it }, label = { Text("Find a title") }) }
         error?.let { item { Text(it) } }
         items(visibleItems, key = { it.id }) { item -> Button(modifier = Modifier.remoteAction("shared-item:" + item.reference, item.title, enabled = visibleItems.indexOf(item) < 16380) { if (onItem(item.reference)) RemoteOutcome.Applied else RemoteOutcome.Unavailable }, onClick = { onItem(item.reference) }) {
             SharedArtworkImage(item.artworkSubject, modifier = Modifier.size(width = 72.dp, height = 108.dp))
             Column {
                 Text(item.title)
-                Text(route.row.sourceName)
-                deliveredBadge(item.resolution, item.dynamic_range, limits)?.let { LimitPill(it, accent = true) }
+                Text(route.row.sourceName, color = LimitTone.Accent.ink())
+                deliveredBadge(item.resolution, item.dynamic_range, limits)?.let { LimitPill(it) }
             }
         } }
         if (loading) item { CircularProgressIndicator() }

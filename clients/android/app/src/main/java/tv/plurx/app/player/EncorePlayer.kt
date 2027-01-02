@@ -330,6 +330,7 @@ internal fun EncorePlayerPanel(
     subtitles: List<RemoteChoice>,
     quality: List<RemoteChoice>,
     more: List<RemoteChoice>,
+    qualityFooter: String? = null,
     /** The sleep timer and a foldable's settings, under More on a phone or a tablet. */
     extra: (@Composable ColumnScope.() -> Unit)? = null,
     bounds: EncoreTransportBounds? = null,
@@ -345,7 +346,8 @@ internal fun EncorePlayerPanel(
         listOf(
             EncorePanelTab("Audio", audio, note = "This title has one sound track."),
             EncorePanelTab("Subtitles", subtitles),
-            EncorePanelTab("Quality", quality, note = "This title plays as it is."),
+            EncorePanelTab("Quality", quality, note = "This title plays as it is.",
+                content = qualityFooter?.let { message -> { modifier -> Text(message, modifier.padding(12.dp), color = Muted) } }),
             EncorePanelTab("More", more, content = extra?.let { { _ -> Column(Modifier.padding(horizontal = 12.dp)) { it() } } }),
         ),
         onClose,
@@ -892,13 +894,14 @@ internal fun EncoreSharedPlayer(controller: SharedPlayerController, plan: Shared
                     onMade = { ask { controller.chooseSharedCaption(it) } },
                     onOffset = captions::setOffset, onMore = { captions.loadCatalog(more = true) },
                 ),
+                qualityFooter = current.qualityFooter(serverName),
                 quality = sharedQualityRows(current, now.quality, serverName) { ask { controller.change(now.copy(quality = it)) } },
                 more = listOf(action("more:report", "Report a problem") { closePanel(); tv.plurx.app.diagnostics.openDiagnosticReport("playback", null, null) }),
                 extra = {
                     EncoreReadable {
                         Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
                             Text("Playback info", color = OnBg, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-                            SharedPlaybackInfoRows(current.limitDecision(), current.linkFit(), serverName)
+                            SharedPlaybackInfoRows(current.limitDecision(), current.linkFit(), serverName, OnBg, Muted)
                             Text(status ?: if (direct) "Direct Play" else "Nothing reported yet", color = Muted, fontSize = 13.sp, lineHeight = 17.sp)
                         }
                     }

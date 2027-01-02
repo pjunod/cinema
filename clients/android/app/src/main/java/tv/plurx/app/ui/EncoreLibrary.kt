@@ -122,7 +122,7 @@ internal fun EncoreLibraryToolbar(
             Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(title, color = OnBg, fontSize = 24.sp, lineHeight = 28.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false).alignByBaseline())
                 count?.let { Text(it, color = Muted, style = MaterialTheme.typography.bodyMedium, maxLines = 1, modifier = Modifier.alignByBaseline()) }
-                from?.let { EncoreFrom(it, Modifier.alignByBaseline(), ink = Muted) }
+                from?.let { LimitPill(it, tone = LimitTone.Accent) }
             }
         } else {
             EncoreField(query, onQuery, "Find a title", field.weight(1f), height = 34.dp)
@@ -174,7 +174,7 @@ internal fun EncoreTouchLibraryHeader(
                 if (from == null) count?.let { Text(it, color = Muted, fontSize = 13.sp, maxLines = 1) }
                 else Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     count?.let { Text(it, color = Muted, fontSize = 13.sp, maxLines = 1) }
-                    EncoreFrom(from, ink = Muted)
+                    LimitPill(from, tone = LimitTone.Accent)
                 }
             }
             EncorePlainIcon(Icons.Filled.Search, "Find a title", onSearch)

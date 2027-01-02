@@ -360,6 +360,12 @@ internal fun EncoreDetail(
                     }
                     if (notice != null) SharedNoticeLines(notice)
                     else if (canResume) episodeProgress(item)?.let { EncoreProgress(it, encoreRemaining(item), Modifier.padding(vertical = 2.dp)) }
+                    val preview = if (video != null && shared != null) video.sharedFile?.reference?.let {
+                        rememberFilePreview(vm, it, shared.serverName, tracks, video)
+                    } else null
+                    if (video != null && shared != null && video.sharedFile != null) {
+                        PlayPreviewCard(preview, PreviewLayout.Television) { shared.playOriginal(video.id, tracks) }
+                    }
                     Row(
                         Modifier.onFocusChanged { actionsFocused = it.hasFocus }
                             .focusProperties { onEnter = { if (requestedFocusDirection == FocusDirection.Up || requestedFocusDirection == FocusDirection.Down) lastAction?.requestFocus() } }
@@ -378,6 +384,10 @@ internal fun EncoreDetail(
                             primaryFocus, if (notice != null) Icons.Filled.Refresh else if (item.kind == "photo") Icons.Filled.Image else Icons.Filled.PlayArrow, primary = true,
                             busy = onPrimary == null && notice == null || shared?.busy == true, deferred = remoteStart?.let { start -> { start(false) } },
                         ) { if (notice != null) shared.onRetry() else onPrimary?.invoke() }
+                        if (preview?.offerOriginal == true && shared != null && video != null) {
+                            action("play-original", "Play original", remember { FocusRequester() }, Icons.Filled.PlayArrow,
+                                busy = shared.busy) { shared.playOriginal(video.id, tracks) }
+                        }
                         onStartOver?.let { action("start-over", "Start over", remember { FocusRequester() }, Icons.Filled.Refresh, busy = shared?.busy == true, deferred = remoteStart?.let { start -> { start(true) } }, press = it) }
                         // It has no place on a list, so what is left to do with it stands here.
                         if (shared?.canMark == true) (item.watch?.watched == true).let { watched ->
@@ -387,7 +397,6 @@ internal fun EncoreDetail(
                         if (binge?.context?.kind == "episode") BingeSkipButton(vm, binge)
                         action("more", "More", moreFocus, Icons.Filled.MoreHoriz) { panel = DetailPanel.More }
                     }
-                    if (video != null && shared != null) SharedPlayPreview(vm, shared, video, tracks)
                     video?.let { file -> SelectionLine(encoreSelection(file, tracks)) { panel = DetailPanel.Tracks } }
                     item.overview?.takeIf { it.isNotBlank() }?.let {
                         Text(it, color = Muted, style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 19.sp), maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 3.dp).widthIn(max = 620.dp))

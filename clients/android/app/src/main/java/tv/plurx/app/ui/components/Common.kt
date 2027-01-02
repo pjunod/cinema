@@ -227,7 +227,12 @@ internal fun PosterCard(
                 )
             }
             val badge = item.shared?.let { tv.plurx.app.ui.deliveredBadge(item.resolution?.toInt(), it.dynamicRange, shareLimits) }
-            val overlayResolution = badge ?: if (captionBadge) null else resolutionLabel(null, item.resolution)
+            if (badge != null) {
+                Text(badge, color = Color.White, style = MaterialTheme.typography.labelSmall, maxLines = 1,
+                    modifier = Modifier.align(Alignment.BottomStart).padding(6.dp)
+                        .background(Color(0xDC10131C), badgeShape).padding(horizontal = 6.dp, vertical = 3.dp))
+            }
+            val overlayResolution = if (badge != null || captionBadge) null else resolutionLabel(null, item.resolution)
             val watched = item.watch?.watched == true
             if (watched || overlayResolution != null) {
                 val horizontalPadding = if (badges.compact) 3.dp else badges.padding
@@ -262,7 +267,7 @@ internal fun PosterCard(
                     }
                 }
             }
-            if (markShared) item.shared?.let {
+            if (markShared && badge == null) item.shared?.let {
                 EncoreSharedMark(it.serverName, Modifier.align(Alignment.BottomStart).padding(start = 6.dp, bottom = if (landscape) 9.dp else 6.dp), size = if (landscape) 22.dp else 20.dp)
             }
             item.watch?.let { w ->

@@ -114,7 +114,8 @@ class SharedLibraryGridTest {
     @Volatile private var shelved = false
     private var server: HttpServer? = null
     private val imports = "/api/v1/shared/imports/${SharedTitles.library.import_id}"
-    private val row = SharedLibraryRow(SharedTitles.library, "Films", "Juniper", "movie")
+    private var comparison: Appearance? = null
+    private val row get() = SharedLibraryRow(SharedTitles.library, "Films", if (comparison == null) "Juniper" else "Maya's Cinema", "movie")
 
     private fun wire(title: Title, listed: Boolean) = buildJsonObject {
         put("source", "shared"); put("reference", Json.encodeToJsonElement(SharedTitles.reference("${title.id}"))); put("title", title.title); put("sort_title", title.title.lowercase().removePrefix("the ")); put("kind", "movie")
@@ -148,6 +149,8 @@ class SharedLibraryGridTest {
 
     private fun answer(exchange: HttpExchange) {
         val path = exchange.requestURI.path
+        if (path.endsWith("/limits") && comparison != null) return exchange.reply(200,
+            (limitsFixture().getValue("imports") as kotlinx.serialization.json.JsonObject).getValue("maya").toString().toByteArray())
         if (path.startsWith("$imports/art/")) return exchange.reply(200, picture(path.substringAfterLast('/')), "image/png")
         if (path == "/api/v1/shared/libraries") return exchange.reply(200, buildJsonObject {
             put("libraries", buildJsonArray { if (shelved) add(buildJsonObject { scope(); put("library_id", "7"); put("source_name", "Juniper"); put("availability", "unverified") }) })
@@ -217,7 +220,7 @@ class SharedLibraryGridTest {
             val input = LocalInputModeManager.current
             if (!touch) SideEffect { input.requestInputMode(InputMode.Keyboard) }
             rig.nav = rememberNavController()
-            PlurxTheme(ThemeId.Marquee, Appearance.Dark) {
+            PlurxTheme(ThemeId.Marquee, comparison ?: Appearance.Dark) {
                 Surface(color = MaterialTheme.colorScheme.background) {
                     CompositionLocalProvider(LocalViewModelStoreOwner provides process) { MainNav(vm, MutableStateFlow(null), {}, MutableStateFlow(null), {}, controller = rig.nav) }
                 }
@@ -272,6 +275,17 @@ class SharedLibraryGridTest {
         val image = Bitmap.createBitmap(root.width, root.height, Bitmap.Config.ARGB_8888).also { root.draw(Canvas(it)) }
         File(dir, "$name.png").outputStream().use { image.compress(Bitmap.CompressFormat.PNG, 100, it) }
     }
+
+    private fun limitedGrid(mode: Appearance) {
+        comparison = mode
+        library(touch = true)
+        awaits("Up to 1080p · 20 Mb/s on this share")
+        awaits("4K → 1080p")
+        keep("05-" + mode.name.lowercase())
+    }
+
+    @Test @Config(qualifiers = TABLET) fun limitsGridLight() = limitedGrid(Appearance.Light)
+    @Test @Config(qualifiers = TABLET) fun limitsGridDark() = limitedGrid(Appearance.Dark)
 
     // ---- Google TV ----
 

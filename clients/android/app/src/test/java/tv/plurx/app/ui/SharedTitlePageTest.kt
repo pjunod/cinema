@@ -100,6 +100,18 @@ class SharedTitlePageTest {
     )
 
     private val names = listOf("Neap Tide", "The Pilot's Wife", "Night Pilot", "The Crossing", "Low Water", "The Ledger", "Slack Tide", "Breakwater")
+    private var example: String? = null
+    private var previewWire: JsonObject? = null
+    private val checking = java.util.concurrent.CountDownLatch(1)
+    private var appearance = Appearance.Dark
+    private val cinema get() = when (example) {
+        "original" -> "Rob's Cinema"
+        "limited" -> "Maya's Cinema"
+        "link_bound" -> "Tom's Cinema"
+        "not_offered" -> "Dana's Cinema"
+        else -> "Juniper"
+    }
+
     private val titles = listOf(
         Title("1", "movie", "The Long Tide", position = 3_120_000, runtime = 7_440_000, year = 2023, genre = "Thriller",
             overview = "A salvage crew finds a trawler adrift with its nets full and nobody aboard. The log stops in the middle of a sentence, and the radio is still warm."),
@@ -135,7 +147,13 @@ class SharedTitlePageTest {
     private fun fileIds(title: Title) = (1..title.files).map { "${title.id}0$it" }
 
     private fun wire(title: Title) = buildJsonObject {
-        put("source", "shared"); put("reference", Json.encodeToJsonElement(SharedTitles.reference(title.id))); put("title", title.title); put("kind", title.kind)
+        put("source", "shared"); put("reference", Json.encodeToJsonElement(SharedTitles.reference(title.id))); put("title", when (example) {
+            "original" -> "The Long Tide"
+            "limited" -> "Harbor Lights"
+            "link_bound" -> "Northern Line"
+            "not_offered" -> "Glass Orchard"
+            else -> title.title
+        }); put("kind", title.kind)
         put("genres", buildJsonArray { add(title.genre) }); title.year?.let { put("year", it) }; title.overview?.let { put("overview", it) }
         title.parent?.let { put("parent", Json.encodeToJsonElement(SharedTitles.reference(it))) }
         if (title.kind == "episode") { put("episode_number", title.number); put("season_number", title.season) }
@@ -211,7 +229,13 @@ class SharedTitlePageTest {
         refusal?.let { (status, code) -> return exchange.reply(status, """{"code":"$code","message":"No"}""".toByteArray()) }
         val parts = rest.split("/")
         val wanted = parts.getOrNull(1)?.let { id -> titles.firstOrNull { it.id == id } }
+        if (called.startsWith("decision") && example == "not_offered") {
+            checking.await(45, java.util.concurrent.TimeUnit.SECONDS)
+            val refusal = requireNotNull(previewWire)
+            return exchange.reply(409, JsonObject(refusal + ("message" to kotlinx.serialization.json.JsonPrimitive("Over limit"))).toString().toByteArray())
+        }
         val answer = when {
+            example != null && called.startsWith("decision") -> decision(title("2"))
             starts && called.startsWith("decision") -> decision(titles.first { it.id == rest.substringAfter("/f").substringBefore("01-") })
             // Nothing here plays: a start gets as far as being asked for, and fails.
             parts[0] != "items" || wanted == null -> return exchange.reply(503, """{"code":"sharing_source_unavailable","message":"No"}""".toByteArray())
@@ -222,7 +246,15 @@ class SharedTitlePageTest {
             }
             else -> { wanted.watched = "true" in body; wanted.position = 0; buildJsonObject { put("updated", 1); put("watch", watch(wanted)) } }
         }
-        exchange.reply(200, answer.toString().toByteArray())
+        val rendered = if (example != null && called.startsWith("decision")) {
+            val sample = requireNotNull(previewWire)
+            val method = sample.getValue("method")
+            val delivery = (answer.getValue("delivery") as JsonObject) + ("mode" to
+                if (example == "original") kotlinx.serialization.json.JsonPrimitive("direct") else method)
+            JsonObject(answer + sample.filterKeys { it in listOf("source", "fit", "limits", "delivered_dynamic_range", "ladder", "method") } +
+                ("delivery" to JsonObject(delivery)))
+        } else answer
+        exchange.reply(200, rendered.toString().toByteArray())
     }
 
     // ---- the app around it ----
@@ -244,7 +276,7 @@ class SharedTitlePageTest {
             val input = LocalInputModeManager.current
             if (!touch) SideEffect { input.requestInputMode(InputMode.Keyboard) }
             rig.nav = rememberNavController()
-            PlurxTheme(ThemeId.Marquee, Appearance.Dark) {
+            PlurxTheme(ThemeId.Marquee, appearance) {
                 Surface(color = MaterialTheme.colorScheme.background) {
                     CompositionLocalProvider(LocalViewModelStoreOwner provides process) { MainNav(vm, MutableStateFlow(null), {}, MutableStateFlow(null), {}, controller = rig.nav) }
                 }
@@ -259,7 +291,7 @@ class SharedTitlePageTest {
     }
 
     /** A list that shows [id]: its card is known from then on. */
-    private fun card(id: String) = runBlocking { SharedLibraryClient.create().detail(SharedTitles.reference(id)).item.asItem("Juniper") }.also { asked.clear() }
+    private fun card(id: String) = runBlocking { SharedLibraryClient.create().detail(SharedTitles.reference(id)).item.asItem(cinema) }.also { asked.clear() }
 
     private fun libraries() = (1..3L).map { Library(id = it, name = "Films $it", kind = "movie") }
 
@@ -289,6 +321,72 @@ class SharedTitlePageTest {
     }
 
     private val decisions get() = asked.filter { "decision" in it }
+
+    private fun comparison(example: String, touch: Boolean, light: Boolean, number: String, expected: String) {
+        this.example = example
+        previewWire = if (example == "not_offered") {
+            (limitsFixture().getValue("decisions") as JsonObject).getValue(example) as JsonObject
+        } else sampleDecision(example).wire
+        appearance = if (light) Appearance.Light else Appearance.Dark
+        starts = true
+        app(touch)
+        open("2", tab = true)
+        if (example == "not_offered") {
+            try {
+                awaits("Checking how this will play…")
+                keep("04-e-" + if (light) "light" else "dark")
+            } finally {
+                checking.countDown()
+            }
+        }
+        until(expected) { rig.shows(expected) || rig.shows("Couldn't check right now") }
+        assertTrue("$expected; asked $asked; shown ${words()}", rig.shows(expected))
+        assertTrue(sessions.isEmpty())
+        keep("$number-" + if (light) "light" else "dark")
+        if (!touch && example == "link_bound") {
+            assertEquals("Play", rig.focused)
+            rig.press(Key.DirectionRight)
+            assertEquals("Play original", rig.focused)
+            rig.press(Key.DirectionCenter)
+            until("explicit original decision") { decisions.any { "force=original" in it } }
+        }
+    }
+
+    @Test @Config(qualifiers = TABLET) fun limitsOriginalLight() =
+        comparison("original", true, true, "04-a", "Fits your link")
+
+    @Test @Config(qualifiers = TABLET) fun limitsOriginalDark() =
+        comparison("original", true, false, "04-a", "Fits your link")
+
+    @Test @Config(qualifiers = TABLET) fun limitsLimitedLight() =
+        comparison("limited", true, true, "04-b", "Limited by Maya's Cinema")
+
+    @Test @Config(qualifiers = TABLET) fun limitsLimitedDark() =
+        comparison("limited", true, false, "04-b", "Limited by Maya's Cinema")
+
+    @Test @Config(qualifiers = TABLET) fun limitsFittedLight() =
+        comparison("link_bound", true, true, "04-c", "Play the original anyway")
+
+    @Test @Config(qualifiers = TABLET) fun limitsFittedDark() =
+        comparison("link_bound", true, false, "04-c", "Play the original anyway")
+
+    @Test @Config(qualifiers = TABLET) fun limitsRefusedLight() =
+        comparison("not_offered", true, true, "04-d", "Over Dana's limits")
+
+    @Test @Config(qualifiers = TABLET) fun limitsRefusedDark() =
+        comparison("not_offered", true, false, "04-d", "Over Dana's limits")
+
+    @Test @Config(qualifiers = PHONE) fun limitsPhoneLight() =
+        comparison("limited", true, true, "07-phone", "Limited by Maya's Cinema. Needs 12 Mb/s; your link has been 38 Mb/s.")
+
+    @Test @Config(qualifiers = PHONE) fun limitsPhoneDark() =
+        comparison("limited", true, false, "07-phone", "Limited by Maya's Cinema. Needs 12 Mb/s; your link has been 38 Mb/s.")
+
+    @Test @Config(qualifiers = TV) fun limitsTvLight() =
+        comparison("link_bound", false, true, "07-tv", "Play original")
+
+    @Test @Config(qualifiers = TV) fun limitsTvDark() =
+        comparison("link_bound", false, false, "07-tv", "Play original")
 
     // ---- Google TV ----
 

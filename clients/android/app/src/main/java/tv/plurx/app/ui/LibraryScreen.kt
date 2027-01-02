@@ -522,6 +522,9 @@ internal fun LibraryScreen(
             // their own row.
             if (compact) chipRow(Modifier.fillMaxWidth().padding(horizontal = side))
             // The letters of a list that arrives a page at a time would lead nowhere yet.
+            if (touch || LocalEncoreTv.current) limits?.let {
+                Box(Modifier.padding(horizontal = side)) { LibraryLimitsHeading(it) }
+            }
             if (rows && groups.isNotEmpty() && shared == null) {
                 LazyRow(
                     modifier = Modifier.fillMaxWidth().testTag("library-group-index"),
