@@ -1031,6 +1031,8 @@ impl SourcePeerResource {
     /// Keep the client response open across lost upstream connections. Each
     /// reopen goes through the Receiver actor's normal admission and head
     /// checks. Never splice an unverified offset or a different representation.
+    /// Silence exhausts the downstream no-progress budget too. Only a
+    /// reported transport interruption or premature EOF can trigger a reopen.
     pub fn with_resume<F, Fut, E>(mut self, reopen: F) -> Self
     where
         F: FnMut(ResourceRange) -> Fut + Send + 'static,
@@ -1385,14 +1387,9 @@ impl PeerConnection {
             content_range,
         )?;
         let body = if head.playlist {
-            let body =
-                bounded_resource_body((), Body::new(response.into_body()), head.length, deadline);
-            let bytes = axum::body::to_bytes(body, head.length as usize)
-                .await
-                .map_err(|_| PeerError::Unavailable)?;
-            if bytes.len() as u64 != head.length {
-                return Err(PeerError::InvalidResponse);
-            }
+            let bytes =
+                collect_playlist_head(Body::new(response.into_body()), head.length, deadline)
+                    .await?;
             plurx_core::sharing_resources::validate_sharing_playlist(resource, &bytes)
                 .map_err(|_| PeerError::InvalidResponse)?;
             // Close and join the actual upstream socket before returning the
@@ -1414,6 +1411,21 @@ impl PeerConnection {
             subtitle_absent: head.subtitle_absent,
         })
     }
+}
+
+/// A playlist must be validated in full before B can publish a client head.
+/// Keep that admission work inside the original exchange budget. There is
+/// no equivalent collection or total deadline on a streaming response.
+async fn collect_playlist_head(
+    incoming: Body,
+    length: u64,
+    deadline: tokio::time::Instant,
+) -> Result<axum::body::Bytes, PeerError> {
+    let body = bounded_resource_body((), incoming, length, deadline);
+    tokio::time::timeout_at(deadline, axum::body::to_bytes(body, length as usize))
+        .await
+        .map_err(|_| PeerError::Unavailable)?
+        .map_err(|_| PeerError::Unavailable)
 }
 
 fn bounded_resource_body<O: Send + Unpin + 'static>(
@@ -1565,6 +1577,73 @@ mod resource_tests {
             offset += bytes.len() as u64;
         }
         assert_eq!(offset, end);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shared_playlist_progress_cannot_extend_client_head_admission() {
+        let started = tokio::time::Instant::now();
+        let bytes =
+            collect_playlist_head(Body::from("#EXTM3U"), 7, started + Duration::from_secs(30))
+                .await
+                .expect("prompt playlist");
+        assert_eq!(bytes, "#EXTM3U");
+        let paced = futures_util::stream::unfold(0, |index| async move {
+            if index == 3 {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_secs(12)).await;
+            Some((Ok::<_, std::io::Error>("x"), index + 1))
+        });
+        let result = collect_playlist_head(
+            Body::from_stream(paced),
+            3,
+            started + Duration::from_secs(30),
+        )
+        .await;
+        assert!(matches!(result, Err(PeerError::Unavailable)));
+        assert!(started.elapsed() < Duration::from_secs(31));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shared_segment_silence_ends_the_response_without_reopening() {
+        use futures_util::StreamExt;
+        let (_, lineage, _, _) = fixture();
+        let data = futures_util::stream::iter([Ok::<_, std::io::Error>("first")])
+            .chain(futures_util::stream::pending());
+        let started = tokio::time::Instant::now();
+        let resource = SourcePeerResource {
+            body: bounded_resource_body(
+                (),
+                Body::from_stream(data),
+                10,
+                started + Duration::from_secs(30),
+            ),
+            length: 10,
+            content_range: None,
+            lineage,
+            mime: "video/iso.segment",
+            etag: Some("immutable".into()),
+            subtitle_complete: None,
+            subtitle_absent: false,
+        };
+        let mut body = resource
+            .with_resume(
+                |_| -> std::future::Ready<Result<SourcePeerResource, PeerError>> {
+                    panic!("idle expiry must not restart the downstream idle budget")
+                },
+            )
+            .body;
+        assert_eq!(
+            body.frame()
+                .await
+                .expect("first frame")
+                .expect("data")
+                .into_data()
+                .expect("bytes"),
+            "first"
+        );
+        assert!(body.frame().await.expect("idle failure").is_err());
+        assert!(started.elapsed() >= Duration::from_secs(30));
     }
 
     #[tokio::test(start_paused = true)]
