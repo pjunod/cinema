@@ -266,6 +266,62 @@ pub struct PeerArtwork {
     pub mime: &'static str,
     pub poster_revision: Option<String>,
 }
+pub type BodyObserver = Box<dyn FnOnce(BodyReceipt) + Send + Sync>;
+
+/// The C2 meter times data frames handed downstream. While the viewer has
+/// stopped polling, the Source socket can be backpressured. Exclude a paced
+/// transfer altogether: subtracting the gap would over-credit buffered bytes.
+/// The transport still owns framing, progress and cancellation. No read-ahead.
+pub fn observed_relay(
+    incoming: Body,
+    bounds: BodyBounds,
+    mut observer: Option<BodyObserver>,
+) -> Body {
+    use futures_util::{stream::poll_fn, Stream};
+    use std::task::{ready, Poll};
+    use tokio::time::Instant;
+
+    if observer.is_none() {
+        return relay_body(incoming, bounds, |_| {});
+    }
+    // The relay completes the receipt synchronously at EOF. Retain it until
+    // this same poll knows whether the viewer paced the transfer.
+    let (send, mut receive) = tokio::sync::oneshot::channel();
+    let mut stream = relay_body(incoming, bounds, move |receipt| {
+        let _ = send.send(receipt);
+    })
+    .into_data_stream();
+    let mut yielded: Option<Instant> = None;
+    let mut paused = Duration::ZERO;
+    let mut paused_at_last_byte = Duration::ZERO;
+    Body::from_stream(poll_fn(move |cx| {
+        // Take once: the Pending interval after the first poll belongs to
+        // the Source. Empty frames and a delayed EOF are not data.
+        if let Some(at) = yielded.take() {
+            paused += at.elapsed();
+        }
+        let frame = ready!(std::pin::Pin::new(&mut stream).poll_next(cx));
+        match &frame {
+            Some(Ok(bytes)) if !bytes.is_empty() => {
+                yielded = Some(Instant::now());
+                paused_at_last_byte = paused;
+            }
+            None => {
+                if let (Some(observe), Ok(receipt)) = (observer.take(), receive.try_recv()) {
+                    let span = receipt
+                        .last_byte_at
+                        .saturating_duration_since(receipt.first_byte_at);
+                    if paused_at_last_byte <= span / 10 {
+                        observe(receipt);
+                    }
+                }
+            }
+            _ => {}
+        }
+        Poll::Ready(frame)
+    }))
+}
+
 pub struct PeerConnection {
     sender: SendRequest<Body>,
     connection: tokio::task::JoinHandle<()>,
@@ -273,7 +329,7 @@ pub struct PeerConnection {
     verified_endpoint: Option<Endpoint>,
     receiver_presentation_affirmed: bool,
     link_rate: bool,
-    body_observer: Option<Box<dyn FnOnce(BodyReceipt) + Send + Sync>>,
+    body_observer: Option<BodyObserver>,
 }
 
 // The socket future is dropped before its lifetime guard, including task
@@ -1261,6 +1317,61 @@ mod tests {
             server,
         )
     }
+    #[tokio::test(start_paused = true)]
+    async fn sharing_link_viewer_pacing_skips_the_rate_but_does_not_change_delivery() {
+        use tokio::time::{advance, Instant};
+        for (delay, measured) in [(0, true), (500, false)] {
+            let (send, mut receive) = tokio::sync::oneshot::channel();
+            let incoming = Body::from_stream(futures_util::stream::unfold(0, |chunk| async move {
+                if chunk == 3 {
+                    return None;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                Some((
+                    Ok::<_, std::io::Error>(Bytes::from_static(&[7; 131072])),
+                    chunk + 1,
+                ))
+            }));
+            let mut body = observed_relay(
+                incoming,
+                BodyBounds {
+                    head_deadline: Instant::now() + Duration::from_secs(10),
+                    idle: Duration::from_secs(10),
+                },
+                Some(Box::new(move |receipt| {
+                    let _ = send.send(receipt);
+                })),
+            );
+            for chunk in 0..3 {
+                if chunk != 0 {
+                    advance(Duration::from_millis(delay)).await;
+                }
+                let data = body
+                    .frame()
+                    .await
+                    .expect("frame")
+                    .expect("untouched transport")
+                    .into_data()
+                    .expect("data");
+                assert_eq!(data.len(), 131072);
+                assert!(data.iter().all(|byte| *byte == 7));
+            }
+            // A blocked final flush has no bearing on the measured bytes.
+            advance(Duration::from_secs(3)).await;
+            assert!(body.frame().await.is_none());
+            let receipt = receive.try_recv().ok();
+            assert_eq!(receipt.is_some(), measured);
+            if let Some(receipt) = receipt {
+                assert!(receipt.complete);
+                assert_eq!(receipt.bytes, 3 * 131072);
+                assert_eq!(
+                    receipt.last_byte_at - receipt.first_byte_at,
+                    Duration::from_millis(50)
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn sharing_link_peer_sends_only_negotiated_decision_and_start() {
         use crate::sharing::decision_wire::{LinkRate, SourceDecisionRequest};

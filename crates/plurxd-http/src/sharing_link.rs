@@ -11,6 +11,10 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 const WINDOW: usize = 5;
+// Below a few full transport buffers, an init, caption or audio fragment
+// mostly times copying from the kernel. A sub-5ms burst has similar bias.
+const MIN_BYTES: u64 = 256 * 1024;
+const MIN_SPAN: Duration = Duration::from_millis(5);
 const MAX_IMPORTS: usize = 1024;
 const MAX_AGE: Duration = Duration::from_secs(10 * 60);
 
@@ -44,7 +48,7 @@ impl Links {
         let elapsed = receipt
             .last_byte_at
             .saturating_duration_since(receipt.first_byte_at);
-        if !receipt.complete || receipt.bytes == 0 || elapsed.is_zero() {
+        if !receipt.complete || receipt.bytes < MIN_BYTES || elapsed < MIN_SPAN {
             return;
         }
         let kbps = (u128::from(receipt.bytes) * 8_000_000 / elapsed.as_nanos())
@@ -126,7 +130,7 @@ pub(crate) fn start_body(
 mod tests {
     use super::*;
     use axum::body::{to_bytes, Body, Bytes};
-    use plurxd_app::sharing_client::{relay_body, BodyBounds};
+    use plurxd_app::sharing_client::{observed_relay, BodyBounds};
 
     #[test]
     fn sharing_link_start_legacy_bytes_and_negotiated_wrapper() {
@@ -178,13 +182,13 @@ mod tests {
                     frame + 1,
                 ))
             });
-            let body = relay_body(
+            let body = observed_relay(
                 Body::from_stream(stream),
                 BodyBounds {
                     head_deadline: Instant::now() + Duration::from_secs(30),
                     idle: Duration::from_secs(30),
                 },
-                links.observer(import),
+                Some(Box::new(links.observer(import))),
             );
             assert_eq!(to_bytes(body, 1_000_000).await.unwrap().len(), 1_000_000);
             let estimate = links.estimate(import);
@@ -249,7 +253,27 @@ mod tests {
             },
         );
         assert_eq!(links.estimate(import), Estimate::default());
-        for bytes in [1, 1, 1, 1_000_000, 1_000_000, 1_000_000, u64::MAX, 1] {
+        for bytes in [1, 100_000, MIN_BYTES - 1] {
+            links.record(import, BodyReceipt { bytes, ..receipt });
+        }
+        links.record(
+            import,
+            BodyReceipt {
+                first_byte_at: now - Duration::from_millis(1),
+                ..receipt
+            },
+        );
+        assert_eq!(links.estimate(import), Estimate::default());
+        for bytes in [
+            300_000,
+            400_000,
+            600_000,
+            1_000_000,
+            1_000_000,
+            1_000_000,
+            u64::MAX,
+            400_000,
+        ] {
             links.record(import, BodyReceipt { bytes, ..receipt });
         }
         let estimate = links.estimate(import);

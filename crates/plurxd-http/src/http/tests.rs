@@ -15831,7 +15831,7 @@ async fn sharing_http_isolates_peer_routes_and_saves_without_readiness() {
 #[tokio::test]
 async fn sharing_link_three_completed_segments_track_the_shaped_hop() {
     use super::shared_receiver_fixture::shaped_link::{Link, Profile};
-    use plurxd_app::sharing_client::{relay_body, BodyBounds};
+    use plurxd_app::sharing_client::{observed_relay, BodyBounds};
     use tokio::{io::AsyncWriteExt, net::{TcpListener, TcpStream}, time::{Duration, Instant}};
     let source = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let link = Link::between(&source, Profile {
@@ -15847,13 +15847,13 @@ async fn sharing_link_three_completed_segments_track_the_shaped_hop() {
             writer.write_all(&vec![42; 1_000_000]).await.unwrap();
             writer.shutdown().await.unwrap();
         });
-        let body = relay_body(
+        let body = observed_relay(
             Body::from_stream(tokio_util::io::ReaderStream::new(reader)),
             BodyBounds {
                 head_deadline: Instant::now() + Duration::from_secs(15),
                 idle: Duration::from_secs(10),
             },
-            links.observer(import),
+            Some(Box::new(links.observer(import))),
         );
         let bytes = tokio::time::timeout(Duration::from_secs(15), axum::body::to_bytes(body, 1_000_000))
             .await.expect("shaped hop").expect("complete segment");

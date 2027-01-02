@@ -1183,17 +1183,13 @@ impl PeerConnection {
             Body::from(bytes)
         } else {
             let observer = self.body_observer.take();
-            relay_body(
+            observed_relay(
                 bounded_resource_body(self, Body::new(response.into_body()), head.length, deadline),
                 BodyBounds {
                     head_deadline: deadline,
                     idle: direct::DIRECT_BODY_IDLE,
                 },
-                move |receipt| {
-                    if let Some(observe) = observer {
-                        observe(receipt);
-                    }
-                },
+                observer,
             )
         };
         Ok(SourcePeerResource {

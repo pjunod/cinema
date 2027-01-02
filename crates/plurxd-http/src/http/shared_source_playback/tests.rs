@@ -3277,7 +3277,7 @@ async fn sharing_source_direct_status_retries_what_passes_and_retires_over_what_
     fixture.shutdown().await;
 }
 async fn actual_source_range_delivery(mode: SourceFixtureMode) {
-    Box::pin(actual_source_range_delivery_with(mode, false)).await;
+    Box::pin(actual_source_range_delivery_with(mode, false, None)).await;
 }
 /// A measurement the Source records while a shared copy plays (here the
 /// Dolby Vision levels backfill's graft, as a background pass writes it)
@@ -3290,10 +3290,29 @@ async fn sharing_source_http_a_measurement_recorded_mid_session_keeps_the_receiv
     Box::pin(actual_source_range_delivery_with(
         SourceFixtureMode::RangeCopy,
         true,
+        None,
     ))
     .await;
 }
-async fn actual_source_range_delivery_with(mode: SourceFixtureMode, graft_mid_session: bool) {
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_link_start_accepts_status_playlist_and_end_without_the_estimate() {
+    Box::pin(actual_source_range_delivery_with(
+        SourceFixtureMode::RangeCopy,
+        false,
+        Some(crate::sharing::decision_wire::LinkRate {
+            down_kbps: 50_000,
+            age_ms: 120,
+        }),
+    ))
+    .await;
+}
+
+async fn actual_source_range_delivery_with(
+    mode: SourceFixtureMode,
+    graft_mid_session: bool,
+    link: Option<crate::sharing::decision_wire::LinkRate>,
+) {
     let fixture = real_source_start_fixture_with(mode, None).await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -3313,14 +3332,20 @@ async fn actual_source_range_delivery_with(mode: SourceFixtureMode, graft_mid_se
         fixture.reference.item_id.as_str(),
         fixture.reference.file_id.as_str()
     );
-    let response = actual_resource_request(
-        address,
-        true,
-        &sessions,
-        fixture.headers.clone(),
-        fixture.request.clone(),
+    // Only Start sees the estimate. All subsequent operations below use
+    // the original recipe the Receiver keeps, even when the link changes.
+    let mut headers = fixture.headers.clone();
+    if link.is_some() {
+        headers.insert("x-plurx-receiver-link", "v1".parse().unwrap());
+    }
+    let start = crate::sharing_link::start_body(
+        std::str::from_utf8(&fixture.request).expect("Start JSON"),
+        link.is_some(),
+        link,
     )
-    .await;
+    .expect("Receiver Start");
+    let response =
+        actual_resource_request(address, true, &sessions, headers, start.as_bytes().to_vec()).await;
     let status = response.status();
     let bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
         .await

@@ -5548,7 +5548,7 @@ including errors, carries `Cache-Control: no-store`.
 | GET | `/api/v1/sharing/imports/{import}/libraries` | Read fresh Source library scope using the current administrator login and import authority, independently of viewer assignments. |
 | PUT | `/api/v1/sharing/imports/{id}/endpoints` | Update recipient-side numeric hints, retaining approved pins unless an owner explicitly confirms replacements. |
 | GET | `/api/v1/sharing/imports/{id}/connection` | Diagnose this serving node's pinned connection to the import's approved source endpoints; read-only, sends no credential. |
-| GET | `/api/v1/sharing/imports/{id}/link` | Admin only. This node’s median completed Source body rate for the import, in decimal `down_kbps`, with `age_ms` and `samples`. The last five transfers within ten minutes count. Without a usable sample both rate and age are null and the count is zero. |
+| GET | `/api/v1/sharing/imports/{id}/link` | Admin only. This node’s median completed Source body rate for the import, in decimal `down_kbps`, with `age_ms` and `samples`. The last five completed transfers within ten minutes count if each spans at least 5 ms and 256 KiB, with at most 10% of the measured interval spent waiting for downstream reads. Without a usable sample both rate and age are null and the count is zero. |
 | DELETE | `/api/v1/sharing/imports/{id}` | Delete the import (or dismiss its ended notice): hidden from every list, viewer assignments cleared, lifecycle advanced. The Source is told through `POST /sharing/v1/grant/end`, retried until delivered. |
 | ANY | `/sharing` | Refuse peer traffic on the ordinary listener with `404 sharing_not_found`. |
 | ANY | `/sharing/{*path}` | Refuse every peer path on the ordinary listener with the same typed 404. |

@@ -131,7 +131,7 @@ impl PeerConnection {
             Body::empty()
         } else {
             let observer = self.body_observer.take();
-            relay_body(
+            observed_relay(
                 bounded_direct_body(
                     self,
                     Body::new(response.into_body()),
@@ -142,11 +142,7 @@ impl PeerConnection {
                     head_deadline,
                     idle: DIRECT_BODY_IDLE,
                 },
-                move |receipt| {
-                    if let Some(observe) = observer {
-                        observe(receipt);
-                    }
-                },
+                observer,
             )
         };
         Ok(SourcePeerDirect { head, body })
