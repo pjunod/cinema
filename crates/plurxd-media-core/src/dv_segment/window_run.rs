@@ -32,6 +32,7 @@ type Bounds = ((i64, u32), (i64, u32));
 
 /// What the recipe supplies to start a run beyond its first window's request.
 pub(crate) struct RunLaunch {
+    pub(crate) owners: RunOwners,
     /// The windows after the request's, each starting where the previous ends.
     pub(crate) later: Vec<SegmentWindow>,
     /// The graph family reservation the run's helper keeps admitted.
@@ -203,6 +204,7 @@ pub(crate) struct RunHelper {
     /// Pre-started encoders that may still read the source and are not yet a
     /// window's registered encoder ([`LiveReader`]).
     prestarts: Arc<watch::Sender<usize>>,
+    owners: RunOwners,
 }
 
 impl RunHelper {
@@ -229,6 +231,7 @@ pub(crate) fn spawn_helper(
     stage_stop: CancellationToken,
     input: Arc<SourceInputLease>,
     directories: Vec<Arc<tempfile::TempDir>>,
+    owners: RunOwners,
 ) -> RunHelper {
     let (exit_sender, exit) = watch::channel(None);
     let (settled_sender, settled) = watch::channel(false);
@@ -236,6 +239,7 @@ pub(crate) fn spawn_helper(
     let prestarts = Arc::new(watch::channel(0_usize).0);
     let mut live = prestarts.subscribe();
     let stopper_cancel = cancel.clone();
+    let helper_owner = owners.start();
     tokio::spawn(async move {
         let stopper = async move {
             stopper_cancel.cancelled().await;
@@ -266,8 +270,11 @@ pub(crate) fn spawn_helper(
             }
         });
         let _ = exit_sender.send_replace(Some(result));
-        let _ = input.close_and_wait().await;
+        let closed = input.close_and_wait().await;
         drop(directories);
+        if closed.is_ok() {
+            helper_owner.finished();
+        }
         let _ = settled_sender.send_replace(true);
     });
     RunHelper {
@@ -275,6 +282,7 @@ pub(crate) fn spawn_helper(
         settled,
         idle,
         prestarts,
+        owners,
     }
 }
 
@@ -448,10 +456,11 @@ impl Drop for LiveReader {
 async fn kill_and_reap(
     mut child: tokio::process::Child,
     child_job: crate::process_control::ChildJob,
-) {
+) -> std::io::Result<()> {
     let _ = child.start_kill();
-    let _ = child.wait().await;
+    let reaped = child.wait().await;
     drop(child_job);
+    reaped.map(|_| ())
 }
 
 /// A window encoder's stdout and stderr, each read to its bound plus one
@@ -557,6 +566,7 @@ fn spawn_prestart(
     directory: Arc<tempfile::TempDir>,
     held: Arc<std::fs::File>,
     reader: LiveReader,
+    owner: RunOwner,
 ) -> SpawnedPreStart {
     let (spawned_sender, spawned) = watch::channel(None);
     let (take, mut taken) =
@@ -601,6 +611,7 @@ fn spawn_prestart(
             Err(cause) => {
                 let _ = spawned_sender.send_replace(Some(Err(cause)));
                 drop((reader, claim, source_input, directory, held));
+                owner.finished();
                 let _ = settled_sender.send_replace(true);
                 return;
             }
@@ -660,17 +671,22 @@ fn spawn_prestart(
                         let Handover {
                             child, child_job, ..
                         } = returned;
-                        kill_and_reap(child, child_job).await;
+                        if kill_and_reap(child, child_job).await.is_err() {
+                            return;
+                        }
                         drop(reader);
                     }
                 }
             }
             None => {
-                kill_and_reap(child, child_job).await;
+                if kill_and_reap(child, child_job).await.is_err() {
+                    return;
+                }
                 drop((claim, source_input, directory, held));
                 drop(reader);
             }
         }
+        owner.finished();
         let _ = settled_sender.send_replace(true);
     });
     (spawned, take, settled)
@@ -691,6 +707,34 @@ impl RunSettlement {
         }
         let mut helper = self.helper;
         let _ = helper.wait_for(|settled| *settled).await;
+    }
+}
+
+/// Count the actual helper and pre-start tasks across *all* runs of this
+/// recipe, including ones already removed from the slot. A dropped waiter,
+/// lost task or failed source close must never count as proof of retirement.
+#[derive(Clone, Default)]
+pub(crate) struct RunOwners(watch::Sender<usize>);
+
+struct RunOwner(watch::Sender<usize>);
+
+impl RunOwners {
+    fn start(&self) -> RunOwner {
+        self.0.send_modify(|count| *count += 1);
+        RunOwner(self.0.clone())
+    }
+
+    async fn wait(&self) {
+        let mut live = self.0.subscribe();
+        live.wait_for(|count| *count == 0)
+            .await
+            .expect("recipe owns sender");
+    }
+}
+
+impl RunOwner {
+    fn finished(self) {
+        self.0.send_modify(|count| *count -= 1);
     }
 }
 
@@ -721,6 +765,7 @@ pub(crate) struct WindowRun {
 /// remembered, and that window's run is killed instead of stored.
 #[derive(Default)]
 pub(crate) struct WindowRunSlot {
+    pub(crate) owners: RunOwners,
     run: tokio::sync::Mutex<Option<(u64, WindowRun)>>,
     ends: std::sync::atomic::AtomicU64,
     /// Runs [`Self::end`] dropped without waiting. Taking or claiming waits
@@ -730,6 +775,14 @@ pub(crate) struct WindowRunSlot {
 }
 
 impl WindowRunSlot {
+    /// After the exact VOD driver has joined, no new window can start.
+    /// Also take a resting run if a concurrent end missed the slot lock.
+    pub(crate) async fn retire(&self) {
+        self.end();
+        drop(self.run.lock().await.take());
+        self.owners.wait().await;
+    }
+
     /// End the run now if it is resting, and in any case before it can be
     /// continued or stored again.
     pub(crate) fn end(&self) {
@@ -956,6 +1009,7 @@ impl WindowRun {
             directory,
             held,
             LiveReader::new(&self.helper.prestarts),
+            self.helper.owners.start(),
         );
         self.prestart = Some(PreStart {
             at,
@@ -1225,7 +1279,9 @@ impl WindowRun {
             .await;
         };
         if let Err(cause) = check_source(&request.source) {
-            kill_and_reap(child, child_job).await;
+            kill_and_reap(child, child_job)
+                .await
+                .map_err(|error| error.to_string())?;
             return Err(cause);
         }
         // The encoder started before this window was asked for.
@@ -1587,6 +1643,7 @@ mod tests {
             settled: settled_receiver,
             idle,
             prestarts: Arc::new(watch::channel(0_usize).0),
+            owners: RunOwners::default(),
         };
         let (input, source) =
             crate::source_input::SourceInput::qualification_fixture(b"source").await;
@@ -1609,6 +1666,7 @@ mod tests {
         writers.settled();
         let run = WindowRun::new(
             RunLaunch {
+                owners: RunOwners::default(),
                 later: Vec::new(),
                 reservation: family.clone(),
                 deadline: Instant::now() + Duration::from_secs(60),
@@ -1806,6 +1864,46 @@ mod tests {
             drain_bounded_output(tokio::io::empty(), tokio::io::repeat(1)).await,
             Err("DV encoder diagnostic bound exceeded".to_owned())
         );
+    }
+
+    /// The slot can be empty before either the pre-start or the helper settles.
+    #[tokio::test]
+    async fn processed_retirement_waits_for_every_run_even_after_the_slot_is_empty() {
+        let slot = WindowRunSlot::default();
+        let mut f = fixture().await;
+        let mut run = f.run.take().expect("run");
+        run.helper.owners = slot.owners.clone();
+        let helper = slot.owners.start();
+        let claim = f.family.clone().try_claim_worker().expect("claim");
+        run.start_prestart(prestart_request(f.cache.path(), 1), claim);
+        let writer = helper_writer(&f);
+        assert!(run.prestart.as_mut().expect("pre-start").spawned().await);
+        *slot.run.lock().await = Some((slot.ends(), run));
+        slot.end();
+        assert!(slot.run.lock().await.is_none());
+        let retirement = slot.retire();
+        tokio::pin!(retirement);
+        assert!(futures_util::poll!(&mut retirement).is_pending());
+        tokio::time::timeout(Duration::from_secs(5), slot.settle_pending())
+            .await
+            .expect("the detached pre-start reaped with its writer open");
+        assert!(futures_util::poll!(&mut retirement).is_pending());
+        helper.finished();
+        tokio::time::timeout(Duration::from_secs(5), retirement)
+            .await
+            .expect("both the detached encoder and source reader settled");
+        assert!(f.family.clone().try_claim_worker().is_some());
+        drop(writer);
+        f.finish().await;
+    }
+
+    #[tokio::test]
+    async fn lost_run_owner_is_not_a_retirement_receipt() {
+        let slot = WindowRunSlot::default();
+        drop(slot.owners.start());
+        let retirement = slot.retire();
+        tokio::pin!(retirement);
+        assert!(futures_util::poll!(&mut retirement).is_pending());
     }
 
     /// A failed window, Stop or refused episode ends the run synchronously.

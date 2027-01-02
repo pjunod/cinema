@@ -108,20 +108,8 @@ impl RuntimeRecipe {
         original_settlement: Option<(&std::sync::atomic::AtomicBool, &mut bool)>,
         next_encoder: Option<(u32, Vec<String>)>,
     ) -> Result<WindowOutcome<PrivateWindow>, String> {
-        // An original preparation proves its native settlement window by
-        // window, and a run would outlive that proof (as it would a
-        // background caller's claim), so it always renders singly.
-        if original_settlement.is_some() {
-            self.window_run.end();
-            return run_private_window(
-                request,
-                registration_hook,
-                Launch::Single,
-                original_settlement,
-            )
-            .await
-            .map(|(outcome, _)| outcome);
-        }
+        // Adopted roots settle each encoder here and the shared reader and
+        // helper at driver retirement. They can use the same bounded runs.
         let window = request.window.ok_or("processed window has no bounds")?;
         let key = crate::dv_segment::request_key(&request)?;
         let frames = request.request.shape.max_frames;
@@ -171,7 +159,7 @@ impl RuntimeRecipe {
                     request,
                     registration_hook,
                     Launch::Continue(&mut run),
-                    None,
+                    original_settlement,
                 )
                 .await
                 .map(|(outcome, _)| outcome);
@@ -202,6 +190,7 @@ impl RuntimeRecipe {
                 let backstop = tokio::time::Instant::now()
                     + self.preparation_budget.saturating_mul(2 * windows + 2);
                 Launch::Start(crate::dv_segment::RunLaunch {
+                    owners: self.window_run.owners.clone(),
                     later,
                     reservation,
                     // A backstop only: each window is bounded by its own
@@ -216,7 +205,8 @@ impl RuntimeRecipe {
             _ => Launch::Single,
         };
         let (outcome, run) =
-            match run_private_window(request, registration_hook, launch, None).await {
+            match run_private_window(request, registration_hook, launch, original_settlement).await
+            {
                 Ok((outcome, run)) => (Ok(outcome), run),
                 Err(cause) => (Err(cause), None),
             };
