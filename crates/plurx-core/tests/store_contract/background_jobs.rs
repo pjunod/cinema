@@ -12240,8 +12240,9 @@ async fn upgrading_ends_a_build_whose_request_was_already_answered() {
     rusqlite::Connection::open(&path)
         .expect("connection")
         .execute_batch(
-            // The lost Dolby Vision conversions are v182, above the trigger.
-            "DROP TRIGGER dv_lost_conversions_library_delete;
+            // Drop v183's lookup and v182's conversion ledger above the trigger.
+            "DROP INDEX copy_index_v3_by_file;
+             DROP TRIGGER dv_lost_conversions_library_delete;
              DROP TRIGGER dv_lost_conversions_item_delete;
              DROP TRIGGER dv_lost_conversions_file_delete;
              DROP TABLE dv_lost_conversions;

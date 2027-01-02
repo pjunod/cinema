@@ -2214,6 +2214,13 @@ fn rewind_reader_turns_to_v178(conn: &rusqlite::Connection) {
 /// Step v175 (terminal history sweep version 3) back to the version-2
 /// trigger and marker. Requests and the cursor stay.
 fn rewind_history_sweep_v3_to_v174(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+        .expect("copy index file lookup version");
+    if version == 183 {
+        conn.execute_batch("DROP INDEX copy_index_v3_by_file; PRAGMA user_version=182;")
+            .expect("rewind the file lookup");
+    }
     rewind_empty_dv_lost_conversions_to_v181(conn);
     rewind_queue_upkeep_to_v179(conn);
     rewind_reader_turns_to_v178(conn);
@@ -2419,7 +2426,8 @@ pub(super) fn rewind_empty_native_identity_to_v161(conn: &rusqlite::Connection) 
 /// Restore the published v136 views and managed marker without discarding
 /// queued work or reservations.
 fn rewind_file_root_scope_to_v136(conn: &rusqlite::Connection) {
-    // Rewind appended extensions in reverse order: the lost Dolby Vision
+    // Rewind appended extensions in reverse order: the copy lookup (v183),
+    // the lost Dolby Vision
     // conversions (v182), the answered request trigger (v181), queue upkeep
     // (v180), reader turns (v179), speech engine receipts (v178), device
     // sign-ins and their nearby opt-ins

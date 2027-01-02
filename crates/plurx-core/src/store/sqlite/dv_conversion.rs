@@ -2026,6 +2026,8 @@ mod tests {
             // v182 adds the empty table of lost conversions and its triggers.
             // The shared history sweep v3 rewind drops them first of all.
             "CREATE TABLE dv_lost_conversions",
+            // v183. The shared rewind removes the file lookup before its heads.
+            "CREATE INDEX copy_index_v3_by_file",
         ];
 
         assert!(

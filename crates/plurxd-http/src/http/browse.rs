@@ -144,8 +144,8 @@ pub(crate) struct VodIndexCoverage {
 /// `probes` and `observations` are per file, in `files` order: the stored
 /// probe JSON and this node's bounded availability observation. The source
 /// object comes from that observation — never a second stat, which a hung
-/// mount would turn into a stalled page — and the artifact state from one
-/// batched read per chunk, not two reads per identity, through the catalogue
+/// mount would turn into a stalled page — and the shared indexes from one
+/// batched read per format per chunk, through the catalogue
 /// reader so a follower answers it from its own replica. Also returns the
 /// local projection rows, which item detail feeds to its read metrics.
 pub(crate) async fn vod_index_coverage(

@@ -692,13 +692,18 @@ pub(crate) fn full_copy_object_version(version: &str) -> String {
     format!("{FULL_COPY_PREFIX}{version}")
 }
 
-pub async fn inspect_copy_source(file: &MediaFile) -> Result<String, String> {
-    let version = inspect_source(file).await?;
-    Ok(if is_hevc(file) {
-        format!("{FULL_COPY_PREFIX}{version}")
+/// The cluster receipt for this observed object. HEVC requires the full-file
+/// version; other codecs also accept sampled v2 receipts.
+pub fn copy_object_version(file: &MediaFile, version: String) -> String {
+    if is_hevc(file) {
+        full_copy_object_version(&version)
     } else {
         version
-    })
+    }
+}
+
+pub async fn inspect_copy_source(file: &MediaFile) -> Result<String, String> {
+    Ok(copy_object_version(file, inspect_source(file).await?))
 }
 
 pub fn copy_attestation_read_bytes(file: &MediaFile) -> u64 {
@@ -870,11 +875,7 @@ pub fn copy_object_version_from_stat(
         return None;
     }
     let version = stat_object_version(stat.object.as_ref()?);
-    Some(if is_hevc(file) {
-        format!("{FULL_COPY_PREFIX}{version}")
-    } else {
-        version
-    })
+    Some(copy_object_version(file, version))
 }
 
 pub use plurxd_media::subtitle_source_storage::source_stamp;

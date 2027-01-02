@@ -725,13 +725,9 @@ impl VodServe {
         ))
     }
 
-    /// Item detail's cluster-artifact fallback, batched. Each lookup names a
-    /// file, a copy pipeline and the source object version taken from a stat
-    /// the caller already made; the answer is [`Self::cluster_index_available`]'s
-    /// for each, in order, from one Store read per
-    /// [`plurx_core::store::FRAGMENT_INDEX_STATUS_CHUNK`] lookups and no
-    /// filesystem access at all. The read goes through `catalogue`, so it is
-    /// answered locally within the bounded-replica lag budget (K-04).
+    /// Cluster artifacts and shared copy heads for the caller's observed
+    /// objects. Each index format gets one metadata query per chunk through
+    /// the bounded catalogue reader. Never re-stat an item-detail source.
     pub(crate) async fn cluster_index_availability(
         &self,
         catalogue: &plurx_core::store::CatalogueReader,
@@ -771,6 +767,25 @@ impl VodServe {
                 return Err("cluster index availability batch lost input order".to_owned());
             }
             present.extend(answers);
+        }
+        // Only probe pipelines absent from the older index. A miss in
+        // one part must not turn the whole title into shared-index work.
+        let missing: Vec<_> = lookups
+            .iter()
+            .zip(&present)
+            .filter_map(|(lookup, ready)| (!ready).then_some(lookup.clone()))
+            .collect();
+        if !missing.is_empty() {
+            match crate::copy_index_v3::listed_batch(catalogue, node_id, &missing).await {
+                Ok(shared) => {
+                    for (slot, listed) in present.iter_mut().filter(|ready| !**ready).zip(shared) {
+                        *slot = listed;
+                    }
+                }
+                Err(error) => {
+                    tracing::debug!(target: "plurxd::vodserve", %error, "shared copy coverage is unavailable")
+                }
+            }
         }
         Ok(present)
     }

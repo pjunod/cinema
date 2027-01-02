@@ -873,6 +873,44 @@ async fn holder_race_selects_verified_bytes_after_a_fast_corrupt_answer() {
 /// Placement asks every node whether it could plan from an index. The answer
 /// must agree with what a start there would find, and must leave no trace.
 #[tokio::test]
+async fn coverage_needs_a_holder_and_the_exact_observed_object_for_the_owners_head() {
+    let fixture = fixture().await;
+    let digest = hex64('7');
+    let (artifact, _) = variant(
+        &fixture.namespace,
+        fixture.file.id,
+        &sealed_index(&digest, true),
+        &digest,
+    );
+    fixture.publish(NODE, &fixture.object_version, &artifact);
+    let catalogue = plurx_core::store::CatalogueReader::authority(std::sync::Arc::new(
+        SqliteStore::open(&fixture.db).expect("catalogue"),
+    ));
+    let probes = [
+        (&fixture.file, fixture.video, fixture.object_version.clone()),
+        (&fixture.file, fixture.video, "replaced-object".to_owned()),
+    ];
+    // No full receipt. The owner only needs its own exact object witness.
+    assert_eq!(
+        listed_batch(&catalogue, NODE, &probes).await.expect("own"),
+        [true, false]
+    );
+    rusqlite::Connection::open(&fixture.db)
+        .expect("fixture")
+        .execute(
+            "DELETE FROM copy_index_v3_locations WHERE node_id=?1",
+            [NODE],
+        )
+        .expect("remove the only holder");
+    assert_eq!(
+        listed_batch(&catalogue, NODE, &probes)
+            .await
+            .expect("orphan"),
+        [false, false]
+    );
+}
+
+#[tokio::test]
 async fn listed_agrees_with_resolution_and_needs_this_nodes_own_receipt() {
     let fixture = fixture().await;
     let source_sha256 = hex64('a');
@@ -883,7 +921,7 @@ async fn listed_agrees_with_resolution_and_needs_this_nodes_own_receipt() {
         &source_sha256,
     );
     let listed = || async {
-        listed(
+        let answer = listed(
             &fixture.store,
             NODE,
             &fixture.namespace,
@@ -892,7 +930,25 @@ async fn listed_agrees_with_resolution_and_needs_this_nodes_own_receipt() {
             fixture.video,
         )
         .await
-        .expect("metadata answer")
+        .expect("metadata answer");
+        let catalogue = plurx_core::store::CatalogueReader::authority(std::sync::Arc::new(
+            SqliteStore::open(&fixture.db).expect("catalogue"),
+        ));
+        let version = &fixture.object_version;
+        let full = crate::fragment_index_cluster::full_copy_object_version(version);
+        let probes = [
+            (&fixture.file, fixture.video, "old-object".to_owned()),
+            (&fixture.file, fixture.video, full),
+            (&fixture.file, fixture.video, version.to_owned()),
+        ];
+        assert_eq!(
+            listed_batch(&catalogue, NODE, &probes)
+                .await
+                .expect("coverage"),
+            vec![false, answer, answer],
+            "the badge and placement must agree for each observed object"
+        );
+        answer
     };
     assert!(!listed().await, "nothing is published");
 
