@@ -39,6 +39,7 @@ class SharedLimitsScreenshotTest {
     private fun id(name: String) = "11111111-1111-4111-8111-11111111111" + names.indexOf(name)
     @Volatile private var savedDefaults: String? = null
     @Volatile private var remoteShare: String? = null
+    @Volatile private var heldSnapshot = false
     private val started = java.util.concurrent.CountDownLatch(1)
     private val finishRead = java.util.concurrent.CountDownLatch(1)
     private var workers: java.util.concurrent.ExecutorService? = null
@@ -48,6 +49,7 @@ class SharedLimitsScreenshotTest {
         val key = names.firstOrNull { path.endsWith("/${id(it)}/limits") }
         val code = "0123456789abcdef"
         return when {
+            key == "dana" && heldSnapshot -> """{"limits":null,"effective":{"max_height":720},"generation":1}"""
             key == "rob" && remoteShare != null -> requireNotNull(remoteShare)
             key != null -> data.getValue(if ("exports" in path) "exports" else "imports").jsonObject.getValue(key).toString()
             path.endsWith("/sharing/limits") -> savedDefaults ?: data.getValue("defaults").toString()
@@ -106,10 +108,10 @@ class SharedLimitsScreenshotTest {
         compose.onAllNodesWithText("Requested 480p").assertCountEquals(6)
     }
 
-    private fun management(holdDana: Boolean = false) {
+    private fun management(holdDana: Boolean = false, holdDefaults: Boolean = false) {
         val calls = java.util.concurrent.CopyOnWriteArrayList<String>()
         val http = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
-        if (holdDana) {
+        if (holdDana || holdDefaults) {
             workers = java.util.concurrent.Executors.newFixedThreadPool(3)
             http.executor = workers
         }
@@ -119,6 +121,17 @@ class SharedLimitsScreenshotTest {
                 rejectNextRead = false
                 exchange.sendResponseHeaders(503, -1)
                 exchange.close()
+                return@createContext
+            }
+            if (holdDefaults && exchange.requestMethod == "GET" && exchange.requestURI.path.endsWith("/sharing/limits") &&
+                started.count > 0L) {
+                val snapshot = endpoint(exchange.requestURI.path)
+                started.countDown()
+                check(finishRead.await(30, java.util.concurrent.TimeUnit.SECONDS))
+                val bytes = snapshot.toByteArray()
+                exchange.responseHeaders.add("Content-Type", "application/json")
+                exchange.sendResponseHeaders(200, bytes.size.toLong())
+                exchange.responseBody.use { it.write(bytes) }
                 return@createContext
             }
             if (holdDana && exchange.requestMethod == "GET" && exchange.requestURI.path.endsWith("/${id("dana")}/limits")) {
@@ -183,6 +196,29 @@ class SharedLimitsScreenshotTest {
                 File(folder, "$name-${theme.name.lowercase()}.png").outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
             }
         }
+    }
+
+    @Test @Config(qualifiers = "sw800dp-w1280dp-h1400dp-port-mdpi")
+    fun lateInitialDefaultsCannotReplaceTheCurrentShareResponse() {
+        heldSnapshot = true
+        management(holdDefaults = true)
+        assertTrue(started.await(5, java.util.concurrent.TimeUnit.SECONDS))
+        // The initial GET has already read 1080p. A second admin set 720p before
+        // this share was read. Hold the old snapshot until the share is visible.
+        compose.onNodeWithText("Up to 720p").assertExists()
+        savedDefaults = buildJsonObject {
+            put("source_default", buildJsonObject { put("max_height", 720) })
+            put("receiver_default", buildJsonObject { put("max_bitrate_kbps", 40000) })
+        }.toString()
+        finishRead.countDown()
+        rig.await("1080p  ▾")
+        compose.onNodeWithText("Up to 720p").assertExists()
+        compose.onAllNodesWithText("Limits")[3].performScrollTo().performClick()
+        rig.await("Limits for Dana's Cinema")
+        compose.onNode(hasClickAction() and hasText("Set for this share")).performScrollTo().performClick()
+        rig.await("Use my default (720p)")
+        compose.onNodeWithText("Up to 720p").assertExists()
+        assertTrue(changes.isEmpty())
     }
 
     @Test @Config(qualifiers = "sw800dp-w1280dp-h1400dp-port-mdpi")

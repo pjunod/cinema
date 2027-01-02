@@ -191,7 +191,7 @@ internal fun DefaultLimitFields(value: SharedDefaults, entry: FocusRequester, ch
     Text("Applies to everyone on this server. Each person can still pick a lower Quality on their own device. The other Cinema's limits apply as well; the stricter one wins.")
 }
 
-/** A revision identifies the saved defaults against which the share read was started. */
+/** Initial defaults populate the editor. Only later changes can supersede a share reply. */
 internal class PlaybackPolicyState {
     var saved by mutableStateOf<SharedDefaults?>(null)
         private set
@@ -203,9 +203,10 @@ internal class PlaybackPolicyState {
         private set
 
     fun accept(value: SharedDefaults, replaceDraft: Boolean) {
-        // A failed reconciliation invalidates saved. Recovery must also refresh the
-        // summaries which still carry the values from before that failure.
-        if (saved != value) revision++
+        // The first defaults GET and share GETs run independently. There is no ordering
+        // between those snapshots. Recovery after a failed check is a new publication.
+        val firstLoad = saved == null && !conflict
+        if (!firstLoad && saved != value) revision++
         if (replaceDraft || draft == saved) {
             draft = value
             conflict = false
@@ -373,8 +374,17 @@ internal fun ShareLimitsRow(
         }
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             before()
-            if (current != null && !editing) TvTextButton(modifier = Modifier.focusRequester(trigger), onClick = { editing = true },
-                enabled = !busy && !stale) { Text("Limits") }
+            if (current != null && !editing) TvTextButton(
+                modifier = Modifier.focusRequester(trigger), enabled = !busy && !stale,
+                onClick = {
+                    editing = true
+                    // A concurrent administrator can change the inherited fields between
+                    // the two initial reads. Check only a conflicting inherited label.
+                    if (policies.revision == 0L && current.withDefaults(defaults, source).effective != current.effective) {
+                        scope.launch { policies.reconcile(client) }
+                    }
+                },
+            ) { Text("Limits") }
             after()
         }
         if (editing && current != null) {

@@ -150,6 +150,7 @@ internal fun PosterCard(
     /** The whole companion-remote id, for a card that has one of its own wherever it stands. */
     remoteName: String? = null,
     shareLimits: tv.plurx.app.ui.CatalogueLimits? = null,
+    captionColor: Color = Muted,
     onClick: () -> Unit,
 ) {
     var focused by remember { mutableStateOf(false) }
@@ -294,7 +295,7 @@ internal fun PosterCard(
         )
         if (captions != null) {
             captions.forEach { caption ->
-                Text(caption, style = MaterialTheme.typography.labelMedium, color = Muted, maxLines = captionLines, overflow = TextOverflow.Ellipsis)
+                Text(caption, style = MaterialTheme.typography.labelMedium, color = captionColor, maxLines = captionLines, overflow = TextOverflow.Ellipsis)
             }
             return@Column
         }

@@ -598,6 +598,7 @@ internal fun LibraryScreen(
                         PosterCard(
                             item, shareLimits = limits, modifier = itemFocus.card(item.id, index), width = posterWidth,
                             captions = shared?.let { listOf(it.serverName) },
+                            captionColor = if (shared != null) LimitTone.Accent.ink() else Muted,
                             remoteId = remoteCard(item).substringAfter(':'),
                         ) { onOpenItem(item.id) }
                     }
