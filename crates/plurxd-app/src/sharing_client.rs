@@ -1,10 +1,11 @@
-//! Direct pinned HTTP/1 peer connection. No redirects, proxy, DNS, or generic URLs.
+//! Direct pinned HTTP peer connection. No redirects, proxy, DNS, or generic URLs.
 use axum::{
     body::Body,
     http::{header, HeaderValue, Method, Request, StatusCode},
 };
 use http_body_util::BodyExt;
-use hyper::client::conn::http1::SendRequest;
+#[path = "source_channel.rs"]
+mod source_channel;
 use hyper_util::rt::TokioIo;
 use plurx_core::{
     secrets::Secret,
@@ -16,6 +17,11 @@ use plurx_core::{
     sharing_tls::{dial_numeric_peer, PinnedEgress},
 };
 use serde::{de::DeserializeOwned, Deserialize};
+pub use source_channel::{
+    ChannelRequest, ChannelResource, SourceChannel, SourceChannels, PERSISTENT_CHANNEL_FEATURE,
+    REQUEST_BUDGET_FEATURE, REQUEST_BUDGET_HEADER,
+};
+use source_channel::{Driver, PeerSender, Wire};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use uuid::Uuid;
 
@@ -27,7 +33,7 @@ pub use body_relay::{owned_body, relay_body, BodyBounds, BodyReceipt};
 mod playback;
 pub use playback::{
     CleanupPeerConnection, ResourceContentRange, ResourceRange, SharedVodStatus, SourceEndReceipt,
-    SourcePeerDirect, SourcePeerLineage, SourcePeerResource, SourcePeerSession,
+    SourcePeerDirect, SourcePeerLineage, SourcePeerResource, SourcePeerSession, SourceResourceHead,
     SourceStatusReceipt,
 };
 
@@ -191,6 +197,9 @@ pub const SOURCE_FEATURES: &[&str] = &[
     START_BUDGET_FEATURE,
     GRANT_END_FEATURE,
     CATALOGUE_BROWSE_FEATURE,
+    // T3: negotiated Source transport and deadline.
+    PERSISTENT_CHANNEL_FEATURE,
+    REQUEST_BUDGET_FEATURE,
 ];
 
 /// A retryable shared Start answer as B gives it to its viewer: the codes and
@@ -249,7 +258,7 @@ impl StartRetry {
         }
     }
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Identity {
     #[serde(deserialize_with = "canonical_uuid")]
     pub server_id: Uuid,
@@ -275,55 +284,14 @@ pub struct PeerArtwork {
     pub poster_revision: Option<String>,
 }
 pub struct PeerConnection {
-    sender: SendRequest<Body>,
-    connection: tokio::task::JoinHandle<()>,
+    sender: PeerSender,
+    connection: Arc<Driver>,
+    _request_guard: Option<Arc<dyn Send + Sync>>,
     host: String,
     verified_endpoint: Option<Endpoint>,
     receiver_presentation_affirmed: bool,
 }
 
-// The socket future is dropped before its lifetime guard, including task
-// cancellation and unwinding. A JoinHandle abort request is not the receipt.
-type PeerDriverFuture =
-    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), hyper::Error>> + Send>>;
-struct GuardedPeerDriver {
-    connection: Option<PeerDriverFuture>,
-    lifetime: Option<Arc<dyn Send + Sync>>,
-}
-impl std::future::Future for GuardedPeerDriver {
-    type Output = ();
-    fn poll(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<()> {
-        match self
-            .connection
-            .as_mut()
-            .expect("owned peer connection")
-            .as_mut()
-            .poll(cx)
-        {
-            std::task::Poll::Pending => std::task::Poll::Pending,
-            std::task::Poll::Ready(_) => {
-                drop(self.connection.take());
-                drop(self.lifetime.take());
-                std::task::Poll::Ready(())
-            }
-        }
-    }
-}
-impl Drop for GuardedPeerDriver {
-    fn drop(&mut self) {
-        drop(self.connection.take());
-        drop(self.lifetime.take());
-    }
-}
-
-impl Drop for PeerConnection {
-    fn drop(&mut self) {
-        self.connection.abort();
-    }
-}
 /// Supplies the current egress for a new pinned dial.
 pub trait PeerEgress: Send + Sync {
     fn peer_egress(&self) -> PinnedEgress;
@@ -474,7 +442,8 @@ impl PeerConnection {
             while let Some(result) = attempts.next().await {
                 if let Ok((stream, host, endpoint)) = result {
                     drop(attempts);
-                    let mut peer = Self::from_stream_with_lifetime(stream, host, lifetime).await?;
+                    let h2 = stream.get_ref().1.alpn_protocol() == Some(b"h2");
+                    let mut peer = Self::handshake(stream, host, lifetime, h2).await?;
                     peer.verified_endpoint = Some(endpoint);
                     return Ok(peer);
                 }
@@ -506,6 +475,7 @@ impl PeerConnection {
     ) -> Result<Self, PeerError> {
         Self::from_stream_with_lifetime(stream, host, None).await
     }
+    #[cfg(any(test, feature = "test-support"))]
     async fn from_stream_with_lifetime<
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     >(
@@ -513,15 +483,39 @@ impl PeerConnection {
         host: String,
         lifetime: Option<Arc<dyn Send + Sync>>,
     ) -> Result<Self, PeerError> {
-        let (sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
-            .await
-            .map_err(|_| PeerError::Unavailable)?;
+        Self::handshake(stream, host, lifetime, false).await
+    }
+
+    async fn handshake<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static>(
+        stream: S,
+        host: String,
+        lifetime: Option<Arc<dyn Send + Sync>>,
+        h2: bool,
+    ) -> Result<Self, PeerError> {
+        let (io, guards) = Wire::wrap(stream, lifetime);
+        let io = TokioIo::new(io);
+        let (sender, task) = if h2 {
+            let (tx, driver) =
+                hyper::client::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+                    .timer(hyper_util::rt::TokioTimer::new())
+                    .adaptive_window(true)
+                    .keep_alive_interval(Duration::from_secs(5))
+                    .keep_alive_timeout(Duration::from_secs(5))
+                    .keep_alive_while_idle(true)
+                    .handshake(io)
+                    .await
+                    .map_err(|_| PeerError::Unavailable)?;
+            (PeerSender::h2(tx), tokio::spawn(driver))
+        } else {
+            let (tx, driver) = hyper::client::conn::http1::handshake(io)
+                .await
+                .map_err(|_| PeerError::Unavailable)?;
+            (PeerSender::h1(tx), tokio::spawn(driver))
+        };
         Ok(Self {
             sender,
-            connection: tokio::spawn(GuardedPeerDriver {
-                connection: Some(Box::pin(connection)),
-                lifetime,
-            }),
+            connection: Arc::new(Driver::new(task, guards)),
+            _request_guard: None,
             host,
             verified_endpoint: None,
             receiver_presentation_affirmed: false,

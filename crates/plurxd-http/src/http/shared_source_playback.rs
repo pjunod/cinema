@@ -48,6 +48,18 @@ pub(crate) struct SourceStartRegistry {
     entries: std::sync::Mutex<Vec<std::sync::Arc<SourceStartEntry>>>,
     settled: std::sync::Mutex<std::collections::VecDeque<std::sync::Arc<SourceStartEntry>>>,
     #[cfg(test)]
+    member_auth_pause: crate::seam_hooks::PauseSlot,
+    #[cfg(test)]
+    member_range_pause: crate::seam_hooks::PauseSlot,
+    #[cfg(test)]
+    next_status_budget_ms: std::sync::atomic::AtomicU32,
+    #[cfg(test)]
+    verified_status_retries: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    signed_custody_retries: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    member_handler_calls: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
     discovery_pause: crate::seam_hooks::PauseSlot,
     #[cfg(test)]
     preparation_finished_pause: crate::seam_hooks::PauseSlot,
@@ -1190,7 +1202,7 @@ async fn vod_status(
     connection: Option<axum::Extension<crate::SharingConnectionCancellation>>,
     body: axum::body::Body,
 ) -> Result<axum::response::Response, ApiError> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(9);
+    let deadline = headers.deadline(super::shared_request_budget::CONTROL);
     let bytes = axum::body::to_bytes(body, 128 * 1024)
         .await
         .map_err(|_| invalid())?;
@@ -1231,7 +1243,7 @@ async fn control(
     connection: Option<axum::Extension<crate::SharingConnectionCancellation>>,
     body: axum::body::Body,
 ) -> Result<axum::response::Response, ApiError> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    let deadline = headers.deadline(super::shared_request_budget::COMMAND);
     let bytes = axum::body::to_bytes(body, 128 * 1024)
         .await
         .map_err(|_| invalid())?;
@@ -1292,7 +1304,7 @@ async fn status(
     body: axum::body::Body,
 ) -> Result<axum::response::Response, ApiError> {
     use axum::response::IntoResponse;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(9);
+    let deadline = headers.deadline(super::shared_request_budget::CONTROL);
     let bytes = axum::body::to_bytes(body, 128 * 1024)
         .await
         .map_err(|_| { tracing::warn!(target: "plurx::sharing", stage = "source_status.body", error_class = "invalid", "Source status refused"); invalid() })?;
@@ -2103,7 +2115,7 @@ async fn resources(
     body: axum::body::Body,
 ) -> Result<axum::response::Response, ApiError> {
     use plurx_core::sharing_resources::{validate_sharing_playlist, SharingHlsResourceKind};
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
+    let deadline = headers.deadline(super::shared_request_budget::DIRECT);
     let bytes = axum::body::to_bytes(body, 128 * 1024)
         .await
         .map_err(|_| invalid())?;

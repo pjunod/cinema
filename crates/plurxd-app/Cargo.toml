@@ -21,7 +21,7 @@ test-support = ["plurxd-base/test-support", "plurxd-media-core/test-support"]
 axum.workspace = true
 futures-util.workspace = true
 http-body-util.workspace = true
-hyper = { version = "1", features = ["client", "http1"] }
+hyper = { version = "1", features = ["client", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 async-trait.workspace = true
 plurx-worker-control = { path = "../plurx-worker-control" }

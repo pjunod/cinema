@@ -143,11 +143,45 @@ pub fn pinned_client(pin: &str) -> Result<ClientConfig, StoreError> {
         .with_no_client_auth())
 }
 
+// Keep the verifier and TLS resumption state scoped to the exact pin.
+// Bound retention across import churn, including unsuccessful dials.
+fn peer_config(pin: &str) -> Result<Arc<ClientConfig>, DialFailure> {
+    use std::sync::Mutex;
+    static CONFIGS: Mutex<Vec<(String, Arc<ClientConfig>)>> = Mutex::new(Vec::new());
+    let mut configs = CONFIGS.lock().expect("peer TLS cache");
+    if let Some((_, config)) = configs.iter().find(|(key, _)| key == pin) {
+        return Ok(config.clone());
+    }
+    let mut config = pinned_client(pin).map_err(|_| DialFailure::InvalidTarget)?;
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let config = Arc::new(config);
+    if configs.len() == 64 {
+        configs.remove(0);
+    }
+    configs.push((pin.to_owned(), config.clone()));
+    Ok(config)
+}
+
+#[test]
+fn channel_config_reuses_only_the_exact_pin() {
+    let a = peer_config(&"a".repeat(64)).expect("valid pin");
+    assert!(Arc::ptr_eq(
+        &a,
+        &peer_config(&"a".repeat(64)).expect("same pin")
+    ));
+    assert!(!Arc::ptr_eq(
+        &a,
+        &peer_config(&"b".repeat(64)).expect("second pin")
+    ));
+    assert!(peer_config("invalid").is_err());
+    assert_eq!(a.alpn_protocols[0], b"h2");
+}
 pub use crate::sharing_dial::{NodeSocket, PeerStream};
 
 /// Operator-provisioned egress for one qualified network namespace. Interface
 /// binding is used on Linux hosts; native non-Linux hosts bind their discovered
 /// Tailnet address. A container dials through its own Tailscale node.
+#[derive(Clone, PartialEq, Eq)]
 pub enum PinnedEgress {
     Interface(String),
     LocalAddress(std::net::IpAddr),
@@ -229,7 +263,7 @@ pub async fn dial_numeric_peer_classified(
     if !crate::sharing::is_tailnet_address(address.ip()) || address.port() == 0 {
         return Err(DialFailure::InvalidTarget);
     }
-    let config = pinned_client(pin).map_err(|_| DialFailure::InvalidTarget)?;
+    let config = peer_config(pin)?;
     let name = ServerName::try_from(ts_fqdn.to_owned()).map_err(|_| DialFailure::InvalidTarget)?;
     tokio::time::timeout(Duration::from_secs(5), async {
         let stream = connect_tcp(address, egress)
@@ -238,7 +272,7 @@ pub async fn dial_numeric_peer_classified(
         stream
             .set_nodelay()
             .map_err(|_| DialFailure::ConnectFailed)?;
-        tokio_rustls::TlsConnector::from(Arc::new(config))
+        tokio_rustls::TlsConnector::from(config)
             .connect(name, stream)
             .await
             .map_err(|error| DialFailure::from_handshake(&error))
@@ -547,7 +581,7 @@ impl NodeTls {
             UnixTime::since_unix_epoch(Duration::from_secs(now as u64)),
         )
         .map_err(|_| unavailable())?;
-        let config = ServerConfig::builder_with_provider(provider)
+        let mut config = ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .map_err(|_| unavailable())?
             .with_no_client_auth()
@@ -556,6 +590,7 @@ impl NodeTls {
                 PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
             )
             .map_err(|_| unavailable())?;
+        config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         Ok(Self {
             spki_sha256: fingerprint(&der)?,
             certificate: der,
@@ -1023,17 +1058,18 @@ mod tests {
         let tcp = tokio::net::TcpStream::connect(address)
             .await
             .expect("active synthetic peer");
-        let connector =
-            tokio_rustls::TlsConnector::from(Arc::new(pinned_client(&pin).expect("pin")));
+        let connector = tokio_rustls::TlsConnector::from(peer_config(&pin).expect("pin"));
         let peer = connector.connect(
             ServerName::try_from("source.example.ts.net").expect("name"),
             tcp,
         );
-        let _verified = tokio::time::timeout(Duration::from_secs(2), peer)
+        let verified = tokio::time::timeout(Duration::from_secs(2), peer)
             .await
             .expect("silent peer cannot occupy the accept loop")
             .expect("pinned handshake");
-        let _accepted = server.await.expect("listener task");
+        let accepted = server.await.expect("listener task");
+        assert_eq!(verified.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
+        assert_eq!(accepted.0.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
         drop(silent);
     }
     #[test]

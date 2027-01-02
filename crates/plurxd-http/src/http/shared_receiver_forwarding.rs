@@ -13,8 +13,8 @@ pub(super) const REGISTER_PATH: &str = "/internal/cluster/sharing/receiver/regis
 pub(super) const ACK_PATH: &str = "/internal/cluster/sharing/receiver/ack";
 const MAX_REQUEST: usize = 128 * 1024;
 const MAX_REPLY: usize = 64 * 1024;
-const MEDIA_BUDGET: Duration = Duration::from_secs(25);
-const CONTROL_BUDGET: Duration = Duration::from_secs(9);
+const MEDIA_BUDGET: Duration = budget::DIRECT;
+pub(super) const CONTROL_BUDGET: Duration = budget::CONTROL;
 
 /// Custody is a control operation even when its caller is opening media.
 /// Cap the inherited budget without resetting a shorter parent deadline.
@@ -512,6 +512,7 @@ pub(super) async fn relay_public(
     } else {
         return unavailable().into_response();
     };
+    let parent = request.extensions().get::<Budget>().map(|clock| clock.0);
     let method = request.method().clone();
     let query = request.uri().query().map(str::to_owned);
     let connection = request
@@ -550,7 +551,7 @@ pub(super) async fn relay_public(
         }
         _ => return StatusCode::METHOD_NOT_ALLOWED.into_response(),
     };
-    match relay_operation(state, route, operation, connection).await {
+    match relay_operation(state, route, operation, connection, parent).await {
         Ok(response) => response,
         Err(error) => error.into_response(),
     }
@@ -567,6 +568,7 @@ pub(super) async fn relay_operation(
     route: plurx_core::domain::MediaSessionRoute,
     operation: ReceiverForwardOperation,
     connection: Option<crate::SharingConnectionCancellation>,
+    parent: Option<Instant>,
 ) -> Result<axum::response::Response, super::super::error::ApiError> {
     if !operation.valid() || route.owner_node_id == state.node_id {
         return Err(unavailable());
@@ -575,7 +577,8 @@ pub(super) async fn relay_operation(
     let owner = route.owner_node_id.clone();
     let mut dispatched = false;
     let result =
-        relay_operation_to_owner(state, route, operation, connection, &mut dispatched).await;
+        relay_operation_to_owner(state, route, operation, connection, &mut dispatched, parent)
+            .await;
     if counted {
         use crate::cluster_features::{record_peer, Feature, Reason};
         match (&result, dispatched) {
@@ -603,9 +606,13 @@ async fn relay_operation_to_owner(
     operation: ReceiverForwardOperation,
     connection: Option<crate::SharingConnectionCancellation>,
     dispatched: &mut bool,
+    parent: Option<Instant>,
 ) -> Result<axum::response::Response, super::super::error::ApiError> {
     let began = Instant::now();
     let mut deadline = began + operation.budget();
+    if let Some(parent) = parent {
+        deadline = deadline.min(parent);
+    }
     let state = Arc::new(state);
     let (authority, ingress, guard): (_, _, Option<Arc<dyn Send + Sync>>) =
         if matches!(operation, ReceiverForwardOperation::End) {
@@ -722,6 +729,7 @@ pub(super) async fn receive_media(
     axum::extract::State(state): axum::extract::State<AppState>,
     connection: Option<axum::Extension<crate::SharingConnectionCancellation>>,
     headers: HeaderMap,
+    hop: budget::MemberHop,
     body: axum::body::Bytes,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
@@ -729,6 +737,7 @@ pub(super) async fn receive_media(
         state,
         connection.map(|connection| connection.0),
         headers,
+        hop,
         body,
         FORWARD_PATH,
     )
@@ -742,6 +751,7 @@ pub(super) async fn receive_control(
     axum::extract::State(state): axum::extract::State<AppState>,
     connection: Option<axum::Extension<crate::SharingConnectionCancellation>>,
     headers: HeaderMap,
+    hop: budget::MemberHop,
     body: axum::body::Bytes,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
@@ -749,6 +759,7 @@ pub(super) async fn receive_control(
         state,
         connection.map(|connection| connection.0),
         headers,
+        hop,
         body,
         CONTROL_PATH,
     )
@@ -762,10 +773,10 @@ async fn receive_operation(
     state: AppState,
     connection: Option<crate::SharingConnectionCancellation>,
     headers: HeaderMap,
+    hop: budget::MemberHop,
     body: axum::body::Bytes,
     path: &'static str,
 ) -> Result<axum::response::Response, super::super::error::ApiError> {
-    let began = Instant::now();
     if body.len() > MAX_REQUEST {
         return Err(unavailable());
     }
@@ -777,7 +788,7 @@ async fn receive_operation(
         return Err(unavailable());
     }
     let deadline = received_deadline(wire.remaining_ms, wire.operation.budget())?
-        .min(began + Duration::from_millis(u64::from(wire.remaining_ms - 100)));
+        .min(hop.deadline(wire.remaining_ms));
     let auth = authenticate(&state, &headers, path, &body, deadline).await?;
     if wire
         .ingress
@@ -838,6 +849,7 @@ async fn receive_operation(
                     viewer_id,
                     connection,
                     Some(&context),
+                    deadline,
                 )
                 .await
             }

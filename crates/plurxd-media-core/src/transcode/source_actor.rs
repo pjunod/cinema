@@ -642,6 +642,57 @@ mod live_refusal_tests {
     use super::*;
     use SourceWorkerError as E;
 
+    #[test]
+    fn channel_stall_requires_full_nonoverlapping_demand_without_progress() {
+        use std::time::Duration;
+        let base = Instant::now();
+        let mut window = None;
+        let mut observe = |mark: u32, start, end| {
+            StallWindow::observe(
+                &mut window,
+                mark,
+                base + Duration::from_millis(start),
+                base + Duration::from_millis(end),
+            )
+        };
+        assert!(!observe(0, 0, 100), "one short budget");
+        assert!(!observe(0, 0, 100), "two timers for one request");
+        assert!(!observe(0, 100, 8100));
+        assert!(!observe(0, 4000, 12000), "overlap");
+        assert!(!observe(0, 13000, 21000));
+        assert!(!observe(1, 22000, 30000), "new output resets observation");
+        assert!(!observe(1, 31000, 39000));
+        assert!(!observe(1, 43000, 51000), "idle gap resets observation");
+        assert!(!observe(1, 52000, 60000));
+        assert!(!observe(1, 61000, 69000));
+        assert!(observe(1, 70000, 71000), "25 seconds actually waited");
+        assert!(observe(2, 72000, 97000), "one full window");
+    }
+
+    #[tokio::test]
+    async fn channel_resource_timeout_preserves_inner_deadline_but_drop_cancels() {
+        let expired = ResourceWait::new(Instant::now());
+        assert!(expired.answer(std::future::pending::<()>()).await.is_err());
+        assert!(
+            !expired.cancelled.is_cancelled(),
+            "the inner Slow path can reanchor"
+        );
+        let ready = ResourceWait::new(Instant::now() + std::time::Duration::from_secs(5));
+        ready
+            .answer(std::future::ready(()))
+            .await
+            .expect("inner completes first");
+        assert!(!ready.cancelled.is_cancelled());
+        let abandoned = ResourceWait::new(Instant::now() + std::time::Duration::from_secs(5));
+        let mut caller = Box::pin(abandoned.answer(std::future::pending::<()>()));
+        assert!(futures_util::poll!(&mut caller).is_pending());
+        drop(caller);
+        assert!(
+            abandoned.cancelled.is_cancelled(),
+            "do not reanchor a cancelled seek"
+        );
+    }
+
     /// A copy refused because its output outgrew the mux's pairing hold is
     /// its own failure, not a start that was merely unavailable.
     #[test]
@@ -848,6 +899,104 @@ type SourceViewerInner =
     >;
 #[cfg(not(target_os = "linux"))]
 type SourceViewerInner = SourceViewerPayload;
+
+/// The original Source media allowance is the observation period for a
+/// stuck producer. A viewer can shorten its answer clock, never this period.
+pub const SOURCE_RESOURCE_WINDOW: std::time::Duration = std::time::Duration::from_secs(25);
+
+struct StallWindow<M> {
+    mark: M,
+    through: Instant,
+    observed: std::time::Duration,
+}
+
+impl<M: Eq> StallWindow<M> {
+    /// Count only time actually waited. A retry has one second of backoff,
+    /// plus one second for transit. Overlapping requests (including the
+    /// two timers of one request) cannot claim the same time twice.
+    fn observe(slot: &mut Option<Self>, mark: M, began: Instant, end: Instant) -> bool {
+        if let Some(previous) = slot.as_mut().filter(|prior| {
+            prior.mark == mark
+                && began.saturating_duration_since(prior.through)
+                    <= std::time::Duration::from_secs(2)
+        }) {
+            previous.observed += end.saturating_duration_since(began.max(previous.through));
+            previous.through = previous.through.max(end);
+            previous.observed >= SOURCE_RESOURCE_WINDOW
+        } else {
+            let observed = end.saturating_duration_since(began);
+            *slot = Some(Self {
+                mark,
+                through: end,
+                observed,
+            });
+            observed >= SOURCE_RESOURCE_WINDOW
+        }
+    }
+}
+
+struct ResourceWait {
+    deadline: Instant,
+    first_wait: std::sync::OnceLock<(Instant, crate::copyrange::ProductionMark)>,
+    pending: std::sync::atomic::AtomicBool,
+    cancelled: tokio_util::sync::CancellationToken,
+}
+
+struct PendingSegment<'a>(&'a ResourceWait);
+impl Drop for PendingSegment<'_> {
+    fn drop(&mut self) {
+        self.0
+            .pending
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+impl ResourceWait {
+    fn new(deadline: Instant) -> Self {
+        Self {
+            deadline,
+            first_wait: Default::default(),
+            pending: Default::default(),
+            cancelled: tokio_util::sync::CancellationToken::new(),
+        }
+    }
+
+    async fn answer<F: std::future::Future>(
+        &self,
+        job: F,
+    ) -> Result<F::Output, tokio::time::error::Elapsed> {
+        // Only a dropped caller cancels the publication wait. If our timer
+        // wins, the owned wait has the same deadline and must still process
+        // Slow to reanchor a deliberately held producer.
+        let cancel = self.cancelled.clone().drop_guard();
+        let result = tokio::time::timeout_at(self.deadline.into(), job).await;
+        cancel.disarm();
+        result
+    }
+
+    // A slow authority read, file open or split projection says nothing
+    // about production. Only an actual wait on publication is evidence.
+    fn unpublished(&self, backing: &SourceGrowingBacking) -> PendingSegment<'_> {
+        self.first_wait
+            .get_or_init(|| (Instant::now(), backing.production.mark()));
+        self.pending
+            .store(true, std::sync::atomic::Ordering::Release);
+        PendingSegment(self)
+    }
+    fn stall_proven(&self, backing: &SourceGrowingBacking) -> bool {
+        if !self.pending.load(std::sync::atomic::Ordering::Acquire) {
+            return false;
+        }
+        let Some(&(began, mark)) = self.first_wait.get() else {
+            return false;
+        };
+        let mut slot = backing.stall_window.lock().expect("Source stall window");
+        if !backing.production.stalled_since(mark) {
+            *slot = None;
+            return false;
+        }
+        StallWindow::observe(&mut slot, mark, began, self.deadline.min(Instant::now()))
+    }
+}
 
 struct SourceViewerPayload {
     control_target_duration_ms: i64,
@@ -1751,6 +1900,11 @@ impl SourceViewerActor {
             result
         })
     }
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn waiting_for_segment_for_test(&self) {
+        let backing = self.growing_backing().expect("growing Source");
+        backing.waiting_for_segment.notified().await;
+    }
     /// Every refusal states whether it passes ([`LiveRefusal`]); the
     /// receiver retires a live session only over one that does not.
     pub async fn open_resource(
@@ -1763,13 +1917,10 @@ impl SourceViewerActor {
         // production advanced. Any other resource waits on no production,
         // and its deadline says nothing about the producer.
         let segment = resource.kind().media_object();
-        let growing = match self.growing_backing().filter(|_| segment) {
-            Some(backing) => {
-                let waited = backing.production.mark();
-                Some((backing, waited))
-            }
-            None => None,
-        };
+        let growing = self.growing_backing().filter(|_| segment);
+        let wait = Arc::new(ResourceWait::new(deadline));
+        // Real opens and reads keep their counted guards in the owned job.
+        let owned_wait = Arc::clone(&wait);
         // A frozen VOD's segment wait has no progress signal here; its
         // deadline ends the request as it always has.
         let frozen = self.growing_backing().is_none();
@@ -1781,16 +1932,17 @@ impl SourceViewerActor {
         let actor = self.clone();
         let resource = resource.clone();
         let job = tokio::spawn(Box::pin(async move {
-            actor.open_resource_owned(&resource, deadline).await
+            actor
+                .open_resource_owned(&resource, deadline, &owned_wait)
+                .await
         }));
-        match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), job).await {
+        match wait.answer(job).await {
             Ok(joined) => {
                 joined.map_err(|_| LiveRefusal::terminal(SourceWorkerError::Unresolved))?
             }
             Err(_) if growing.is_some() => {
-                let (backing, waited) = growing.expect("growing wait");
-                // Lock-free: the timed-out read may still hold the range.
-                Err(self.deadline_refusal(backing.production.stalled_since(waited)))
+                // No range lock: the timed-out read may still hold it.
+                Err(self.deadline_refusal(wait.stall_proven(&growing.expect("growing wait"))))
             }
             Err(_) if vod_segment && !split_object => {
                 Err(LiveRefusal::terminal(SourceWorkerError::Deadline))
@@ -1802,6 +1954,7 @@ impl SourceViewerActor {
         &self,
         resource: &SharingHlsResource,
         deadline: Instant,
+        wait: &ResourceWait,
     ) -> Result<SourceOpenedResource, LiveRefusal> {
         let unsupported = LiveRefusal::terminal(SourceWorkerError::Unsupported);
         let ended = LiveRefusal::terminal(SourceWorkerError::Unavailable);
@@ -1814,7 +1967,7 @@ impl SourceViewerActor {
         }
         if let Some(backing) = self.growing_backing() {
             return self
-                .open_growing_resource_owned(backing, resource, deadline)
+                .open_growing_resource_owned(backing, resource, deadline, wait)
                 .await;
         }
         let native = self

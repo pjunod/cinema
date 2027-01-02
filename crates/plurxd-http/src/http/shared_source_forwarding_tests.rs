@@ -476,6 +476,169 @@ async fn ingress_sees_owner_capability(
     .await
     .expect("the ingress replica applied the owner's capability row");
 }
+/// A new viewer connection needs a fresh exact Register. A timeout at
+/// either member must leave the same driver usable for a subsequent read.
+async fn member_budget_retries(
+    ingress_address: std::net::SocketAddr,
+    ingress: &crate::state::AppState,
+    worker: &RealSourceStartFixture,
+    entry: &SourceStartEntry,
+    operation: &str,
+    recipe: &Value,
+) {
+    use std::sync::atomic::Ordering;
+    let (mut sender, _driver) = viewer_connection(ingress_address).await;
+    let make_request = |ms: u32| {
+        let mut request = axum::http::Request::builder()
+            .method("POST")
+            .uri(format!("{operation}/resources"))
+            .body(axum::body::Body::from(
+                serde_json::to_vec(recipe).expect("playlist request"),
+            ))
+            .expect("resource");
+        *request.headers_mut() = worker.headers.clone();
+        request.headers_mut().insert("x-plurx-budget-ms", ms.into());
+        request
+    };
+    let starts = &worker.state.source_http_starts;
+    let calls = || starts.member_handler_calls.load(Ordering::Acquire);
+    let retries = || {
+        ingress
+            .source_http_starts
+            .signed_custody_retries
+            .load(Ordering::Acquire)
+    };
+    let before = calls();
+    let signed_before = retries();
+    for stage in ["ledger", "authentication", "range"] {
+        let gate = if stage == "ledger" {
+            Some(
+                entry
+                    .registration_gate
+                    .acquire(Instant::now() + Duration::from_secs(2))
+                    .await
+                    .expect("park exact Register"),
+            )
+        } else {
+            None
+        };
+        let pause = match stage {
+            "authentication" => Some(starts.member_auth_pause.arm("forward_auth")),
+            "range" => Some(starts.member_range_pause.arm("forward_range")),
+            _ => None,
+        };
+        let response = tokio::time::timeout(
+            Duration::from_secs(2),
+            sender.send_request(make_request(800)),
+        )
+        .await
+        .expect("member check bounded")
+        .expect("member answer");
+        if let Some(pause) = pause {
+            assert!(pause.was_reached(), "{stage} reached");
+            pause.release();
+        }
+        drop(gate);
+        assert_eq!(
+            response.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{stage}"
+        );
+        assert_eq!(response.headers()[axum::http::header::RETRY_AFTER], "1");
+        let bytes = axum::body::to_bytes(axum::body::Body::new(response.into_body()), 4096)
+            .await
+            .expect("typed retry");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).expect("retry JSON")["code"],
+            crate::sharing_client::SOURCE_LIVE_RETRY_CODE,
+            "{stage}"
+        );
+        assert_eq!(
+            retries(),
+            signed_before + 1,
+            "exact signed custody reply verified"
+        );
+        assert_eq!(
+            calls(),
+            before,
+            "expired {stage} must not reach owner handler"
+        );
+    }
+    let response = sender
+        .send_request(make_request(8000))
+        .await
+        .expect("same driver");
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(axum::body::Body::new(response.into_body()), 1024 * 1024)
+        .await
+        .expect("subsequent delivery");
+    assert!(bytes.starts_with(b"#EXTM3U"));
+    assert_eq!(calls(), before + 1);
+
+    // The playlist just proved registration on this physical driver. A
+    // renewal now uses the signed CONTROL path, without a fresh Register.
+    let mut status = recipe.clone();
+    status.as_object_mut().expect("recipe").remove("resource");
+    let renewal = || {
+        let mut request = axum::http::Request::builder()
+            .method("POST")
+            .uri(format!("{operation}/status"))
+            .body(axum::body::Body::from(
+                serde_json::to_vec(&status).expect("status body"),
+            ))
+            .expect("status");
+        *request.headers_mut() = worker.headers.clone();
+        request
+            .headers_mut()
+            .insert("x-plurx-budget-ms", 8000u32.into());
+        request
+    };
+    let registry = &ingress.source_http_starts;
+    let verified = || registry.verified_status_retries.load(Ordering::Acquire);
+    let baseline = verified();
+    for (index, ms) in [150u32, 800].into_iter().enumerate() {
+        let pause = (ms == 800).then(|| starts.member_range_pause.arm("warm_status_range"));
+        registry.next_status_budget_ms.store(ms, Ordering::Release);
+        let reply = tokio::time::timeout(Duration::from_secs(2), sender.send_request(renewal()))
+            .await
+            .expect("owner answers inside the member clock")
+            .expect("warm Status");
+        if let Some(pause) = pause {
+            assert!(pause.was_reached(), "post-authentication capability check");
+            pause.release();
+        }
+        assert_eq!(registry.next_status_budget_ms.load(Ordering::Acquire), 0);
+        assert_eq!(reply.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(reply.headers()[axum::http::header::RETRY_AFTER], "1");
+        let bytes = axum::body::to_bytes(axum::body::Body::new(reply.into_body()), 4096)
+            .await
+            .expect("typed Status retry");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).expect("JSON")["code"],
+            crate::sharing_client::SOURCE_LIVE_RETRY_CODE
+        );
+        assert_eq!(
+            verified(),
+            baseline + index + 1,
+            "exact member signature verified"
+        );
+        assert_eq!(calls(), before + 1, "expired Status never dispatched");
+    }
+    let response = sender
+        .send_request(renewal())
+        .await
+        .expect("same warm driver");
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(axum::body::Body::new(response.into_body()), 4 * 1024 * 1024)
+        .await
+        .expect("live Status");
+    let confirmed = super::super::decode_source_start_response(&bytes, &worker.reference)
+        .expect("actual live session");
+    assert_eq!(json!(confirmed.response().session_id), status["session_id"]);
+    assert_eq!(calls(), before + 2);
+    assert_eq!(retries(), signed_before + 1);
+}
+
 async fn actual_nonowner_forwarding(
     fixture_body_budget: tokio::sync::OwnedSemaphorePermit,
     scenario: ForwardingScenario,
@@ -1045,6 +1208,19 @@ async fn actual_nonowner_forwarding(
             );
         }
         recipe["resource"] = json!(resource);
+        if matches!(mode, SourceFixtureMode::RangeNativeCopy)
+            && scenario == ForwardingScenario::Ordinary
+        {
+            Box::pin(member_budget_retries(
+                ingress_address,
+                &ingress,
+                &worker,
+                &entry,
+                &operation,
+                &recipe,
+            ))
+            .await;
+        }
         let mut request = axum::http::Request::builder()
             .method("POST")
             .uri(format!("{operation}/resources"))

@@ -17,7 +17,7 @@ use crate::{
         sharing_playback_wire::{SharedControlRefusal, SharedControlRefusalCode},
     },
     playback_control::{ControlAction, ControlRelayRequest, ControlRequestV1, ControlResponseV1},
-    sharing_client::{PeerConnection, SharedVodStatus},
+    sharing_client::SharedVodStatus,
 };
 use axum::{
     http::StatusCode,
@@ -76,40 +76,24 @@ impl ReceiverStartActor {
         })
     }
 
-    async fn verified_source_peer(
-        &self,
-        state: &AppState,
-        received: &ReceivedSource,
-        lifetime: Arc<dyn Send + Sync>,
-    ) -> Result<PeerConnection, ReceiverStartError> {
-        let expected = plurx_core::sharing::SharingIdentity {
-            server_id: self.0.intent.scope.source_server_id,
-            catalogue_epoch: self.0.intent.scope.catalogue_epoch,
-            created_at_ms: 0,
-        };
-        let (peer, _) = PeerConnection::verified_with_lifetime(
-            &state.sharing,
-            std::slice::from_ref(&received.endpoint),
-            &expected,
-            lifetime,
-        )
-        .await
-        .map_err(|_| ReceiverStartError::Unresolved)?;
-        Ok(peer)
-    }
-
     /// Live Source VOD metrics. Reading status authorizes nothing and never
     /// renews B or Source activity.
     pub(super) async fn shared_vod_status(
         &self,
         state: &AppState,
+        deadline: Instant,
     ) -> Result<SharedVodStatus, ReceiverStartError> {
         let lifetime: Arc<dyn Send + Sync> = self.0.bodies.reserve()?;
         let actor = self.clone();
         let state = state.clone();
         tokio::spawn(async move {
             let custody = lifetime.clone();
-            let result = actor.shared_vod_status_owned(&state, lifetime).await;
+            let result = tokio::time::timeout_at(
+                deadline.into(),
+                actor.shared_vod_status_owned(&state, lifetime, deadline),
+            )
+            .await
+            .unwrap_or(Err(ReceiverStartError::PeerUnavailable));
             drop(custody);
             result
         })
@@ -121,11 +105,14 @@ impl ReceiverStartActor {
         &self,
         state: &AppState,
         lifetime: Arc<dyn Send + Sync>,
+        deadline: Instant,
     ) -> Result<SharedVodStatus, ReceiverStartError> {
         let (_, _, received) = self.current_delivery_attachment(state).await?;
         let mut peer = self
-            .verified_source_peer(state, &received, lifetime)
-            .await?;
+            .channel(state, &received)
+            .status(self.channel_request(lifetime, deadline))
+            .await
+            .map_err(peer_failure)?;
         let known = received
             .lineage()
             .map_err(|_| ReceiverStartError::Unresolved)?;
@@ -152,6 +139,7 @@ impl ReceiverStartActor {
         state: &AppState,
         tuple: &ReceiverTuple,
         request: &ControlRequestV1,
+        deadline: Instant,
     ) -> Result<SharedControlAnswer, ReceiverStartError> {
         let lifetime: Arc<dyn Send + Sync> = self.0.bodies.reserve()?;
         let actor = self.clone();
@@ -160,9 +148,12 @@ impl ReceiverStartActor {
         let request = request.clone();
         tokio::spawn(async move {
             let custody = lifetime.clone();
-            let result = actor
-                .shared_control_owned(&state, &tuple, &request, lifetime)
-                .await;
+            let result = tokio::time::timeout_at(
+                deadline.into(),
+                actor.shared_control_owned(&state, &tuple, &request, lifetime, deadline),
+            )
+            .await
+            .unwrap_or(Err(ReceiverStartError::PeerUnavailable));
             drop(custody);
             result
         })
@@ -176,6 +167,7 @@ impl ReceiverStartActor {
         tuple: &ReceiverTuple,
         request: &ControlRequestV1,
         lifetime: Arc<dyn Send + Sync>,
+        deadline: Instant,
     ) -> Result<SharedControlAnswer, ReceiverStartError> {
         // The Source-facing steps below that answer `control_unavailable`
         // name themselves here, as Start and status already do.
@@ -192,10 +184,17 @@ impl ReceiverStartActor {
             .lineage()
             .map_err(|_| ReceiverStartError::Unresolved)?;
         let forwarded = translate_to_source(request, &received)?;
-        let mut peer = self
-            .verified_source_peer(state, &received, lifetime)
-            .await
-            .inspect_err(refused("verified_peer"))?;
+        let mut peer =
+            self.channel(state, &received)
+                .control(self.channel_request(
+                    lifetime,
+                    deadline.min(
+                        Instant::now() + crate::sharing::control_wire::SOURCE_CONTROL_PEER_BUDGET,
+                    ),
+                ))
+                .await
+                .map_err(peer_failure)
+                .inspect_err(refused("verified_peer"))?;
         let receipt = peer
             .file_control(
                 &received.credential,
@@ -616,11 +615,12 @@ pub(super) async fn receiver_status(
     actor: ReceiverStartActor,
     state: Arc<AppState>,
     connection: &crate::SharingConnectionCancellation,
+    deadline: Instant,
 ) -> Response {
     let Ok(tuple) = actor.receiver_tuple() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let status = match actor.shared_vod_status(&state).await {
+    let status = match actor.shared_vod_status(&state, deadline).await {
         Ok(status) => status,
         Err(ReceiverStartError::Capacity) => return StatusCode::TOO_MANY_REQUESTS.into_response(),
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
@@ -634,7 +634,10 @@ pub(super) async fn receiver_status(
         _ => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
     let body = shared_status_body(&actor.0.intent.recipe, &tuple, &status);
-    let guard = match actor.retain_delivery_connection(state, connection).await {
+    let guard = match actor
+        .retain_delivery_connection(state, connection, deadline)
+        .await
+    {
         Ok(guard) => guard,
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
@@ -656,6 +659,7 @@ pub(super) async fn receiver_control(
     connection: &crate::SharingConnectionCancellation,
     bytes: axum::body::Bytes,
     forwarded: bool,
+    deadline: Instant,
 ) -> Response {
     let Ok(request) = serde_json::from_slice::<ControlRequestV1>(&bytes) else {
         return invalid_control_body();
@@ -719,7 +723,7 @@ pub(super) async fn receiver_control(
         };
     }
     let guard = match actor
-        .retain_delivery_connection(state.clone(), connection)
+        .retain_delivery_connection(state.clone(), connection, deadline)
         .await
     {
         Ok(guard) => guard,
@@ -733,7 +737,10 @@ pub(super) async fn receiver_control(
             )
         }
     };
-    let answer = match actor.shared_control(&state, &tuple, &request).await {
+    let answer = match actor
+        .shared_control(&state, &tuple, &request, deadline)
+        .await
+    {
         Ok(answer) => answer,
         Err(ReceiverStartError::Capacity) => SharedControlAnswer::Refused(SharedControlRefusal {
             code: SharedControlRefusalCode::RateLimited,

@@ -1,4 +1,5 @@
 //! B owns its relay attempt independently of HTTP waiters.
+use super::shared_request_budget::{self as budget, Budget};
 use super::{hls::StartResponse, sharing_playback_wire::project_shared_start_with_receiver};
 use crate::state::{clock_ms, AppState};
 use plurx_core::{
@@ -18,6 +19,9 @@ use std::{
 use uuid::Uuid;
 #[path = "shared_receiver_control.rs"]
 mod control;
+#[path = "shared_receiver_join.rs"]
+mod join;
+use plurxd_app::sharing_client::{ChannelRequest, ChannelResource, SourceChannel, SourceChannels};
 #[path = "shared_receiver_retirement.rs"]
 mod retirement;
 pub(crate) use retirement::receiver_recovery_loop;
@@ -227,6 +231,7 @@ fn log_source_peer_failure(
 
 #[derive(Default)]
 pub(crate) struct ReceiverStartRegistry {
+    channels: SourceChannels,
     ingress: ingress_custody::ReceiverIngressCache,
     entries: Mutex<Vec<Arc<ReceiverStartInner>>>,
     settled: Mutex<Vec<SettledReceiverAttempt>>,
@@ -259,6 +264,8 @@ struct SettledReceiverAttempt {
     acknowledgement_replies: successor::AckReplies,
 }
 struct ReceiverStartInner {
+    channels: Mutex<Vec<Arc<SourceChannel>>>,
+    requests: join::Requests,
     intent: ReceiverSessionIntent,
     /// The viewer's own playback id from the retained request. B's Store and
     /// Source sessions use a per-session playback identity
@@ -995,6 +1002,8 @@ impl ReceiverStartRegistry {
         }
         let direct = peer_session.is_direct();
         let entry = Arc::new(ReceiverStartInner {
+            channels: Default::default(),
+            requests: Default::default(),
             intent,
             playback_id: playback_id.to_owned(),
             ordinal: self
@@ -1467,7 +1476,7 @@ impl ReceiverStartActor {
             .await
             .map_err(at(ReceiverStartStep::ResponseRecheck))?;
         let guard = self
-            .retain_delivery_connection(state, connection)
+            .retain_delivery_connection(state, connection, Instant::now() + budget::CONTROL)
             .await
             .map_err(at(ReceiverStartStep::ResponseIngress))?;
         {
@@ -1494,6 +1503,7 @@ impl ReceiverStartActor {
         &self,
         state: Arc<AppState>,
         connection: &crate::SharingConnectionCancellation,
+        deadline: Instant,
     ) -> Result<Arc<dyn Send + Sync>, ReceiverStartError> {
         let (route, proof) = {
             let _lease_observation = self.0.lease_observation.lock().await;
@@ -1517,7 +1527,7 @@ impl ReceiverStartActor {
             &route,
             &proof,
             connection,
-            Instant::now() + Duration::from_secs(9),
+            deadline.min(Instant::now() + budget::CONTROL),
         )
         .await?;
         let local = self.retain_accepted_connection(state, connection)?;
@@ -1649,30 +1659,61 @@ impl ReceiverStartActor {
         }
         Ok(guard)
     }
-    pub(crate) async fn open_source_resource(
+    fn channel(&self, state: &AppState, received: &ReceivedSource) -> Arc<SourceChannel> {
+        use plurxd_app::sharing_client::PeerEgress;
+        let scope = &self.0.intent.scope;
+        let channel = state.sharing.receiver_starts.channels.get(
+            scope.import_id,
+            &received.endpoint,
+            plurx_core::sharing::SharingIdentity {
+                server_id: scope.source_server_id,
+                catalogue_epoch: scope.catalogue_epoch,
+                created_at_ms: 0,
+            },
+            state.sharing.peer_egress(),
+        );
+        let mut held = self.0.channels.lock().expect("session Source channels");
+        if !self.0.stop.is_cancelled() && !held.iter().any(|c| Arc::ptr_eq(c, &channel)) {
+            held.push(channel.clone());
+        }
+        channel
+    }
+    fn channel_request(
+        &self,
+        guard: Arc<dyn Send + Sync>,
+        deadline: Instant,
+    ) -> ChannelRequest<'_> {
+        ChannelRequest {
+            guard,
+            deadline,
+            stop: &self.0.stop,
+        }
+    }
+    async fn open_source_resource(
         &self,
         state: &AppState,
         resource: &plurx_core::sharing_resources::SharingHlsResource,
         range: Option<plurxd_app::sharing_client::ResourceRange>,
+        deadline: Instant,
     ) -> Result<(crate::sharing_client::SourcePeerResource, bool), ReceiverStartError> {
         let lifetime: Arc<dyn Send + Sync> = self.0.bodies.reserve()?;
         let actor = self.clone();
         let state = state.clone();
+        let key = (resource.as_str().to_owned(), range);
         let resource = resource.clone();
-        // A cancelled HTTP waiter cannot cancel a sent Source request or
-        // release custody of its nested dial/body jobs. The bounded counted
-        // task owns the entire open until completion and its actual driver
-        // retains the same guard through subsequent socket closure.
-        tokio::spawn(async move {
-            let custody = lifetime.clone();
-            let result = actor
-                .open_source_resource_owned(&state, &resource, range, lifetime)
-                .await;
-            drop(custody);
-            result
-        })
-        .await
-        .map_err(|_| ReceiverStartError::Unresolved)?
+        self.0
+            .requests
+            .media
+            .open(key, deadline, async move {
+                actor
+                    .open_source_resource_owned(&state, &resource, range, lifetime, deadline)
+                    .await
+            })
+            .await
+            .map(|(head, body)| {
+                let supports_range = head.supports_range;
+                (head.with_body(body), supports_range)
+            })
     }
     async fn open_source_resource_owned(
         &self,
@@ -1680,42 +1721,34 @@ impl ReceiverStartActor {
         resource: &plurx_core::sharing_resources::SharingHlsResource,
         range: Option<plurxd_app::sharing_client::ResourceRange>,
         lifetime: Arc<dyn Send + Sync>,
-    ) -> Result<(crate::sharing_client::SourcePeerResource, bool), ReceiverStartError> {
+        deadline: Instant,
+    ) -> Result<
+        (
+            plurxd_app::sharing_client::SourceResourceHead,
+            axum::body::Body,
+        ),
+        ReceiverStartError,
+    > {
         let (_, _, received) = self.current_delivery_attachment(state).await?;
-        self.current_source_status_owned(state, lifetime.clone())
-            .await?;
-        let expected = plurx_core::sharing::SharingIdentity {
-            server_id: self.0.intent.scope.source_server_id,
-            catalogue_epoch: self.0.intent.scope.catalogue_epoch,
-            created_at_ms: 0,
-        };
-        let (peer, identity) = crate::sharing_client::PeerConnection::verified_with_lifetime(
-            &state.sharing,
-            std::slice::from_ref(&received.endpoint),
-            &expected,
-            lifetime,
-        )
-        .await
-        .map_err(peer_failure)?;
         let known = received
             .lineage()
             .map_err(|_| ReceiverStartError::Unresolved)?;
-        let supports_range = identity.supports(plurxd_app::sharing_client::RESOURCE_RANGE_FEATURE)
-            && plurxd_app::sharing_client::ResourceRange::allowed(resource);
-        let opened = peer
-            .file_resource_range(
-                &received.credential,
-                &received.viewer_hash,
-                &self.0.peer_session,
-                &known,
+        let opened = self
+            .channel(state, &received)
+            .resource(ChannelResource {
+                request: self.channel_request(lifetime, deadline),
+                credential: &received.credential,
+                viewer: &received.viewer_hash,
+                session: &self.0.peer_session,
+                known: &known,
                 resource,
-                range.filter(|_| supports_range),
-            )
+                range,
+            })
             .await;
         // Source IO can park. Reobserve the original B login, exact route,
         // current binding and delivery grant before returning bytes or retry.
         self.current_delivery_attachment(state).await?;
-        opened.map(|opened| (opened, supports_range)).map_err(|error| match error {
+        opened.map_err(|error| match error {
             crate::sharing_client::PeerError::Busy { retry_after_secs } => {
                 ReceiverStartError::ResourceBusy { retry_after_secs }
             }
@@ -1773,35 +1806,32 @@ impl ReceiverStartActor {
             .inspect_err(|_| {
                 tracing::warn!(target: "plurx::sharing", stage = "retained_received", error_class = "absent", operation = "status", "receiver Source exchange refused");
             })?;
-        let expected = plurx_core::sharing::SharingIdentity {
-            server_id: self.0.intent.scope.source_server_id,
-            catalogue_epoch: self.0.intent.scope.catalogue_epoch,
-            created_at_ms: 0,
-        };
-        let (mut peer, _) = crate::sharing_client::PeerConnection::verified_with_lifetime(
-            &state.sharing,
-            std::slice::from_ref(&received.endpoint),
-            &expected,
-            lifetime,
-        )
-        .await
-        .map_err(|error| {
-            log_source_status_peer_failure("verified_peer", error);
-            peer_failure(error)
-        })?;
+        let deadline = Instant::now() + forwarding::CONTROL_BUDGET;
+        let mut peer = self
+            .channel(state, &received)
+            .status(self.channel_request(lifetime, deadline))
+            .await
+            .map_err(|error| {
+                log_source_status_peer_failure("verified_peer", error);
+                peer_failure(error)
+            })?;
         let known = received
             .lineage()
             .map_err(|_| {
                 tracing::warn!(target: "plurx::sharing", stage = "lineage", error_class = "invalid", operation = "status", "receiver Source exchange refused");
                 ReceiverStartError::from(ReceiverStartReason::SourceAnswerInvalid)
             })?;
-        peer.file_status(
-            &received.credential,
-            &received.viewer_hash,
-            &self.0.peer_session,
-            &known,
+        tokio::time::timeout_at(
+            deadline.into(),
+            peer.file_status(
+                &received.credential,
+                &received.viewer_hash,
+                &self.0.peer_session,
+                &known,
+            ),
         )
         .await
+        .map_err(|_| ReceiverStartError::PeerUnavailable)?
         .map_err(|error| {
             log_source_status_peer_failure("status_exchange", error);
             #[cfg(test)]
@@ -2641,10 +2671,6 @@ pub(crate) async fn receiver_media(
     mut request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    use axum::{
-        http::{Method, StatusCode},
-        response::IntoResponse,
-    };
     // This layer sits on the router nested at /api/v1, which strips the
     // prefix from the request URI; the public path is the original one.
     let original = request
@@ -2664,6 +2690,15 @@ pub(crate) async fn receiver_media(
     if session_id.to_string() != session {
         return next.run(request).await;
     }
+    if !suffix.is_empty() {
+        let cap = if matches!(suffix, "control" | "status") {
+            budget::CONTROL
+        } else {
+            budget::MEDIA
+        };
+        let clock = Budget::viewer(request.headers(), request.extensions(), cap);
+        request.extensions_mut().insert(clock);
+    }
     // The same pieces `hls::segment` marks, answered here for a shared title.
     let piece = [".m4s", ".mp4", ".ts"]
         .iter()
@@ -2673,45 +2708,69 @@ pub(crate) async fn receiver_media(
         Some(object) => super::slow_delivery::mark(response, session, object),
         None => response,
     };
-    let actor = state.sharing.receiver_starts.by_session(session_id);
-    if actor.is_none()
-        && suffix == "control"
-        && request.method() == Method::POST
-        && request.uri().query().is_none()
-        && state
-            .sharing
-            .receiver_starts
-            .settled_acknowledgement_replies(session_id)
-    {
-        // The commit that retired this session may have lost its answer.
-        let (parts, body) = request.into_parts();
-        let Ok(bytes) = axum::body::to_bytes(body, 64 * 1024).await else {
-            return control::invalid_control_body();
+    let Some(actor) = state.sharing.receiver_starts.by_session(session_id) else {
+        let lookup = crate::media_sessions::read_media_session_route(
+            &*state.store,
+            crate::media_sessions::RouteReadSite::Verdict,
+            session,
+        );
+        return match nonowner_head(&state, session_id, suffix, request, lookup).await {
+            Ok(local) => next.run(local).await,
+            Err(response) => marked(response),
         };
-        if let Some(replay) = control::settled_acknowledgement_replay(
-            &state.sharing.receiver_starts,
-            session_id,
-            &bytes,
-        ) {
-            return replay;
+    };
+    let clock = request.extensions().get::<Budget>().copied();
+    let head = receiver_media_actor(state, actor, suffix, request);
+    marked(match clock {
+        Some(clock) => clock.receiver_head(head).await,
+        None => head.await, // DELETE keeps its existing settlement contract.
+    })
+}
+/// Discovery and relay share the viewer clock. Return the request for
+/// ordinary local playback so the downstream handler runs outside it.
+async fn nonowner_head<E>(
+    state: &AppState,
+    session_id: Uuid,
+    suffix: &str,
+    mut request: axum::extract::Request,
+    lookup: impl std::future::Future<Output = Result<Option<plurx_core::domain::MediaSessionRoute>, E>>,
+) -> Result<axum::extract::Request, axum::response::Response> {
+    use axum::{
+        http::{Method, StatusCode},
+        response::IntoResponse,
+    };
+    let clock = request.extensions().get::<Budget>().copied();
+    let resolve = async {
+        if suffix == "control"
+            && request.method() == Method::POST
+            && request.uri().query().is_none()
+            && state
+                .sharing
+                .receiver_starts
+                .settled_acknowledgement_replies(session_id)
+        {
+            // The commit that retired this session may have lost its answer.
+            let (parts, body) = request.into_parts();
+            let Ok(bytes) = axum::body::to_bytes(body, 64 * 1024).await else {
+                return Err(control::invalid_control_body());
+            };
+            if let Some(replay) = control::settled_acknowledgement_replay(
+                &state.sharing.receiver_starts,
+                session_id,
+                &bytes,
+            ) {
+                return Err(replay);
+            }
+            request = axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes));
         }
-        request = axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes));
-    }
-    if actor.is_none() {
         if suffix.is_empty()
             && request.method() == Method::DELETE
             && request.uri().query().is_none()
             && state.sharing.receiver_starts.confirmed_end(session_id)
         {
-            return StatusCode::NO_CONTENT.into_response();
+            return Err(StatusCode::NO_CONTENT.into_response());
         }
-        match crate::media_sessions::read_media_session_route(
-            &*state.store,
-            crate::media_sessions::RouteReadSite::Verdict,
-            session,
-        )
-        .await
-        {
+        match lookup.await {
             Ok(Some(route)) => {
                 // Only the explicit remote discriminant is inspected here;
                 // neither a row nor its recipe creates a playback authority.
@@ -2721,24 +2780,24 @@ pub(crate) async fn receiver_media(
                         value.get("kind").and_then(|kind| kind.as_str()) == Some("remote_source")
                     });
                 if remote {
-                    return marked(forwarding::relay_public(state, route, request).await);
+                    return Err(forwarding::relay_public(state.clone(), route, request).await);
                 }
             }
-            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            Err(_) => return Err(StatusCode::SERVICE_UNAVAILABLE.into_response()),
             Ok(None) => {}
         }
-        return next.run(request).await;
+        Ok(request)
+    };
+    match clock {
+        Some(clock) => tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(clock.0.into()) => Err(StatusCode::SERVICE_UNAVAILABLE.into_response()),
+            result = resolve => result,
+        },
+        None => resolve.await, // DELETE keeps the full settlement path.
     }
-    marked(
-        receiver_media_actor(
-            state,
-            actor.expect("actual receiver actor"),
-            suffix,
-            request,
-        )
-        .await,
-    )
 }
+
 /// The Source HLS resource a viewer's public B request names.
 ///
 /// A native HLS element cannot set headers, so the web player carries its
@@ -2861,6 +2920,14 @@ pub(super) async fn receiver_media_actor(
         response::IntoResponse,
     };
     use futures_util::StreamExt;
+    let deadline = request
+        .extensions()
+        .get::<forwarding::ReceiverForwardContext>()
+        .map(|context| context.deadline)
+        .or_else(|| request.extensions().get::<Budget>().map(|clock| clock.0))
+        .unwrap_or_else(|| {
+            Budget::viewer(request.headers(), request.extensions(), budget::MEDIA).0
+        });
     let session_id = actor
         .0
         .state
@@ -2948,10 +3015,11 @@ pub(super) async fn receiver_media_actor(
         let state = Arc::new(state);
         return match (suffix, &method, control_body) {
             ("status", &Method::GET, _) => {
-                control::receiver_status(actor, state, &connection).await
+                control::receiver_status(actor, state, &connection, deadline).await
             }
             ("control", &Method::POST, Some(bytes)) => {
-                control::receiver_control(actor, state, &connection, bytes, forwarded).await
+                control::receiver_control(actor, state, &connection, bytes, forwarded, deadline)
+                    .await
             }
             _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
         };
@@ -2984,7 +3052,7 @@ pub(super) async fn receiver_media_actor(
     }
     let state = Arc::new(state);
     let guard = match actor
-        .retain_delivery_connection(state.clone(), &connection)
+        .retain_delivery_connection(state.clone(), &connection, deadline)
         .await
     {
         Ok(guard) => guard,
@@ -2998,7 +3066,7 @@ pub(super) async fn receiver_media_actor(
         .map(relay_log::bounded_range);
     let requested = client_resource_range(request.headers(), &resource);
     let (opened, supports_range) = match actor
-        .open_source_resource(&state, &resource, requested)
+        .open_source_resource(&state, &resource, requested, deadline)
         .await
         .inspect_err(|error| {
             relay_log::refused(suffix, range.as_deref(), relay_started.elapsed(), error);
@@ -3044,7 +3112,14 @@ pub(super) async fn receiver_media_actor(
             let resource = resource.clone();
             async move {
                 actor
-                    .open_source_resource(&state, &resource, Some(range))
+                    // A reopen follows an already delivered head. Bound its
+                    // new request within the body idle window.
+                    .open_source_resource(
+                        &state,
+                        &resource,
+                        Some(range),
+                        Instant::now() + budget::MEDIA,
+                    )
                     .await
                     .map(|(opened, _)| opened)
             }
@@ -3151,6 +3226,93 @@ impl ReceiverStartRegistry {
 mod tests {
 
     use super::*;
+    #[tokio::test]
+    async fn channel_nonowner_deadline_covers_discovery_and_partial_control() {
+        use axum::{
+            body::{Body, Bytes},
+            http::{Request, StatusCode},
+        };
+        use plurx_core::domain::MediaSessionRoute;
+        let state = crate::http::source_actor_test_state();
+        let id = Uuid::new_v4();
+        let request = |method: &str, suffix: &str, body: Body| {
+            let mut request = Request::builder()
+                .method(method)
+                .uri(format!("/api/v1/hls/{id}/{suffix}"))
+                .header("x-plurx-budget-ms", "500")
+                .body(body)
+                .expect("viewer request");
+            if !suffix.is_empty() {
+                let clock =
+                    Budget::viewer(request.headers(), request.extensions(), budget::CONTROL);
+                request.extensions_mut().insert(clock);
+            }
+            request
+        };
+        let segment = || request("GET", "seg00001.m4s", Body::empty());
+        let parked = nonowner_head(
+            &state,
+            id,
+            "seg00001.m4s",
+            segment(),
+            std::future::pending::<Result<_, ()>>(),
+        );
+        let response = tokio::time::timeout(Duration::from_secs(1), parked)
+            .await
+            .expect("blocked route bounded")
+            .expect_err("route expired");
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        let route = MediaSessionRoute {
+            recovery_epoch: String::new(),
+            incarnation_id: Uuid::new_v4().to_string(),
+            session_id: id.to_string(),
+            principal: PlaybackPrincipal::LocalUser { user_id: 7 },
+            playback_id: "relay".into(),
+            request_fingerprint: "a".repeat(64),
+            owner_node_id: "other".into(),
+            owner_epoch: 1,
+            lease_expires_at_ms: 10_000,
+            state: "active".into(),
+            terminal_reason: None,
+            publication_ready_at_ms: 0,
+            recipe_json: r#"{"kind":"remote_source"}"#.into(),
+            response_json: "{}".into(),
+            produced_playable_through_ms: 0,
+            fetched_through_ms: 0,
+            media_origin_ms: 0,
+            media_sequence: 0,
+            discontinuity_sequence: 0,
+            updated_at_ms: 1,
+            drain_deadline_ms: None,
+        };
+        use futures_util::StreamExt;
+        let chunks =
+            futures_util::stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(b"{"))])
+                .chain(futures_util::stream::pending());
+        let control = request("POST", "control", Body::from_stream(chunks));
+        let deadline = control.extensions().get::<Budget>().expect("clock").0;
+        let partial = nonowner_head(&state, id, "control", control, async {
+            Ok::<_, ()>(Some(route))
+        });
+        let response = tokio::time::timeout(Duration::from_secs(1), partial)
+            .await
+            .expect("blocked control bounded")
+            .expect_err("control expired");
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(Instant::now() >= deadline);
+        for (suffix, local) in [
+            ("seg00001.m4s", segment()),
+            ("", request("DELETE", "", Body::empty())),
+        ] {
+            assert!(
+                nonowner_head(&state, id, suffix, local, async { Ok::<_, ()>(None) })
+                    .await
+                    .is_ok()
+            );
+        }
+    }
+
     /// Safari's native HLS element cannot set headers, so the web player
     /// carries its login as `?token=` on every playlist URL it fetches
     /// (`core/api.js` `tok`, `player.js` `nativeHlsResourceUrl`). A shared
