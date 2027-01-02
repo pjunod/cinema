@@ -1,5 +1,7 @@
 # Shared playback over a constrained link
 
+**Status:** open · Baseline and post-wave A real-title runs are pending.
+
 T9 (E-F8BE5A28D5), finding F21. Each revision needs its own nine receipts.
 This tests the hop between the Receiver and Source. Keep the viewer on the
 Receiver's fast, separate client interface. A browser run measures web playback.
