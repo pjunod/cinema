@@ -31,7 +31,9 @@ class SharedPreparedHandoffTest {
         var seekable: LongRange? = null
         var successorDescriptor: tv.plurx.app.data.HlsStart? = null
         var successorAt: Long? = null; var switched = false; var successorReady = true; var frame: Long? = 1_800_000_000_000
-        fun position() = if (active) base + (now() - since) else base
+        private var parked = 0L
+        var frozen = false
+        fun position() = if (active && !frozen) base + (now() - since) else base
         private fun moveTo(value: Long) { base = value; since = now() }
         override fun attachHls(url: String, positionMs: Long, playWhenReady: Boolean, start: tv.plurx.app.data.HlsStart) { log += "attach hls $url @$positionMs"; moveTo(positionMs); active = playWhenReady }
         override fun attachDirect(url: String, positionMs: Long, playWhenReady: Boolean) { log += "attach direct $url" }
@@ -48,8 +50,19 @@ class SharedPreparedHandoffTest {
         }
         override fun parkSuccessor(positionMs: Long) { log += "park"; successorAt = positionMs }
         var onSwitch: () -> Unit = {}
-        override fun switchToSuccessor() { log += "switch"; switched = true; onSwitch() }
-        override fun restorePredecessor() { log += "restore predecessor"; switched = false; successorAt = null }
+        override fun switchToSuccessor() {
+            log += "switch"
+            parked = position()
+            moveTo(requireNotNull(successorAt))
+            switched = true
+            onSwitch()
+        }
+        override fun restorePredecessor() {
+            log += "restore predecessor"
+            moveTo(parked)
+            switched = false
+            successorAt = null
+        }
         override fun releasePredecessor() { log += "release predecessor"; successorAt = null }
         override fun releaseSuccessor() { log += "release successor"; successorAt = null }
     }
@@ -273,6 +286,229 @@ class SharedPreparedHandoffTest {
             val stopped = owner.beginStop()
             until("stop cancels any remaining delay") { pump(); stopped.isCompleted }
         }
+    }
+
+    /** Real HTTP and owner state machine, virtual playback time and two distinct film clocks. */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private inner class Switched(scope: CoroutineScope) {
+        val time = TestCoroutineScheduler()
+        val f = SharedFixture("434")
+        val renderer = Renderer(f.log) { time.currentTime }.apply { seekable = 0L..60_000L }
+        val owner = SharedPlaybackOwner(CoroutineScope(scope.coroutineContext + StandardTestDispatcher(time)),
+            { SharedDecisionClient.forTest(f.transport()) }, renderer, preparedHandoff = true, clock = { time.currentTime })
+        val commits = java.util.concurrent.CopyOnWriteArrayList<String>()
+        fun advance(ms: Long) { time.advanceTimeBy(ms); time.runCurrent() }
+        suspend fun await(condition: () -> Boolean) = withTimeout(2_000) {
+            while (true) {
+                time.runCurrent()
+                if (condition()) break
+                delay(2)
+            }
+        }
+        suspend fun open(firstFrame: Boolean, retryMs: Long, priorRecoveries: Int) {
+            f.login()
+            owner.start(f.plan(f.context(), selection = SharedSelection(PlaybackQuality.Auto, subtitle = 4)))
+            repeat(priorRecoveries) {
+                val recovery = requireNotNull(owner.rendererFailed(502, "prior failure"))
+                await { recovery.isCompleted }
+            }
+            if (!firstFrame) renderer.frame = null
+            f.control = { _, body ->
+                when (ack(body)?.get("state")?.jsonPrimitive?.content) {
+                    "committed" -> {
+                        commits += f.bodies.last().second
+                        if (commits.size == 1) 503 to """{"code":"sharing_source_reconnecting","retry_after_ms":$retryMs}"""
+                        else 409 to """{"code":"stale_control"}"""
+                    }
+                    "failed" -> 200 to f.accepted(body)
+                    else -> 200 to offer(f, body)
+                }
+            }
+            owner.restoreSubtitle(null)
+            await {
+                if (!renderer.switched) advance(50)
+                renderer.switched && (!firstFrame || owner.reconnecting.value)
+            }
+        }
+        suspend fun replacement(at: Long? = null) {
+            await { owner.currentSession?.sessionId == f.session(2) && f.log.contains("delete ${f.session(1)}") }
+            assertEquals(2, f.starts)
+            assertNull(owner.selection.value?.subtitle)
+            if (at != null) {
+                assertEquals(at, renderer.position())
+                assertEquals(at / 1000.0, f.body("start", 1).getValue("start").jsonPrimitive.double, 0.0)
+            }
+        }
+    }
+
+    private fun switched(firstFrame: Boolean = true, retryMs: Long = 4_294_967_295L, priorRecoveries: Int = 0,
+                         check: suspend Switched.() -> Unit): Unit = runBlocking {
+        val rig = Switched(this)
+        try {
+            rig.open(firstFrame, retryMs, priorRecoveries)
+            rig.check()
+        } finally {
+            val stopped = rig.owner.beginStop()
+            rig.await { stopped.isCompleted }
+        }
+    }
+
+    @Test fun refusedCommitKeepsTheLatestSeekAcrossDistinctClocks() = switched(retryMs = 8_000) {
+        owner.setPlaying(false)
+        owner.seek(24_000)
+        owner.seek(32_000)
+        owner.framePresented()
+        advance(7_999)
+        assertEquals(1, commits.size)
+        advance(1)
+        replacement(32_000)
+        assertEquals(2, commits.size)
+        assertEquals(commits.first(), commits.last())
+        assertFalse(renderer.active)
+    }
+
+    @Test fun missingFirstFrameKeepsTheSuccessorSeekOnRollback() = switched(firstFrame = false) {
+        owner.setPlaying(false)
+        owner.seek(32_000)
+        advance(PREPARED_COMMIT_FRAME_BOUND_MS + 100)
+        replacement(32_000)
+        assertTrue(commits.isEmpty())
+        assertTrue(f.log.contains("restore predecessor"))
+        assertFalse(renderer.active)
+    }
+
+    @Test fun stalledDeferredSuccessorUsesTheAbsoluteLocalBudget() = switched {
+        renderer.frozen = true
+        owner.tickNow(false)
+        advance(8_000)
+        owner.tickNow(false)
+        assertEquals(1, f.starts)
+        advance(12_000)
+        owner.tickNow(false)
+        replacement()
+        await { f.log.contains("delete ${f.session(9)}") }
+        assertEquals(1, commits.size)
+        assertTrue(renderer.active)
+    }
+
+    @Test fun exhaustedRendererLoadInterruptsDeferredCommitOnce() = switched {
+        owner.rendererFailed(502, "load failed")
+        owner.rendererFailed(502, "late duplicate")
+        replacement()
+        await { f.log.contains("delete ${f.session(9)}") }
+        assertEquals(1, commits.size)
+        assertTrue(renderer.active)
+    }
+
+    @Test fun drainedRangeInterruptsDeferredCommit() = switched {
+        val ended = owner.launch { rangeEnded { true } }
+        await { ended.isCompleted }
+        replacement()
+        assertEquals(1, commits.size)
+    }
+
+    @Test fun drainedRangeStartFailureStopsUntilExplicitRetry() = switched {
+        f.startStatus = { if (it == 2) 502 else 200 }
+        // The attachment listener calls rangeEnded directly on its scope.
+        owner.rangeEnded { true }
+        assertFalse(renderer.active)
+        assertTrue(owner.retiredWhilePlaying.value)
+        assertEquals(1, commits.size)
+        assertEquals(2, f.starts)
+        owner.retry()
+        assertEquals(3, f.starts)
+        assertNull(owner.selection.value?.subtitle)
+    }
+
+    @Test fun outsideSeekInterruptsDeferredCommitAndPreservesHold() = switched {
+        owner.setPlaying(false)
+        val seek = owner.launch { seek(72_000) }
+        await { seek.isCompleted }
+        replacement(72_000)
+        assertFalse(renderer.active)
+        assertEquals(1, commits.size)
+    }
+
+    @Test fun deferredRefusalPreservesFilmProgressWithoutASeek() = switched(retryMs = 8_000) {
+        val switchedAt = renderer.position()
+        advance(8_000)
+        replacement(switchedAt + 8_000)
+        assertTrue(renderer.active)
+    }
+
+    @Test fun spentBudgetStopsDeferredRendererAndRetryUsesRestoredTrack() = switched(priorRecoveries = 3) {
+        assertEquals(4, f.starts)
+        val recovery = requireNotNull(owner.rendererFailed(502, "load failed"))
+        await { recovery.isCompleted }
+        assertTrue(f.log.contains("delete ${f.session(9)}"))
+        assertEquals(4, f.starts)
+        assertTrue(owner.exhausted.value)
+        assertFalse(renderer.active)
+        owner.retry()
+        assertEquals(5, f.starts)
+        assertNull(owner.selection.value?.subtitle)
+    }
+
+    @Test fun newerViewerChoiceSupersedesQueuedReplayCleanup() = switched {
+        val stale = owner.restoreSubtitle(null)
+        advance(0)
+        assertFalse(stale.isCompleted)
+        f.control = { _, body -> 200 to f.accepted(body) }
+        owner.change(SharedSelection(PlaybackQuality.Auto, audio = 2, subtitle = 4))
+        await { stale.isCompleted }
+        assertEquals(SharedSelection(PlaybackQuality.Auto, audio = 2, subtitle = 4), owner.selection.value)
+        assertEquals(2, f.starts)
+        assertEquals(1, commits.size)
+    }
+
+    @Test fun deferredRecoveryStartFailureRequiresExplicitRetry() = switched {
+        f.startStatus = { if (it == 2) 502 else 200 }
+        val recovery = requireNotNull(owner.rendererFailed(502, "load failed"))
+        await { recovery.isCompleted }
+        assertTrue(f.log.contains("delete ${f.session(9)}"))
+        assertFalse(renderer.active)
+        assertTrue(owner.retiredWhilePlaying.value)
+        assertEquals(2, f.starts)
+        owner.tickNow(false)
+        assertEquals(2, f.starts)
+        owner.retry()
+        assertEquals(3, f.starts)
+        assertNull(owner.selection.value?.subtitle)
+    }
+
+    @Test fun retirementDuringCommitPreventsRendererRestart() = switched(retryMs = 8_000) {
+        f.control = { _, body ->
+            assertEquals("committed", ack(body)?.get("state")?.jsonPrimitive?.content)
+            commits += f.bodies.last().second
+            if (commits.size == 2) 410 to """{"code":"session_ended"}"""
+            else 503 to """{"code":"sharing_source_reconnecting","retry_after_ms":4294967295}"""
+        }
+        advance(8_000)
+        await { commits.size == 2 }
+        val sample = owner.launch { tickNow(false) }
+        await { sample.isCompleted }
+        // The predecessor retired, but the successor may still confirm.
+        // A failed decoder cannot ask for a fresh session in the meantime.
+        val recovery = requireNotNull(owner.rendererFailed(502, "load failed"))
+        await { recovery.isCompleted }
+        assertTrue(f.log.contains("delete ${f.session(9)}"))
+        assertEquals(1, f.starts)
+        assertEquals(2, commits.size)
+        assertEquals(commits.first(), commits.last())
+        assertTrue(owner.retiredWhilePlaying.value)
+        assertFalse(renderer.active)
+        owner.retry()
+        replacement()
+    }
+
+    @Test fun retiredSuccessorCannotBeRestartedByQueuedRecovery() = switched {
+        owner.rendererFailed(502, "load failed")
+        owner.mediaAnswer(tv.plurx.app.data.SharedDeliveryAnswer(410, "session_ended"))
+        await { f.log.contains("delete ${f.session(9)}") }
+        assertEquals(1, f.starts)
+        assertEquals(1, commits.size)
+        assertTrue(owner.retiredWhilePlaying.value)
+        assertFalse(renderer.active)
     }
 
     @Test fun pausedReplayRestoreRetirementWaitsForExplicitPlay(): Unit = runBlocking {
