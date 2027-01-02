@@ -194,7 +194,7 @@ function enableCaptionReplacement(h) {
     PLAY_OPEN_GATE: { begin: () => ({}), current: () => true },
     cancelNextEpisodePreparation() {}, beginPlaybackPreparation: () => ({ finish() {} }),
     samePlaybackFile: (p, id) => p?.fileId === id, playbackSelection: p => p.preplay,
-    rememberPlaybackTransportIntent() {}, showSessionOpenFailure: () => true,
+    rememberPlaybackTransportIntent() {}, returnToAttachedAttempt() {}, showSessionOpenFailure: () => true,
   });
   vm.runInContext(source("player/decode-tiers.js", "beginPlayAttempt"), c);
 }
@@ -461,7 +461,7 @@ test("page hide sends one authenticated keepalive for the viewer, including a la
     const h = captionHarness(), c = h.context, start = deferred(), requests = [];
     Object.assign(c, {
       API: "/api/v1", TOKEN: "test-viewer", WATCH_CLOSE_PROMISE: Promise.resolve(), beginPlaybackPreparation() {},
-      readAfterRequest: () => ({ index: "" }), forgetReadAfter() {}, observeDiagnosticRequest() {},
+      readAfterRequest: () => ({ index: "" }), forgetReadAfter() {}, observeDiagnosticRequest() {}, releaseWaitingSessions() {},
       fetch: async (url, options) => { requests.push({ url, ...options }); return { ok: true, status: 204 }; },
     });
     for (const [file, name] of [["core/api.js", "startupRemainingHeaders"], ["core/api.js", "diagnosticRouteFor"],

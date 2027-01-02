@@ -66,7 +66,15 @@ const SHARED_ARTWORK=(()=>{
     }
     const operation={capture,importId,controller:new AbortController(),reader:null};metadataJobs.add(operation);
     try{
-    const expected=new URL(origin(capture)+"/api/v1"+path).href,response=await api(path,{raw:true,signal:operation.controller.signal});
+    const expected=new URL(origin(capture)+"/api/v1"+path).href,ask=()=>api(path,{raw:true,signal:operation.controller.signal});
+    // A 503 with Retry-After is a check that could not be made in time, not a
+    // refusal or an offline Cinema: ask again as told, once.
+    const response=await ask().catch(async error=>{
+      if(error?.status!==503||error.retryAfter==null||operation.controller.signal.aborted||!current(capture))throw error;
+      await pause(retryAfterMs(error.retryAfter),operation.controller.signal);
+      if(!current(capture))throw new Error("stale shared catalogue");
+      return ask();
+    });
     if(operation.controller.signal.aborted||!current(capture)||response.redirected||response.url!==expected){await response.body?.cancel();throw new Error("stale or redirected Shared metadata");}
     const reader=response.body?.getReader();if(!reader)throw new Error("Shared catalogue body unavailable");operation.reader=reader;
     const chunks=[];let length=0;
@@ -154,6 +162,7 @@ const SHARED_ARTWORK=(()=>{
   }
   // Retry-After is whole seconds from B; bounded so a bad header cannot park a poster.
   function retryAfterMs(value){const n=/^\d{1,3}$/.test(value??"")?Number(value):1;return Math.min(n,10)*1000;}
+  function pause(ms,signal){return new Promise((resolve,reject)=>{const timer=setTimeout(resolve,ms);signal.addEventListener("abort",()=>{clearTimeout(timer);reject(new Error("Shared retry cancelled"));},{once:true});});}
   async function download(job){
       const target=origin(job.ctx.capture)+job.ctx.row.url;
       /** @type {RequestInit} */
@@ -162,8 +171,7 @@ const SHARED_ARTWORK=(()=>{
       // A 429 is the Source saying "rendering, ask again", not a failure: wait as told, once.
       if(response.status===429&&live(job.ctx)){
         await response.body?.cancel();
-        const wait=retryAfterMs(response.headers.get("retry-after"));
-        await new Promise((resolve,reject)=>{const timer=setTimeout(resolve,wait);job.controller.signal.addEventListener("abort",()=>{clearTimeout(timer);reject(new Error("Shared artwork retry cancelled"));},{once:true});});
+        await pause(retryAfterMs(response.headers.get("retry-after")),job.controller.signal);
         if(!live(job.ctx))throw new Error("stale Shared artwork");
         response=await fetch(target,init);job.response=response;
       }

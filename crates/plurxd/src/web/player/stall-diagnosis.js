@@ -945,7 +945,7 @@ function retryPlayback(){
     PENDING_ATTEMPT_REASON="retry";
     return play(p.fileId,p.title||"",targetMs,p.knownDur||0,p.meta,null,retry);
   }
-  raisePlaybackSurface("owner_recovery_step",{title:"Retrying…",detail:null});
+  // The reopen says "Preparing the stream…" under its own attempt.
   return seekTo(t,true,null,true,null,{stallRetry:true});
 }
 async function stallDiagnose(sourceOwner=null){

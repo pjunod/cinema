@@ -1013,6 +1013,7 @@ function nativeObservationSurface(h,{pendingSeek=false}={}){
   getVideoPlaybackQuality:()=>({totalVideoFrames:decoded}),pause(){pauses++;}});
  ctx.document.hidden=false;
  Object.assign(ctx,{PERSISTENT_STALL_MS:8000,PLAYBACK_SAMPLING_PERIOD_MS:500,
+  describePlaybackVideoFrameRequest:()=>'request=9000ms',
   streamHasVideo:()=>true,samplePreparedSwitchFrames(){},watchPlaybackSeekTelemetry(){},
   bufferRunway:()=>50,persistentWait(){recoveries++;return Promise.resolve();},
   reportTtff(){},clearStall(){},finishStallRecovery(){},playbackSeekBufferCovers:()=>true,
@@ -1049,7 +1050,7 @@ test('native observation deadline leaves advancing transport running with a nonb
  assert.equal(h.ctx.hlsStartupIncomplete(h.player),false,'the concluded observation is distinct from presentation or exhaustion');
  assert.equal(o.state.presenting,false);assert.equal(o.state.presentingSince,null);
  assert.equal(o.surface.kind,'banner');assert.equal(o.surface.class,'degraded');
- assert.deepEqual(Array.from(o.surface.actions),['retry','close']);
+ assert.deepEqual(Array.from(o.surface.actions),[],'a notice about a running stream offers nothing that would end it');
  assert.equal(o.surface.input_failed,false);
  assert.equal(o.state.faults.length,1,'the exact owned observational progress faults were withdrawn');
  assert.deepEqual(surfaceEvents.filter(entry=>entry.event==='surface_cleared')
