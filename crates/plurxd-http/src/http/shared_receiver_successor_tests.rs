@@ -1069,12 +1069,20 @@ async fn shared_processed_offer_waits_for_first_frame_and_is_one_shot() {
     );
     let rendering = request(&generation(&predecessor), 2, selection());
     let digest = selection().desired().digest();
-    assert_eq!(
-        actor
-            .observe_ask(&state, &rendering, true)
-            .map(|dispatch| dispatch.digest),
-        Some(digest.clone())
-    );
+    let dispatch = actor
+        .observe_ask(&state, &rendering, true)
+        .expect("upgrade");
+    assert_eq!(dispatch.digest, digest);
+    // This isolated actor has no live import. An unavailable policy declines
+    // the upgrade without losing the explanation for the current generation.
+    actor
+        .stage_successor(&state, &rendering, None, dispatch)
+        .await;
+    assert!(actor
+        .processed_upgrade_skip(&generation(&predecessor))
+        .expect("missing policy decline")
+        .reason
+        .contains("playback limits"));
     let built: Value = serde_json::from_str(
         &successor_request(
             &predecessor.intent.recipe.request_json,

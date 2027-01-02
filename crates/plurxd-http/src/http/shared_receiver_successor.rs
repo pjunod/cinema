@@ -731,6 +731,11 @@ impl ReceiverStartActor {
             .share_import_limits(self.0.intent.scope.import_id)
             .await
         else {
+            if processed_upgrade {
+                self.record_processed_skip(
+                    "Receiver could not check playback limits for this share.",
+                );
+            }
             return;
         };
         let limits = policy.local.effective;

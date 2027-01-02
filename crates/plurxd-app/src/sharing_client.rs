@@ -179,7 +179,7 @@ fn dial_delay(index: usize, count: usize) -> Duration {
         .min(Duration::from_millis(250))
         .saturating_mul(group)
 }
-// T7: C5 grant and decision replies stay closed for unadvertised peers.
+// T7: C5 reply extensions require an explicit Receiver affirmation.
 pub const PLAYBACK_LIMITS_FEATURE: &str = "playback_limits_v1";
 pub const PLAYBACK_LIMITS_HEADER: &str = "x-plurx-receiver-limits";
 pub const SOURCE_FEATURES: &[&str] = &[
@@ -619,9 +619,8 @@ impl PeerConnection {
             if payload.is_some() {
                 request = request.header(header::CONTENT_TYPE, "application/json");
             }
-            if self.playback_limits
-                && (path == "/sharing/v1/grant" || matches!(budget, ResponseBudget::Decision))
-            {
+            // T11 enables decision affirmation together with its reply decoder.
+            if self.playback_limits && path == "/sharing/v1/grant" {
                 request = request.header(PLAYBACK_LIMITS_HEADER, "v1");
             }
             if matches!(budget, ResponseBudget::Catalogue) {
@@ -1205,6 +1204,19 @@ mod tests {
                     async move {
                         let path = request.uri().to_string();
                         let auth = request.headers().contains_key(header::AUTHORIZATION);
+                        // A capable Source sends the extended envelope exactly when
+                        // asked. An affirmation before decoder support breaks case 0.
+                        let mut payload = payload;
+                        if path.ends_with("/decision")
+                            && request
+                                .headers()
+                                .get(PLAYBACK_LIMITS_HEADER)
+                                .is_some_and(|v| v == "v1")
+                        {
+                            payload["limits"] = serde_json::json!(
+                                plurx_core::sharing_limits::LimitsBlock::default()
+                            );
+                        }
                         let body = request
                             .into_body()
                             .collect()
@@ -1282,6 +1294,7 @@ mod tests {
                 StatusCode::OK
             };
             let (mut peer, requests, server) = fixture(status, payload).await;
+            peer.playback_limits = true;
             assert_eq!(
                 peer.file_decision(&credential, &input).await.is_ok(),
                 case == 0,

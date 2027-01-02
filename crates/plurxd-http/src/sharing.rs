@@ -1310,6 +1310,24 @@ impl PeerEndpointManifest {
         }
     }
 }
+/// Source observations are display hints. Failure to cache one must not
+/// interrupt assignment, endpoint discovery or an already committed claim.
+async fn cache_source_limits(
+    state: &AppState,
+    import: &plurx_core::sharing::ImportSummary,
+    grant: uuid::Uuid,
+    limits: Option<plurx_core::sharing_limits::SharedPlaybackLimits>,
+) {
+    if state
+        .store
+        .observe_source_limits(import.id, import.claim_id, grant, limits)
+        .await
+        .is_err()
+    {
+        tracing::debug!(import_id = %import.id, "could not cache Source limits, retrying on refresh");
+    }
+}
+
 impl SharingManager {
     /// The end outbox: tell the Source that an import deleted here has ended.
     /// A `disabled` import that still holds its grant id has not been
@@ -1449,12 +1467,13 @@ impl SharingManager {
         if grant.state != "active" {
             return Err(PeerError::Unavailable);
         }
-        let limits = grant.observed_limits(&identity);
-        state
-            .store
-            .observe_source_limits(import.summary.id, import.summary.claim_id, grant.id, limits)
-            .await
-            .map_err(|_| PeerError::Unavailable)?;
+        cache_source_limits(
+            state,
+            &import.summary,
+            grant.id,
+            grant.observed_limits(&identity),
+        )
+        .await;
         // Retried on the next refresh; the connection itself is fine.
         if let Err(error) = crate::sharing_first_viewer::assign(
             state,
@@ -1731,17 +1750,8 @@ impl SharingManager {
                 if result != MutationOutcome::Applied {
                     return Err(PeerError::Unavailable);
                 }
-                if grant_state == "active" && source_limits.is_some() {
-                    state
-                        .store
-                        .observe_source_limits(
-                            import.summary.id,
-                            import.summary.claim_id,
-                            grant_id,
-                            source_limits,
-                        )
-                        .await
-                        .map_err(authority_error)?;
+                if grant_state == "active" {
+                    cache_source_limits(state, &import.summary, grant_id, source_limits).await;
                 }
             }
             "pending" | "expired" | "revoked" | "disabled" => {
