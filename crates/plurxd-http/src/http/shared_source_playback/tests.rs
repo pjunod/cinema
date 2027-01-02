@@ -7030,6 +7030,41 @@ fn parse(value: &Value) -> Result<SourceStartInput, ApiError> {
         "9223372036854775807",
     )
 }
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shared_link_start_passes_receiver_rate_to_producer() {
+    let fixture = real_source_start_fixture().await;
+    // An explicit copy still needs the link for producer timing, independent
+    // of Auto. A subsequent unmeasured Start must carry no estimate.
+    for down in [Some(37_123_u32), None] {
+        let mut wire: Value = serde_json::from_slice(&fixture.request).unwrap();
+        if let Some(down_kbps) = down {
+            wire["link"] = json!({"down_kbps": down_kbps, "age_ms": 250});
+        }
+        let input = parse_start_request(
+            &serde_json::to_vec(&wire).unwrap(),
+            fixture.reference.item_id.as_str(),
+            fixture.reference.file_id.as_str(),
+        )
+        .expect("valid peer Start");
+        let prepared = Box::pin(direct::prepare_source_start(
+            &fixture.state,
+            &fixture.headers,
+            input.reference,
+            input.session,
+            false,
+            false,
+        ))
+        .await
+        .expect("authorized Source Start");
+        let direct::PreparedSourceStart::Hls(prepared) = prepared else {
+            panic!("expected an HLS producer");
+        };
+        assert!(prepared.copies_video());
+        assert_eq!(prepared.link_down_kbps, down);
+    }
+    fixture.shutdown().await;
+}
+
 #[test]
 fn shared_link_start_keeps_peer_evidence_out_of_client_fields() {
     let mut wire = fixture();

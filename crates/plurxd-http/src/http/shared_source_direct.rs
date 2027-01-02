@@ -328,6 +328,9 @@ pub(super) async fn prepare_source_start(
             .await
             .map(|prepared| PreparedSourceStart::Direct(Box::new(prepared)));
     }
+    // The producer sizes its start window and rolling bank even for a
+    // manually selected copy. Keep the raw peer rate separate from Auto.
+    let link_down_kbps = session.shared_link.map(|link| link.down_kbps);
     let mut prepared = Box::pin(super::super::hls::prepare_source_playback(
         state, headers, reference, session,
     ))
@@ -342,6 +345,7 @@ pub(super) async fn prepare_source_start(
             _ => SourceStartFailure::Unavailable,
         }
     })?;
+    prepared.link_down_kbps = link_down_kbps;
     if dolby_vision_withheld && plurx_core::playback::is_dolby_vision(prepared.file()) {
         prepared.add_plan_note(super::receiver_presentation::DOLBY_VISION_WITHHELD_NOTE);
     }
