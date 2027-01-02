@@ -22,6 +22,8 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import tv.plurx.app.data.*
 import tv.plurx.app.ui.components.TvButton
 import tv.plurx.app.ui.components.TvTextButton
@@ -198,6 +200,7 @@ internal class PlaybackPolicyState {
     var draft by mutableStateOf<SharedDefaults?>(null)
     var revision by mutableLongStateOf(0L)
         private set
+    private val refresh = Mutex()
     var saving by mutableStateOf(false)
     var conflict by mutableStateOf(false)
         private set
@@ -216,19 +219,28 @@ internal class PlaybackPolicyState {
         saved = value
     }
 
-    suspend fun reconcile(client: SharedSharingManagementClient) {
+    suspend fun reconcile(client: SharedSharingManagementClient, confirmInitial: Boolean = false) {
         if (saving) return
         val request = revision
-        try {
-            val result = client.defaults()
-            client.requireCurrent()
-            if (!saving && revision == request) accept(result, replaceDraft = false)
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            if (!saving && revision == request) {
-                saved = null
-                conflict = true
+        refresh.withLock {
+            // Several rows may discover the same mismatch. A newer save or successful
+            // confirmation supersedes the other comparisons made at this revision.
+            if (saving || revision != request || saved == null || (confirmInitial && revision != 0L)) return
+            try {
+                val result = client.defaults()
+                client.requireCurrent()
+                if (saving || revision != request) return
+                accept(result, replaceDraft = false)
+                // A GET dispatched after *both* initial responses also settles the case
+                // where the defaults were right all along and the share GET was late.
+                if (confirmInitial && revision == request) revision++
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                if (!saving && revision == request) {
+                    saved = null
+                    conflict = true
+                }
             }
         }
     }
@@ -368,6 +380,13 @@ internal fun ShareLimitsRow(
     Column(Modifier.fillMaxWidth().focusGroup(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         val defaults = policies.saved
         val current = row
+        val mismatch = current != null && defaults != null && policies.revision == 0L &&
+            current.withDefaults(defaults, source).effective != current.effective
+        if (mismatch && !policies.saving) {
+            // Initial requests can complete in either order, including while a user
+            // is already editing. Refresh policy only; never reload the share draft.
+            LaunchedEffect(client, current) { policies.reconcile(client, confirmInitial = true) }
+        }
         if (current != null) {
             val shown = if (rowRevision == policies.revision) current else current.withDefaults(defaults, source)
             ShareLimitsSummary(name, source, shown)
@@ -376,21 +395,14 @@ internal fun ShareLimitsRow(
             before()
             if (current != null && !editing) TvTextButton(
                 modifier = Modifier.focusRequester(trigger), enabled = !busy && !stale,
-                onClick = {
-                    editing = true
-                    // A concurrent administrator can change the inherited fields between
-                    // the two initial reads. Check only a conflicting inherited label.
-                    if (policies.revision == 0L && current.withDefaults(defaults, source).effective != current.effective) {
-                        scope.launch { policies.reconcile(client) }
-                    }
-                },
+                onClick = { editing = true },
             ) { Text("Limits") }
             after()
         }
         if (editing && current != null) {
             OutlinedCard(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    ShareLimitsEditor(name, source, current, defaults, draft, busy, stale,
+                    ShareLimitsEditor(name, source, current, defaults.takeUnless { mismatch }, draft, busy, stale,
                         change = { draft = it }, save = { scope.launch { update(true) } },
                         cancel = { editing = false; draft = current.limits })
                 }

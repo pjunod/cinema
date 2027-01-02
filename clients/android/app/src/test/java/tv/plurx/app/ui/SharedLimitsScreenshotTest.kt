@@ -39,7 +39,9 @@ class SharedLimitsScreenshotTest {
     private fun id(name: String) = "11111111-1111-4111-8111-11111111111" + names.indexOf(name)
     @Volatile private var savedDefaults: String? = null
     @Volatile private var remoteShare: String? = null
-    @Volatile private var heldSnapshot = false
+    @Volatile private var danaSnapshot: String? = null
+    private val shareWrites = java.util.concurrent.atomic.AtomicInteger()
+    private val defaultsReads = java.util.concurrent.atomic.AtomicInteger()
     private val started = java.util.concurrent.CountDownLatch(1)
     private val finishRead = java.util.concurrent.CountDownLatch(1)
     private var workers: java.util.concurrent.ExecutorService? = null
@@ -49,7 +51,7 @@ class SharedLimitsScreenshotTest {
         val key = names.firstOrNull { path.endsWith("/${id(it)}/limits") }
         val code = "0123456789abcdef"
         return when {
-            key == "dana" && heldSnapshot -> """{"limits":null,"effective":{"max_height":720},"generation":1}"""
+            key == "dana" && danaSnapshot != null -> requireNotNull(danaSnapshot)
             key == "rob" && remoteShare != null -> requireNotNull(remoteShare)
             key != null -> data.getValue(if ("exports" in path) "exports" else "imports").jsonObject.getValue(key).toString()
             path.endsWith("/sharing/limits") -> savedDefaults ?: data.getValue("defaults").toString()
@@ -108,23 +110,46 @@ class SharedLimitsScreenshotTest {
         compose.onAllNodesWithText("Requested 480p").assertCountEquals(6)
     }
 
-    private fun management(holdDana: Boolean = false, holdDefaults: Boolean = false) {
+    private fun sourceHeight(height: Int): String {
+        val defaults = data.getValue("defaults").jsonObject
+        val source = defaults.getValue("source_default").jsonObject
+        return JsonObject(defaults + ("source_default" to JsonObject(source + ("max_height" to JsonPrimitive(height))))).toString()
+    }
+
+    private fun save720p() {
+        compose.onAllNodesWithText("1080p  ▾")[0].performScrollTo().performClick()
+        compose.onNodeWithText("720p").performClick()
+        compose.onAllNodesWithText("Save limits")[0].performScrollTo().performClick()
+        rig.await("720p  ▾")
+        compose.waitUntil(12_000) {
+            rig.settle()
+            savedDefaults != null && compose.onAllNodesWithText("Save limits")[0].fetchSemanticsNode().config
+                .contains(androidx.compose.ui.semantics.SemanticsProperties.Disabled)
+        }
+    }
+
+    private fun management(holdDana: Boolean = false, holdDefaults: Boolean = false, holdCheck: Boolean = false) {
         val calls = java.util.concurrent.CopyOnWriteArrayList<String>()
         val http = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
-        if (holdDana || holdDefaults) {
+        if (holdDana || holdDefaults || holdCheck) {
             workers = java.util.concurrent.Executors.newFixedThreadPool(3)
             http.executor = workers
         }
         http.createContext("/") { exchange ->
             calls += exchange.requestURI.path
+            if (exchange.requestMethod == "PUT" && exchange.requestURI.path.endsWith("/limits") &&
+                !exchange.requestURI.path.endsWith("/sharing/limits")) shareWrites.incrementAndGet()
+            if (exchange.requestMethod == "GET" && exchange.requestURI.path.endsWith("/sharing/limits")) {
+                defaultsReads.incrementAndGet()
+            }
             if (rejectNextRead && exchange.requestMethod == "GET" && exchange.requestURI.path.endsWith("/sharing/limits")) {
                 rejectNextRead = false
                 exchange.sendResponseHeaders(503, -1)
                 exchange.close()
                 return@createContext
             }
-            if (holdDefaults && exchange.requestMethod == "GET" && exchange.requestURI.path.endsWith("/sharing/limits") &&
-                started.count > 0L) {
+            if ((holdDefaults && defaultsReads.get() == 1 || holdCheck && defaultsReads.get() == 2) &&
+                exchange.requestMethod == "GET" && exchange.requestURI.path.endsWith("/sharing/limits") && started.count > 0L) {
                 val snapshot = endpoint(exchange.requestURI.path)
                 started.countDown()
                 check(finishRead.await(30, java.util.concurrent.TimeUnit.SECONDS))
@@ -199,41 +224,90 @@ class SharedLimitsScreenshotTest {
     }
 
     @Test @Config(qualifiers = "sw800dp-w1280dp-h1400dp-port-mdpi")
+    fun openEditorSeesNewerShareWhenOldDefaultsArriveLast() {
+        danaSnapshot = """{"limits":null,"effective":{"max_height":720},"generation":18}"""
+        management(holdDefaults = true)
+        assertTrue(started.await(5, java.util.concurrent.TimeUnit.SECONDS))
+        compose.onAllNodesWithText("Limits")[3].performScrollTo().performClick()
+        rig.await("Limits for Dana's Cinema")
+        compose.onNode(hasClickAction() and hasText("Set for this share")).performScrollTo().performClick()
+        rig.await("Reload playback limits to see inherited values.")
+        compose.onNodeWithText("Up to 720p").assertExists()
+        savedDefaults = sourceHeight(720)
+        finishRead.countDown()
+        rig.await("Use my default (720p)")
+        compose.onNodeWithText("Up to 720p").assertExists()
+        compose.onNodeWithText("Limits for Dana's Cinema").assertExists()
+        compose.onNodeWithText("Use my default (1080p)  ▾").assertDoesNotExist()
+        assertEquals(2, defaultsReads.get())
+        assertEquals(0, shareWrites.get())
+    }
+
+    @Test @Config(qualifiers = "sw800dp-w1280dp-h1400dp-port-mdpi")
+    fun lateInitialInheritedShareUsesTheReconfirmedUnchangedDefaults() {
+        savedDefaults = sourceHeight(720)
+        management(holdDana = true)
+        assertTrue(started.await(5, java.util.concurrent.TimeUnit.SECONDS))
+        rig.await("720p  ▾")
+        compose.onNodeWithText("Up to 720p").assertDoesNotExist()
+        finishRead.countDown()
+        compose.waitUntil(12_000) { rig.settle(); compose.onAllNodesWithText("Limits").fetchSemanticsNodes().size == 5 }
+        // The share response was stale. A second GET of the already displayed 720p
+        // defaults must supersede it even without a click or a change to the snapshot.
+        rig.await("Up to 720p")
+        compose.onAllNodesWithText("Limits")[3].performScrollTo().performClick()
+        rig.await("Limits for Dana's Cinema")
+        compose.onNode(hasClickAction() and hasText("Set for this share")).performScrollTo().performClick()
+        rig.await("Use my default (720p)")
+        compose.onNodeWithText("Up to 720p").assertExists()
+        assertEquals(2, defaultsReads.get())
+        assertEquals(0, shareWrites.get())
+    }
+
+    @Test @Config(qualifiers = "sw800dp-w1280dp-h1400dp-port-mdpi")
     fun lateInitialDefaultsCannotReplaceTheCurrentShareResponse() {
-        heldSnapshot = true
+        danaSnapshot = """{"limits":null,"effective":{"max_height":720},"generation":1}"""
         management(holdDefaults = true)
         assertTrue(started.await(5, java.util.concurrent.TimeUnit.SECONDS))
         // The initial GET has already read 1080p. A second admin set 720p before
         // this share was read. Hold the old snapshot until the share is visible.
         compose.onNodeWithText("Up to 720p").assertExists()
-        savedDefaults = buildJsonObject {
-            put("source_default", buildJsonObject { put("max_height", 720) })
-            put("receiver_default", buildJsonObject { put("max_bitrate_kbps", 40000) })
-        }.toString()
+        savedDefaults = sourceHeight(720)
         finishRead.countDown()
-        rig.await("1080p  ▾")
+        rig.await("720p  ▾")
         compose.onNodeWithText("Up to 720p").assertExists()
         compose.onAllNodesWithText("Limits")[3].performScrollTo().performClick()
         rig.await("Limits for Dana's Cinema")
         compose.onNode(hasClickAction() and hasText("Set for this share")).performScrollTo().performClick()
         rig.await("Use my default (720p)")
         compose.onNodeWithText("Up to 720p").assertExists()
-        assertTrue(changes.isEmpty())
+        assertEquals(0, shareWrites.get())
+    }
+
+    @Test @Config(qualifiers = "sw800dp-w1280dp-h1400dp-port-mdpi")
+    fun confirmingAnInitialConflictCannotOverwriteANewerDefaultsPut() {
+        danaSnapshot = """{"limits":null,"effective":{"max_height":720},"generation":18}"""
+        management(holdCheck = true)
+        assertTrue(started.await(5, java.util.concurrent.TimeUnit.SECONDS))
+        // The confirming GET has the old panel's 1080p. While the GET is outstanding
+        // the local administrator commits a different default.
+        save720p()
+        finishRead.countDown()
+        rig.await("Up to 720p")
+        compose.onAllNodesWithText("Limits")[3].performScrollTo().performClick()
+        rig.await("Limits for Dana's Cinema")
+        compose.onNode(hasClickAction() and hasText("Set for this share")).performScrollTo().performClick()
+        rig.await("Use my default (720p)")
+        compose.onNodeWithText("Use my default (1080p)  ▾").assertDoesNotExist()
+        assertEquals(2, defaultsReads.get())
+        assertEquals(0, shareWrites.get())
     }
 
     @Test @Config(qualifiers = "sw800dp-w1280dp-h1400dp-port-mdpi")
     fun delayedShareReadCannotUndoANewerDefaultsSave() {
         management(holdDana = true)
         assertTrue(started.await(5, java.util.concurrent.TimeUnit.SECONDS))
-        compose.onAllNodesWithText("1080p  ▾")[0].performScrollTo().performClick()
-        compose.onNodeWithText("720p").performClick()
-        compose.onAllNodesWithText("Save limits")[0].performScrollTo().performClick()
-        rig.await("720p  ▾")
-        compose.waitUntil(12_000) {
-            rig.settle()
-            savedDefaults != null && compose.onAllNodesWithText("Save limits")[0].fetchSemanticsNode().config
-                .contains(androidx.compose.ui.semantics.SemanticsProperties.Disabled)
-        }
+        save720p()
         finishRead.countDown()
         compose.waitUntil(12_000) { rig.settle(); compose.onAllNodesWithText("Limits").fetchSemanticsNodes().size == 5 }
         compose.onAllNodesWithText("Limits")[3].performScrollTo().performClick()
