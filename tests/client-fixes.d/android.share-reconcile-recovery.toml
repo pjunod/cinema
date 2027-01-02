@@ -1,0 +1,8 @@
+# After a failed defaults reconciliation or late share read, rows could retain an older inherited height.
+[[fixes]]
+id = "android.share-reconcile-recovery"
+commits = ["1d9a594823794f0c6fe528b947dd1531faaebb7f"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/SharedLimitsEditor.kt"
+source_anchor = "val requestRevision = policies.revision"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/SharedLimitsScreenshotTest.kt"
+test_anchor = "fun failedDefaultsReconciliationRecomputesSiblingsOnRecovery()"
