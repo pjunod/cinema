@@ -83,7 +83,7 @@
         "table": "proposal \u00a74.1 queue protocol trait",
         "scope": "item",
         "item": "trait BackgroundJobStore",
-        "item_sha256": "58f2717f9e2067f5b72f36a0d53aed564ef9e8b6bd82f42cb1c357b1e215ee20"
+        "item_sha256": "601a300f72f575d94d8e6106d09de4fe903a7b88688afb18be695b10afa6c4a7"
       },
       {
         "anchor": "pub struct JobToken {",
@@ -99,7 +99,7 @@
         "table": "proposal \u00a74.1 shared queue adapter",
         "scope": "item",
         "item": "impl<T: QueueSql> BackgroundJobStore for T",
-        "item_sha256": "378b8e174bd807b123878d71d77fe02e56f8f436572b10cdd6d93b2b5560675e"
+        "item_sha256": "7be19fcbf9f88ed86a9476771979939c371c95fd0e690f376df86f4c84eb9cc8"
       },
       {
         "anchor": "            || self.now_ms.saturating_sub(self.dispatched_at_ms) >= CLAIM_RESOLUTION_WINDOW_MS",
@@ -587,7 +587,7 @@
         "table": "review \u00a73 citation crates/plurx-core/src/store/sqlite/mod.rs:1267",
         "scope": "item",
         "item": "const MIGRATIONS",
-        "item_sha256": "4b7ff70acc6b39148c3a5c669df02080c8bd4515a3574bb9bc5b730b89ec8b1e"
+        "item_sha256": "414edb4d4185497705d2838067895b16b9383c9cf9d21d32d87d88c5ad170fbb"
       },
       {
         "anchor": "async fn insert_item_fenced(",
