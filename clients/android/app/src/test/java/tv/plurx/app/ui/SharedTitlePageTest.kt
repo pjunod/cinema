@@ -346,8 +346,26 @@ class SharedTitlePageTest {
             assertTrue(words().any { "Ask Dana to review the share limits" in it && "allow 4K" !in it })
         }
         assertTrue(sessions.isEmpty())
+        if (number == "07-phone") {
+            val words = words()
+            val play = words.indexOfFirst { it == "Play" }
+            val verdict = words.indexOfFirst { it.contains(expected) }
+            val selection = words.indexOfFirst { it.contains("Subtitles") }
+            val mark = words.indexOfFirst { it.contains("Mark watched") }
+            assertTrue("Phone actions: $words", play >= 0 && verdict > play && selection > verdict && mark > selection)
+        }
         keep("$number-" + if (light) "light" else "dark")
         if (!touch && example == "link_bound") {
+            assertEquals("Play", rig.focused)
+            rig.press(Key.DirectionRight)
+            assertEquals("Play original", rig.focused)
+            rig.press(Key.DirectionRight)
+            assertEquals("Audio and subtitles", rig.focused)
+            rig.press(Key.DirectionCenter)
+            awaits("German")
+            rig.pressBack()
+            rig.focus("Play original")
+            rig.press(Key.DirectionLeft)
             assertEquals("Play", rig.focused)
             rig.press(Key.DirectionRight)
             assertEquals("Play original", rig.focused)

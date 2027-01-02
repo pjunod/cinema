@@ -112,16 +112,24 @@ private fun <T : Any> LimitChoice(
 
 @Composable
 internal fun LimitFields(
-    value: SharedLimits, source: Boolean, defaults: SharedLimits? = null, entry: FocusRequester? = null, change: (SharedLimits) -> Unit,
+    value: SharedLimits, source: Boolean, defaults: SharedLimits? = null, entry: FocusRequester? = null, numbers: Boolean = true, formats: Boolean = true, change: (SharedLimits) -> Unit,
 ) {
     val inherit = defaults != null
     val policy = remember { FocusRequester() }
-    LimitChoice("Maximum resolution", value.max_height, listOf(2160, 1440, 1080, 720, 480),
-        { change(value.copy(max_height = it)) }, inherit, defaults?.max_height, entry = entry, describe = ::pixels)
-    LimitChoice("Maximum bitrate", value.max_bitrate_kbps, listOf(2L, 4L, 6L, 8L, 10L, 12L, 15L, 20L, 25L, 30L, 40L, 50L, 60L, 80L).map { it * 1000 },
-        { change(value.copy(max_bitrate_kbps = it)) }, inherit, defaults?.max_bitrate_kbps, describe = ::rate)
-    if (source) LimitChoice(if (inherit) "Streams at once" else "Streams at once, per share", value.max_streams,
-        (1..4).toList(), { change(value.copy(max_streams = it)) }, inherit, defaults?.max_streams)
+    if (numbers) {
+        LimitChoice("Maximum resolution", value.max_height, listOf(2160, 1440, 1080, 720, 480),
+            { change(value.copy(max_height = it)) }, inherit, defaults?.max_height, entry = entry, describe = ::pixels)
+        LimitChoice("Maximum bitrate", value.max_bitrate_kbps, listOf(2L, 4L, 6L, 8L, 10L, 12L, 15L, 20L, 25L, 30L, 40L, 50L, 60L, 80L).map { it * 1000 },
+            { change(value.copy(max_bitrate_kbps = it)) }, inherit, defaults?.max_bitrate_kbps, describe = ::rate)
+        if (source) LimitChoice(if (inherit) "Streams at once" else "Streams at once, per share", value.max_streams,
+            (1..4).toList(), { change(value.copy(max_streams = it)) }, inherit, defaults?.max_streams)
+        if (source && inherit) LimitChoice("Over-limit titles",
+            value.when_over_limit, listOf("convert", "dont_offer"), { change(value.copy(when_over_limit = it)) },
+            inherit, defaults?.when_over_limit ?: "convert", "Convert it on this server") {
+            if (it == "dont_offer") "Don't offer it" else "Convert it on this server"
+        }
+    }
+    if (!formats) return
     @Composable fun flag(label: String, enabled: Boolean?, fallback: Boolean?, note: String?, below: FocusRequester? = null, set: (Boolean?) -> Unit) {
         if (inherit) {
             LimitChoice(label, enabled, listOf(true, false), set, true, fallback ?: true) { if (it) "Allow" else "Don't allow" }
@@ -148,10 +156,6 @@ internal fun LimitFields(
         LimitModes("Convert it on this server", "Don't offer it", value.when_over_limit == "dont_offer", entry = policy) {
             change(value.copy(when_over_limit = if (it) "dont_offer" else "convert"))
         }
-    } else if (source) LimitChoice("Over-limit titles",
-        value.when_over_limit, listOf("convert", "dont_offer"), { change(value.copy(when_over_limit = it)) },
-        inherit, defaults?.when_over_limit ?: "convert", "Convert it on this server") {
-        if (it == "dont_offer") "Don't offer it" else "Convert it on this server"
     }
 }
 
@@ -187,38 +191,77 @@ internal fun DefaultLimitFields(value: SharedDefaults, entry: FocusRequester, ch
     Text("Applies to everyone on this server. Each person can still pick a lower Quality on their own device. The other Cinema's limits apply as well; the stricter one wins.")
 }
 
+/** Share replies own their effective policy. Only a later defaults save can supersede it. */
+internal class PlaybackPolicyState {
+    var saved by mutableStateOf<SharedDefaults?>(null)
+        private set
+    var draft by mutableStateOf<SharedDefaults?>(null)
+    var revision by mutableLongStateOf(0L)
+        private set
+    var saving by mutableStateOf(false)
+    var conflict by mutableStateOf(false)
+        private set
+
+    fun accept(value: SharedDefaults, replaceDraft: Boolean) {
+        if (saved != null && saved != value) revision++
+        if (replaceDraft || draft == saved) {
+            draft = value
+            conflict = false
+        } else if (saved != value) {
+            conflict = true
+        }
+        saved = value
+    }
+
+    suspend fun reconcile(client: SharedSharingManagementClient) {
+        if (saving) return
+        val request = revision
+        try {
+            val result = client.defaults()
+            client.requireCurrent()
+            if (!saving && revision == request) accept(result, replaceDraft = false)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            if (!saving && revision == request) {
+                saved = null
+                conflict = true
+            }
+        }
+    }
+}
+
 @Composable
-internal fun PlaybackDefaults(entry: FocusRequester, onSaved: (SharedDefaults) -> Unit) {
+internal fun PlaybackDefaults(entry: FocusRequester, policies: PlaybackPolicyState) {
     val client = remember(Session.playbackAuthorization().generation) { SharedSharingManagementClient.create() }
-    var saved by remember(client) { mutableStateOf<SharedDefaults?>(null) }
-    var draft by remember(client) { mutableStateOf<SharedDefaults?>(null) }
-    var saving by remember { mutableStateOf(false) }
+    val saved = policies.saved
+    val draft = policies.draft
+    val saving = policies.saving
     var error by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
     suspend fun update(value: SharedDefaults?) {
-        saving = true
+        policies.saving = true
         try {
             val result = client.defaults(value)
             client.requireCurrent()
-            saved = result
-            draft = result
-            onSaved(result)
+            policies.accept(result, replaceDraft = true)
             error = null
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
             error = if (value == null) "Couldn't load playback limits." else "Couldn't save limits."
-        } finally { saving = false }
+        } finally { policies.saving = false }
     }
     LaunchedEffect(client) { update(null) }
     OutlinedCard(Modifier.fillMaxWidth().focusGroup()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             val current = draft
             if (current != null) {
-                DefaultLimitFields(current, entry) { if (!saving) draft = it }
-                TvButton(enabled = !saving && saved != current, onClick = { scope.launch { update(current) } }) { Text("Save limits") }
+                DefaultLimitFields(current, entry) { if (!saving) policies.draft = it }
+                TvButton(enabled = !saving && !policies.conflict && saved != current, onClick = { scope.launch { update(current) } }) { Text("Save limits") }
             } else Text("Playback limits", style = MaterialTheme.typography.titleLarge)
-            error?.let {
+            val issue = error ?: "Playback defaults changed or could not be checked. Reload before overwriting them.".takeIf { policies.conflict }
+            issue?.let {
                 Text(it, color = MaterialTheme.colorScheme.error)
                 TvTextButton(onClick = { scope.launch { update(null) } }, enabled = !saving) { Text("Reload limits") }
             }
@@ -269,8 +312,12 @@ internal fun ShareLimitsSummary(name: String, source: Boolean, row: ShareLimitsR
 }
 
 @Composable
-internal fun ShareLimitsRow(id: String, name: String, source: Boolean, defaults: SharedDefaults?) {
+internal fun ShareLimitsRow(
+    id: String, name: String, source: Boolean, policies: PlaybackPolicyState,
+    before: @Composable () -> Unit, after: @Composable () -> Unit,
+) {
     val client = remember(id, source, Session.playbackAuthorization().generation) { SharedSharingManagementClient.create() }
+    var rowRevision by remember(client) { mutableLongStateOf(0L) }
     var row by remember(client) { mutableStateOf<ShareLimitsReply?>(null) }
     var editing by remember(client) { mutableStateOf(false) }
     var draft by remember(client) { mutableStateOf<SharedLimits?>(null) }
@@ -284,6 +331,11 @@ internal fun ShareLimitsRow(id: String, name: String, source: Boolean, defaults:
         try {
             val result = client.limits(id, source, if (save) requireNotNull(row).update(draft) else null)
             client.requireCurrent()
+            // Refresh inherited labels after a conflict or mutation, but keep the exact reply
+            // and generation from this request. Other open editors own their drafts.
+            if (save || stale || row != null) policies.reconcile(client)
+            client.requireCurrent()
+            rowRevision = policies.revision
             row = result
             draft = result.limits
             editing = false
@@ -307,22 +359,31 @@ internal fun ShareLimitsRow(id: String, name: String, source: Boolean, defaults:
         wasEditing = editing
     }
     LaunchedEffect(client) { update(false) }
-    OutlinedCard(Modifier.fillMaxWidth().focusGroup()) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            val current = row
-            if (current != null) {
-                ShareLimitsSummary(name, source, current.withDefaults(defaults, source))
-                if (editing) {
-                    HorizontalDivider()
+    Column(Modifier.fillMaxWidth().focusGroup(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        val defaults = policies.saved
+        val current = row
+        if (current != null) {
+            val shown = if (rowRevision == policies.revision) current else current.withDefaults(defaults, source)
+            ShareLimitsSummary(name, source, shown)
+        }
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            before()
+            if (current != null && !editing) TvTextButton(modifier = Modifier.focusRequester(trigger), onClick = { editing = true },
+                enabled = !busy && !stale) { Text("Limits") }
+            after()
+        }
+        if (editing && current != null) {
+            OutlinedCard(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     ShareLimitsEditor(name, source, current, defaults, draft, busy, stale,
                         change = { draft = it }, save = { scope.launch { update(true) } },
                         cancel = { editing = false; draft = current.limits })
-                } else TvTextButton(modifier = Modifier.focusRequester(trigger), onClick = { editing = true }, enabled = !busy && !stale) { Text("Limits") }
+                }
             }
-            error?.let {
-                Text(it, color = MaterialTheme.colorScheme.error)
-                TvTextButton(onClick = { scope.launch { update(false) } }, enabled = !busy) { Text("Reload limits") }
-            }
+        }
+        error?.let {
+            Text(it, color = MaterialTheme.colorScheme.error)
+            TvTextButton(onClick = { scope.launch { update(false) } }, enabled = !busy) { Text("Reload limits") }
         }
     }
 }
@@ -342,7 +403,18 @@ internal fun ShareLimitsEditor(
     draft?.let { value ->
         val base = defaults?.forSide(source)
         if (base == null) Text("Reload playback limits to see inherited values.")
-        else LimitFields(value, source, base) { if (!busy) change(it) }
+        else BoxWithConstraints(Modifier.fillMaxWidth()) {
+            if (maxWidth >= 840.dp) {
+                Row(horizontalArrangement = Arrangement.spacedBy(24.dp)) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        LimitFields(value, source, base, numbers = true, formats = false) { if (!busy) change(it) }
+                    }
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        LimitFields(value, source, base, numbers = false) { if (!busy) change(it) }
+                    }
+                }
+            } else Column { LimitFields(value, source, base) { if (!busy) change(it) } }
+        }
     }
     Text(if (source) "Applies from the next title they start." else "Applies from the next title you start.")
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

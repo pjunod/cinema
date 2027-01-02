@@ -38,10 +38,13 @@ class SharedLimitsScreenshotTest {
     private val names = listOf("maya", "tom", "alex", "dana", "rob")
     private fun id(name: String) = "11111111-1111-4111-8111-11111111111" + names.indexOf(name)
     @Volatile private var savedDefaults: String? = null
+    @Volatile private var remoteShare: String? = null
+    private val changes = java.util.concurrent.CopyOnWriteArrayList<JsonObject>()
     private fun endpoint(path: String): String {
         val key = names.firstOrNull { path.endsWith("/${id(it)}/limits") }
         val code = "0123456789abcdef"
         return when {
+            key == "rob" && remoteShare != null -> requireNotNull(remoteShare)
             key != null -> data.getValue(if ("exports" in path) "exports" else "imports").jsonObject.getValue(key).toString()
             path.endsWith("/sharing/limits") -> savedDefaults ?: data.getValue("defaults").toString()
             "/sharing/imports/" in path && (path.endsWith("/assignments") || path.endsWith("/libraries")) -> {
@@ -77,6 +80,28 @@ class SharedLimitsScreenshotTest {
         }
     }
 
+    @Test @Config(qualifiers = "sw800dp-w1280dp-h1400dp-port-mdpi")
+    fun manualQualityDisclosesUnknownLimitsInEveryPreviewLayout() {
+        val sample = sampleDecision("link_bound")
+        val old = listOf(true, false).map { measured ->
+            val decision = SharedDecision.decode(JsonObject(sample.wire.filterKeys {
+                it != "limits" && (measured || it != "fit")
+            }).toString())
+            decision.preview("Tom", PlaybackQuality.Q480).also {
+                org.junit.Assert.assertNull(it.fit)
+                assertTrue(it.title.contains("480p"))
+            }
+        }
+        rig.host { PlurxTheme(ThemeId.Classic, mode) { Surface {
+            androidx.compose.foundation.layout.Column {
+                for (layout in PreviewLayout.entries) for (preview in old) PlayPreviewCard(preview, layout) {}
+            }
+        } } }
+        rig.settle()
+        compose.onAllNodesWithText(LegacyLimits, substring = true).assertCountEquals(6)
+        compose.onAllNodesWithText("Requested 480p").assertCountEquals(6)
+    }
+
     private fun management() {
         val calls = java.util.concurrent.CopyOnWriteArrayList<String>()
         val http = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
@@ -84,6 +109,14 @@ class SharedLimitsScreenshotTest {
             calls += exchange.requestURI.path
             if (exchange.requestMethod == "PUT" && exchange.requestURI.path.endsWith("/sharing/limits")) {
                 savedDefaults = exchange.requestBody.bufferedReader().use { it.readText() }
+            }
+            if (exchange.requestMethod == "PUT" && exchange.requestURI.path.endsWith("/${id("rob")}/limits")) {
+                changes += Json.parseToJsonElement(exchange.requestBody.bufferedReader().use { it.readText() }).jsonObject
+                if (changes.size == 1) {
+                    exchange.sendResponseHeaders(409, -1)
+                    exchange.close()
+                    return@createContext
+                }
             }
             val bytes = endpoint(exchange.requestURI.path).toByteArray()
             exchange.responseHeaders.add("Content-Type", "application/json")
@@ -164,6 +197,47 @@ class SharedLimitsScreenshotTest {
     }
 
     @Test @Config(qualifiers = "sw800dp-w1280dp-h1400dp-port-mdpi")
+    fun newerShareRepliesWinAfterConflictReloadAndOverrideReset() {
+        management()
+        fun remote(height: Int, generation: Int, override: Boolean) {
+            savedDefaults = buildJsonObject {
+                put("source_default", buildJsonObject { put("max_height", height) })
+                put("receiver_default", buildJsonObject { put("max_bitrate_kbps", 40000) })
+            }.toString()
+            remoteShare = buildJsonObject {
+                put("generation", generation)
+                put("limits", if (override) buildJsonObject { put("max_streams", 1) } else JsonNull)
+                put("effective", buildJsonObject {
+                    put("max_height", height)
+                    if (override) put("max_streams", 1)
+                })
+            }.toString()
+        }
+        fun reset() {
+            compose.onAllNodesWithText("Limits")[4].performScrollTo().performClick()
+            rig.await("Limits for Rob's Cinema")
+            compose.onNodeWithText("Use my default").performScrollTo().performClick()
+            compose.onAllNodesWithText("Save limits")[1].performScrollTo().performClick()
+        }
+        remote(720, 4, true)
+        reset()
+        rig.await("Reload limits")
+        compose.onNodeWithText("Reload limits").performScrollTo().performClick()
+        rig.await("Up to 720p")
+        compose.onAllNodesWithText("Limits")[4].performScrollTo().performClick()
+        rig.await("Use my default (720p)")
+        remote(480, 5, false)
+        compose.onNodeWithText("Use my default").performScrollTo().performClick()
+        compose.onAllNodesWithText("Save limits")[1].performScrollTo().performClick()
+        rig.await("Up to 480p")
+        // Both the reset share and the existing default-backed share now inherit 480p.
+        compose.onAllNodesWithText("Up to 480p").assertCountEquals(2)
+        compose.onNodeWithText("480p  ▾").assertExists()
+        assertEquals(listOf("3", "4"), changes.map { it.getValue("generation").jsonPrimitive.content })
+        assertTrue(changes.all { it.getValue("limits") == JsonNull })
+    }
+
+    @Test @Config(qualifiers = "sw800dp-w1280dp-h1400dp-port-mdpi")
     fun managementPages() {
         management()
         capture("01", "Playback limits")
@@ -195,7 +269,9 @@ class SharedLimitsScreenshotTest {
         rig.press(Key.DirectionRight)
         assertTrue(rig.focused.contains("Don't offer it"))
         rig.press(Key.DirectionCenter)
-        reach("Limits")
+        reach("Viewers")
+        rig.press(Key.DirectionRight)
+        assertEquals("Limits", rig.focused)
         rig.press(Key.DirectionCenter)
         rig.await("Limits for Maya's Cinema")
         reach("Use my default")
@@ -206,7 +282,8 @@ class SharedLimitsScreenshotTest {
         rig.press(Key.DirectionCenter)
         rig.settle()
         reach("Libraries")
-        reach("Limits")
+        rig.press(Key.DirectionRight)
+        assertEquals("Limits", rig.focused)
         rig.press(Key.DirectionCenter)
         rig.await("Limits for Dana's Cinema")
         reach("Use my default")

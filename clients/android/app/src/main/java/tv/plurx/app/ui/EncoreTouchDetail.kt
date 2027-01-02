@@ -280,13 +280,17 @@ internal fun EncoreTouchDetail(
             }
         } else {
             MainAction(Modifier.fillMaxWidth(), concise = false)
-            if (secondary.isNotEmpty()) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) { secondary.forEach { it(Modifier.weight(1f)) } }
         }
         if (video != null && shared != null) SharedPlayPreview(vm, shared, video, tracks)
+        if (!wide && video != null) TouchSelectionLine(encoreSelection(video, tracks)) { trackTab = 0; panel = DetailPanel.Tracks }
+        if (!wide && secondary.isNotEmpty()) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                secondary.forEach { it(Modifier.weight(1f)) }
+            }
+        }
         notice?.let { Text(it, color = Muted, style = MaterialTheme.typography.bodyMedium) }
         download?.error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium) }
         if (binge?.context?.kind == "episode") BingeSkipButton(vm, binge)
-        if (!wide) video?.let { TouchSelectionLine(encoreSelection(it, tracks)) { trackTab = 0; panel = DetailPanel.Tracks } }
     }
 
     @Composable

@@ -95,14 +95,14 @@ internal fun SharedSharingManagementScreen(onBack: () -> Unit) {
     LaunchedEffect(draftRevision) {
         if (secrets.snapshot() == null) { networkWaiting = false; networkLinks = emptyList(); imports = emptyList(); unmanagedImports = emptyList(); exports = emptyList(); invitationId = null; editingExport = null; editingImport = null; editingEndpoints = null; confirmation = null }
     }
-    var defaults by remember(draft != null) { mutableStateOf<SharedDefaults?>(null) }
+    val policies = remember(draft != null, Session.playbackAuthorization().generation) { PlaybackPolicyState() }
     LaunchedEffect(Unit) { load() }
     BackHandler { secrets.leave(); onBack() }
     Column(Modifier.fillMaxSize().windowInsetsPadding(safeDisplayInsets()).verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         val entry = remember { FocusRequester() }
         val back = remember { FocusRequester() }
         tv.plurx.app.ui.components.RequestInitialFocus(back, reinforce = false)
-        TextButton(modifier = Modifier.focusRequester(back).focusProperties { if (defaults != null) down = entry },
+        TextButton(modifier = Modifier.focusRequester(back).focusProperties { if (policies.draft != null) down = entry },
             onClick = { secrets.leave(); onBack() }) { Text("Back") }
         Text("Sharing management", style = MaterialTheme.typography.headlineMedium)
         if (draft == null) Text("Sharing authorization changed or was refused. Leave and reopen management.")
@@ -122,7 +122,7 @@ internal fun SharedSharingManagementScreen(onBack: () -> Unit) {
                 networkLinks.forEach { share -> TextButton(onClick = { uriHandler.openUri(share.url) }) { Text("Authorize connection to ${share.fqdn}") } }
                 TextButton(onClick = { networkWaiting = false; networkLinks = emptyList() }) { Text("Cancel connection") }
             }
-            PlaybackDefaults(entry, onSaved = { defaults = it })
+            PlaybackDefaults(entry, policies)
             Text("Libraries shared with you", style = MaterialTheme.typography.titleLarge)
             Text("From other Cinemas. Choose who on this server can watch each one.")
             imports.forEach { row ->
@@ -132,7 +132,15 @@ internal fun SharedSharingManagementScreen(onBack: () -> Unit) {
                 }
                 if (row.`import`.state == "active") key(row.`import`.id) {
                     ImportScopeSummary(row.`import`)
-                    ShareLimitsRow(row.`import`.id, row.`import`.source_name, false, defaults)
+                    ShareLimitsRow(row.`import`.id, row.`import`.source_name, false, policies,
+                        before = {
+                            TextButton(enabled = !busy && row.`import`.state == "active", onClick = { editingImport = row }) { Text("Viewers") }
+                        },
+                        after = {
+                            TextButton(enabled = !busy, onClick = { confirmation = "Disconnect ${row.`import`.source_name}" to { client -> client.disconnect(row.`import`.id); client.requireCurrent() } }) { Text("Delete") }
+                        })
+                } else {
+                    TextButton(enabled = !busy, onClick = { confirmation = "Disconnect ${row.`import`.source_name}" to { client -> client.disconnect(row.`import`.id); client.requireCurrent() } }) { Text("Delete") }
                 }
                 tv.plurx.app.ui.components.Disclosure("Connection details") {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -155,8 +163,6 @@ internal fun SharedSharingManagementScreen(onBack: () -> Unit) {
                 } }) { Text("Re-pair using entered invitation") }
                     }
                 }
-                TextButton(enabled = !busy && row.`import`.state == "active", onClick = { editingImport = row }) { Text("Viewers") }
-                TextButton(enabled = !busy, onClick = { confirmation = "Disconnect ${row.`import`.source_name}" to { client -> client.disconnect(row.`import`.id); client.requireCurrent() } }) { Text("Delete") }
             }
             // Read-only: the app shows that the import exists, so it is neither
             // mistaken for lost nor imported twice, but offers no action it
@@ -179,11 +185,21 @@ internal fun SharedSharingManagementScreen(onBack: () -> Unit) {
                 val count = row.library_ids.size
                 Text("$count " + (if (count == 1) "library" else "libraries") +
                     if (names.isEmpty()) "" else names.joinToString(", ", " · "))
-                TextButton(onClick = { editingExport = row }) { Text("Libraries") }
-                if (row.grant.state == "active") key(row.grant.id) {
-                    ShareLimitsRow(row.grant.id, row.recipient_name, true, defaults)
+                @Composable
+                fun librariesAction() {
+                    TextButton(onClick = { editingExport = row }) { Text("Libraries") }
                 }
-                TextButton(enabled = !busy, onClick = { confirmation = "Revoke ${row.recipient_name}" to { client -> client.revoke(row.grant.id); client.requireCurrent() } }) { Text("Delete") }
+                @Composable
+                fun deleteAction() {
+                    TextButton(enabled = !busy, onClick = { confirmation = "Revoke ${row.recipient_name}" to { client -> client.revoke(row.grant.id); client.requireCurrent() } }) { Text("Delete") }
+                }
+                if (row.grant.state == "active") key(row.grant.id) {
+                    ShareLimitsRow(row.grant.id, row.recipient_name, true, policies,
+                        before = { librariesAction() }, after = { deleteAction() })
+                } else {
+                    librariesAction()
+                    deleteAction()
+                }
             }
             nextExport?.let { cursor -> TextButton(enabled = !busy, onClick = { scope.launch { run { client ->
                 require(cursor !in cursors); val page = client.exports(cursor); client.requireCurrent()

@@ -91,9 +91,9 @@ internal fun SharedDecision.preview(server: String, quality: PlaybackQuality, fi
     val limits = limitDecision()
     // The decision query can force conversion but cannot name a rung. Only Start selects it.
     quality.rungHeight?.let { height ->
+        val note = qualityRestriction(quality, server) ?: "The server checks this selection when playback starts."
         return PlayPreview("Requested " + pixels(height), "Manual quality",
-            qualityRestriction(quality, server) ?: "The server checks this selection when playback starts.",
-            legacy = limits == null)
+            if (limits == null) "$note $LegacyLimits" else note, legacy = limits == null)
     }
     val fit = linkFit()
     val reduced = limits?.reduced.orEmpty()
