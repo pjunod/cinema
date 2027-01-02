@@ -1776,13 +1776,29 @@ async fn route(
         let custody = ingress
             .registration_sequence
             .map(|_| authority.incarnation_id);
+        let remaining_ms = remaining(deadline)?;
+        // Narrow just the next test Status at the actual signed hop. This
+        // isolates the owner's reserve from discovery and viewer latency.
+        #[cfg(test)]
+        let remaining_ms = if op == Operation::Status {
+            match state
+                .source_http_starts
+                .next_status_budget_ms
+                .swap(0, Ordering::Relaxed)
+            {
+                0 => remaining_ms,
+                limit => limit.min(remaining_ms),
+            }
+        } else {
+            remaining_ms
+        };
         let wire = ForwardRequest {
             path: path.clone(),
             canonical_body,
             operation: op,
             authority: authority.clone(),
             ingress,
-            remaining_ms: remaining(deadline)?,
+            remaining_ms,
             hop: 1,
             receiver_start_refusal,
         };
@@ -1817,6 +1833,23 @@ async fn route(
                 Ok(_) => Err(unavailable()),
                 Err(error) => Err(error),
             };
+            #[cfg(test)]
+            if op == Operation::Status
+                && decoded.as_ref().is_ok_and(|reply| {
+                    reply.status() == StatusCode::SERVICE_UNAVAILABLE
+                        && reply
+                            .extensions()
+                            .get::<crate::http::error::ApiErrorCode>()
+                            .is_some_and(|code| {
+                                code.code() == crate::sharing_client::SOURCE_LIVE_RETRY_CODE
+                            })
+                })
+            {
+                state
+                    .source_http_starts
+                    .verified_status_retries
+                    .fetch_add(1, Ordering::Relaxed);
+            }
             if matches!(op, Operation::Start) {
                 record_forwarded_start(&authority.owner_node_id, &decoded);
             }
@@ -1927,17 +1960,75 @@ async fn authenticate(
     })
     .await
 }
-async fn signed(
+// After exact authentication, all bounded operations finish here, even
+// when the work clock expires before an owner response can be packed.
+enum MemberAnswer {
+    Control(Response),
+    Value(Vec<u8>),
+}
+
+async fn member_payload(
+    path: &'static str,
+    deadline: Instant,
+    answer: Result<MemberAnswer, ApiError>,
+) -> Result<(StatusCode, Vec<u8>), ApiError> {
+    let packed = async {
+        let body = match answer? {
+            MemberAnswer::Control(response) => {
+                let refusal = !response.status().is_success();
+                let body = pack_control(response, deadline).await?;
+                // A real refusal keeps its classification even if very little
+                // time remains. PREPARE distinguishes it from an assignment.
+                if refusal {
+                    return Ok((
+                        if path == PREPARE_PATH {
+                            StatusCode::CONFLICT
+                        } else {
+                            StatusCode::OK
+                        },
+                        body,
+                    ));
+                }
+                body
+            }
+            MemberAnswer::Value(body) => body,
+        };
+        remaining(deadline)?;
+        Ok((StatusCode::OK, body))
+    }
+    .await;
+    match packed {
+        Err(ApiError::TypedRetry {
+            code: crate::sharing_client::SOURCE_LIVE_RETRY_CODE,
+            ..
+        }) => {
+            // Only the in-memory typed refusal may be built after expiry.
+            // No fresh work clock, owner dispatch, or change of authority.
+            let (parts, body) = super::live_refusal_retry().into_response().into_parts();
+            let bytes = axum::body::to_bytes(body, 4096)
+                .await
+                .map_err(|_| unavailable())?;
+            match path {
+                CONTROL_PATH => Ok((StatusCode::OK, encode_control(parts, bytes)?)),
+                PREPARE_PATH => Ok((StatusCode::CONFLICT, encode_control(parts, bytes)?)),
+                // A failed location probe cannot advertise a candidate.
+                LOCATE_PATH => Ok((StatusCode::SERVICE_UNAVAILABLE, bytes.to_vec())),
+                _ => Err(unavailable()),
+            }
+        }
+        other => other,
+    }
+}
+
+async fn signed_answer(
     state: &AppState,
     auth: &plurx_core::cluster::membership_types::InternalPeerAuth,
     path: &'static str,
-    status: StatusCode,
-    body: Vec<u8>,
     deadline: Instant,
+    answer: Result<MemberAnswer, ApiError>,
 ) -> Result<Response, ApiError> {
-    let response = signed_member_reply(state, auth, path, status, body)?;
-    remaining(deadline)?;
-    Ok(response)
+    let (status, body) = member_payload(path, deadline, answer).await?;
+    signed_member_reply(state, auth, path, status, body)
 }
 
 // A timeout has already spent the work allowance. Signing its bounded
@@ -1979,6 +2070,10 @@ async fn pack_control(response: Response, deadline: Instant) -> Result<Vec<u8>, 
     .await
     .map_err(|_| super::live_refusal_retry())?
     .map_err(|_| unavailable())?;
+    encode_control(parts, bytes)
+}
+
+fn encode_control(parts: axum::http::response::Parts, bytes: Bytes) -> Result<Vec<u8>, ApiError> {
     let headers: Vec<_> = end_to_end(&parts.headers)
         .iter()
         .map(|(name, value)| {
@@ -2095,24 +2190,35 @@ async fn receive_at(
     }
     trace.at("forward.deadline");
     let deadline = received_deadline(wire.remaining_ms, op.budget())?.min(inherited);
+    let result = receive_verified(&state, &auth.node_id, connection, wire, deadline, trace).await;
+    if op.media() {
+        return result;
+    }
+    trace.at("forward.signed_reply");
+    signed_answer(
+        &state,
+        &auth,
+        path,
+        deadline,
+        result.map(MemberAnswer::Control),
+    )
+    .await
+}
+
+async fn receive_verified(
+    state: &AppState,
+    sender: &str,
+    connection: Option<crate::SharingConnectionCancellation>,
+    wire: ForwardRequest,
+    deadline: Instant,
+    trace: &mut RefusalTrace,
+) -> Result<Response, ApiError> {
     remaining(deadline)?;
+    let op = wire.operation;
     trace.at("forward.credit");
     let permit = match credit(op) {
         Ok(permit) => permit,
-        // A full owner pool is load: a control reply carries its typed 429
-        // and Retry-After in the signed envelope, which the ingress hands on
-        // unchanged, instead of an unsigned refusal it can only call 503.
-        Err(error) if !op.media() => {
-            return signed(
-                &state,
-                &auth,
-                path,
-                StatusCode::OK,
-                pack_control(error.into_response(), deadline).await?,
-                deadline,
-            )
-            .await;
-        }
+        Err(error) if !op.media() => return Ok(error.into_response()),
         Err(error) => return Err(error),
     };
     // The owner's retained entry and its assignment, held in this process:
@@ -2121,7 +2227,7 @@ async fn receive_at(
     tokio::time::timeout_at(
         tokio::time::Instant::from_std(deadline),
         super::validate_retained_forward(
-            &state,
+            state,
             &wire.authority,
             &wire.ingress,
             &wire.path,
@@ -2136,8 +2242,8 @@ async fn receive_at(
         false
     } else {
         trusted_receiver_range(
-            &state,
-            &auth.node_id,
+            state,
+            sender,
             &wire.ingress,
             wire.canonical_body.as_bytes(),
             deadline,
@@ -2181,22 +2287,9 @@ async fn receive_at(
             .unwrap_or_else(|never| match never {}))
     })
     .await?;
-    trace.at("forward.signed_reply");
-    if op.media() {
-        // Admission finished. Keep the actor's guarded response intact.
-        drop(permit);
-        Ok(response)
-    } else {
-        signed(
-            &state,
-            &auth,
-            path,
-            StatusCode::OK,
-            pack_control(response, deadline).await?,
-            deadline,
-        )
-        .await
-    }
+    // Admission finished. Keep the actor's guarded response intact.
+    drop(permit);
+    Ok(response)
 }
 pub(crate) async fn prepare(
     State(state): State<AppState>,
@@ -2240,30 +2333,29 @@ async fn prepare_inner(
     }
     trace.at("prepare.deadline");
     let deadline = received_deadline(wire.remaining_ms, wire.operation.budget())?.min(inherited);
+    let answer = prepare_verified(&state, &auth.node_id, wire, deadline, trace).await;
+    signed_answer(&state, &auth, PREPARE_PATH, deadline, answer).await
+}
+
+async fn prepare_verified(
+    state: &AppState,
+    sender: &str,
+    wire: FreshRequest,
+    deadline: Instant,
+    trace: &mut RefusalTrace,
+) -> Result<MemberAnswer, ApiError> {
     remaining(deadline)?;
     trace.at("prepare.credit_reply");
-    // As at the control path: a full owner pool answers typed, signed.
     let _permit = match credit(wire.operation) {
         Ok(permit) => permit,
-        Err(error) => {
-            return signed(
-                &state,
-                &auth,
-                PREPARE_PATH,
-                StatusCode::CONFLICT,
-                pack_control(error.into_response(), deadline).await?,
-                deadline,
-            )
-            .await;
-        }
+        Err(error) => return Ok(MemberAnswer::Control(error.into_response())),
     };
     if wire.operation != Operation::Start {
-        // Status or End for a Start this node prepared but never assigned.
         trace.at("prepare.unassigned_cleanup");
-        let response = tokio::time::timeout_at(
-            tokio::time::Instant::from_std(deadline),
+        let response = member_check(
+            deadline,
             super::execute_forward_unassigned_cleanup(
-                &state,
+                state,
                 &wire.authority,
                 &wire.ingress,
                 &wire.path,
@@ -2271,18 +2363,9 @@ async fn prepare_inner(
                 deadline,
             ),
         )
-        .await
-        .map_err(|_| unavailable())??;
+        .await?;
         trace.at("prepare.cleanup_reply");
-        return signed(
-            &state,
-            &auth,
-            PREPARE_PATH,
-            StatusCode::OK,
-            pack_control(response, deadline).await?,
-            deadline,
-        )
-        .await;
+        return Ok(MemberAnswer::Control(response));
     }
     let fresh_headers = SourceHeaders::verified_fresh(
         wire.authority.credential_hash.clone(),
@@ -2290,21 +2373,25 @@ async fn prepare_inner(
         deadline,
     );
     trace.at("prepare.current_reference");
-    super::current_reference(&state, &fresh_headers, &wire.authority.reference).await?;
+    member_check(
+        deadline,
+        super::current_reference(state, &fresh_headers, &wire.authority.reference),
+    )
+    .await?;
     trace.at("prepare.receiver_range");
     let receiver_range = trusted_receiver_range(
-        &state,
-        &auth.node_id,
+        state,
+        sender,
         &wire.ingress,
         wire.canonical_body.as_bytes(),
         deadline,
     )
     .await?;
     trace.at("prepare.start_deadline");
-    match tokio::time::timeout_at(
-        tokio::time::Instant::from_std(deadline),
+    match member_check(
+        deadline,
         super::prepare_forward_start(
-            &state,
+            state,
             &wire.authority,
             wire.canonical_body.as_bytes(),
             deadline,
@@ -2313,31 +2400,14 @@ async fn prepare_inner(
         ),
     )
     .await
-    .map_err(|_| unavailable())?
     {
         Ok(assignment) => {
             trace.at("prepare.assignment_reply");
-            signed(
-                &state,
-                &auth,
-                PREPARE_PATH,
-                StatusCode::OK,
-                self::wire(&assignment)?,
-                deadline,
-            )
-            .await
+            Ok(MemberAnswer::Value(self::wire(&assignment)?))
         }
         Err(error) => {
             trace.at("prepare.refusal_reply");
-            signed(
-                &state,
-                &auth,
-                PREPARE_PATH,
-                StatusCode::CONFLICT,
-                pack_control(error.into_response(), deadline).await?,
-                deadline,
-            )
-            .await
+            Ok(MemberAnswer::Control(error.into_response()))
         }
     }
 }
@@ -2433,6 +2503,71 @@ async fn custody_inner(
 mod tests {
     use super::*;
     use axum::http::header;
+
+    #[tokio::test]
+    async fn channel_member_final_reserve_preserves_retry_and_authority_refusals() {
+        let check_retry = |outer, bytes: Vec<u8>| {
+            assert_eq!(outer, StatusCode::OK);
+            let inner = decode_control(&bytes).expect("bounded answer");
+            assert_eq!(inner.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(inner.headers()[header::RETRY_AFTER], "1");
+            assert_eq!(
+                inner
+                    .extensions()
+                    .get::<crate::http::error::ApiErrorCode>()
+                    .expect("typed retry")
+                    .code(),
+                crate::sharing_client::SOURCE_LIVE_RETRY_CODE
+            );
+        };
+        // Enough time to pack a completed answer, too little for its
+        // signing reserve. A pending body may instead hit the pack timer.
+        for body in [
+            Body::from("completed"),
+            Body::from_stream(futures_util::stream::pending::<Result<Bytes, std::io::Error>>()),
+        ] {
+            let (outer, bytes) = member_payload(
+                CONTROL_PATH,
+                Instant::now() + Duration::from_millis(40),
+                Ok(MemberAnswer::Control(Response::new(body))),
+            )
+            .await
+            .expect("retry");
+            check_retry(outer, bytes);
+        }
+        let expired = Instant::now();
+        let (outer, bytes) =
+            member_payload(PREPARE_PATH, expired, Ok(MemberAnswer::Value(vec![1])))
+                .await
+                .expect("prepare retry");
+        assert_eq!(outer, StatusCode::CONFLICT);
+        assert!(!is_unassigned_retarget(&bytes));
+        let inner = decode_control(&bytes).expect("prepare envelope");
+        assert_eq!(inner.headers()[header::RETRY_AFTER], "1");
+        let (outer, _) = member_payload(
+            LOCATE_PATH,
+            expired,
+            Err(super::super::live_refusal_retry()),
+        )
+        .await
+        .expect("locate retry");
+        assert_eq!(outer, StatusCode::SERVICE_UNAVAILABLE);
+
+        assert!(matches!(
+            member_payload(CONTROL_PATH, expired, Err(ApiError::Unauthorized)).await,
+            Err(ApiError::Unauthorized)
+        ));
+        let (_, bytes) = member_payload(
+            CONTROL_PATH,
+            Instant::now() + Duration::from_millis(40),
+            Ok(MemberAnswer::Control(unavailable().into_response())),
+        )
+        .await
+        .expect("actual refusal");
+        let actual = decode_control(&bytes).expect("refusal");
+        assert_eq!(actual.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!actual.headers().contains_key(header::RETRY_AFTER));
+    }
 
     #[test]
     fn channel_member_register_requires_two_reserves_and_verified_retry() {
@@ -3297,8 +3432,8 @@ async fn locate_received(
     let auth = authenticate(state, headers, LOCATE_PATH, body, deadline).await?;
     let filesystem_requested = locate_filesystem_requested(headers);
     let permit = credit(Operation::Start)?;
-    let observation = tokio::time::timeout_at(
-        tokio::time::Instant::from_std(deadline),
+    let observation = member_check(
+        deadline,
         super::source_forward_locality(
             state,
             &wire.authority,
@@ -3307,8 +3442,11 @@ async fn locate_received(
             filesystem_requested,
         ),
     )
-    .await
-    .map_err(|_| unavailable())??;
+    .await;
+    let observation = match observation {
+        Ok(observation) => observation,
+        Err(error) => return signed_answer(state, &auth, LOCATE_PATH, deadline, Err(error)).await,
+    };
     let (available, size, mtime, filesystem) = match observation {
         Some(super::LocatedSource {
             size,
@@ -3332,7 +3470,14 @@ async fn locate_received(
     if body.len() > 8192 {
         return Err(unavailable());
     }
-    let response = signed(state, &auth, LOCATE_PATH, StatusCode::OK, body, deadline).await;
+    let response = signed_answer(
+        state,
+        &auth,
+        LOCATE_PATH,
+        deadline,
+        Ok(MemberAnswer::Value(body)),
+    )
+    .await;
     drop(permit);
     response
 }

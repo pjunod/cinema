@@ -250,7 +250,7 @@ pub(super) async fn assigned(
         }
         tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), changed)
             .await
-            .map_err(|_| unavailable())?;
+            .map_err(|_| live_refusal_retry())?;
         if state.sharing.accepted_drivers.boot_id().is_nil() {
             return Err(unavailable());
         }
@@ -1577,7 +1577,7 @@ pub(super) async fn source_forward_locality(
         .await
         .map_err(|_| {
             not_a_candidate(state, wire, "file_inspection_deadline");
-            unavailable()
+            live_refusal_retry()
         })?
         .map_err(|_| {
             not_a_candidate(state, wire, "file_inspection_stopped");

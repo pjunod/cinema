@@ -5646,10 +5646,10 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 # +5: the idle tests' bounded waits (four timeouts) and one 5 ms observation poll. Test-only.
 "crates/plurxd-http/src/http/shared_source_direct_tests.rs" = 17
 # The optional refusal-stage probe protects the original Start dispatch reserve.
-"crates/plurxd-http/src/http/shared_source_forwarding.rs" = 17
+"crates/plurxd-http/src/http/shared_source_forwarding.rs" = 14
 # run 9504 follow-up: the_ladder waits for the stopped encode's CPU and every_delivery for the completed copy producer (+4).
 # The slow nonowner Start holds the owner's preparation past the peer liveness window with one sleep (+1).
-"crates/plurxd-http/src/http/shared_source_forwarding_tests.rs" = 19
+"crates/plurxd-http/src/http/shared_source_forwarding_tests.rs" = 20
 # One timeout_at bounds an unadmitted End's fence by the request deadline; it is awaited in the handler (+1).
 "crates/plurxd-http/src/http/shared_source_ingress.rs" = 9
 "crates/plurxd-http/src/http/shared_source_playback.rs" = 9
@@ -8650,8 +8650,8 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 # The held-range test spawns its one request; no process (+1).
 # +1: matches `.status()` by shape on an HTTP response; no process is launched.
 "crates/plurxd-http/src/http/shared_source_direct_tests.rs" = 21
-"crates/plurxd-http/src/http/shared_source_forwarding.rs" = 16
-"crates/plurxd-http/src/http/shared_source_forwarding_tests.rs" = 16
+"crates/plurxd-http/src/http/shared_source_forwarding.rs" = 20
+"crates/plurxd-http/src/http/shared_source_forwarding_tests.rs" = 18
 "crates/plurxd-http/src/http/shared_source_ingress.rs" = 1
 "crates/plurxd-http/src/http/shared_source_playback.rs" = 10
 # The held-Body Start test reads its HTTP response status once; it launches no process (+1).

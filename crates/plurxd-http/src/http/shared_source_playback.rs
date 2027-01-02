@@ -52,6 +52,10 @@ pub(crate) struct SourceStartRegistry {
     #[cfg(test)]
     member_range_pause: crate::seam_hooks::PauseSlot,
     #[cfg(test)]
+    next_status_budget_ms: std::sync::atomic::AtomicU32,
+    #[cfg(test)]
+    verified_status_retries: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
     signed_custody_retries: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     member_handler_calls: std::sync::atomic::AtomicUsize,

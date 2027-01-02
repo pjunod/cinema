@@ -574,6 +574,69 @@ async fn member_budget_retries(
         .expect("subsequent delivery");
     assert!(bytes.starts_with(b"#EXTM3U"));
     assert_eq!(calls(), before + 1);
+
+    // The playlist just proved registration on this physical driver. A
+    // renewal now uses the signed CONTROL path, without a fresh Register.
+    let mut status = recipe.clone();
+    status.as_object_mut().expect("recipe").remove("resource");
+    let renewal = || {
+        let mut request = axum::http::Request::builder()
+            .method("POST")
+            .uri(format!("{operation}/status"))
+            .body(axum::body::Body::from(
+                serde_json::to_vec(&status).expect("status body"),
+            ))
+            .expect("status");
+        *request.headers_mut() = worker.headers.clone();
+        request
+            .headers_mut()
+            .insert("x-plurx-budget-ms", 8000u32.into());
+        request
+    };
+    let registry = &ingress.source_http_starts;
+    let verified = || registry.verified_status_retries.load(Ordering::Acquire);
+    let baseline = verified();
+    for (index, ms) in [150u32, 800].into_iter().enumerate() {
+        let pause = (ms == 800).then(|| starts.member_range_pause.arm("warm_status_range"));
+        registry.next_status_budget_ms.store(ms, Ordering::Release);
+        let reply = tokio::time::timeout(Duration::from_secs(2), sender.send_request(renewal()))
+            .await
+            .expect("owner answers inside the member clock")
+            .expect("warm Status");
+        if let Some(pause) = pause {
+            assert!(pause.was_reached(), "post-authentication capability check");
+            pause.release();
+        }
+        assert_eq!(registry.next_status_budget_ms.load(Ordering::Acquire), 0);
+        assert_eq!(reply.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(reply.headers()[axum::http::header::RETRY_AFTER], "1");
+        let bytes = axum::body::to_bytes(axum::body::Body::new(reply.into_body()), 4096)
+            .await
+            .expect("typed Status retry");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).expect("JSON")["code"],
+            crate::sharing_client::SOURCE_LIVE_RETRY_CODE
+        );
+        assert_eq!(
+            verified(),
+            baseline + index + 1,
+            "exact member signature verified"
+        );
+        assert_eq!(calls(), before + 1, "expired Status never dispatched");
+    }
+    let response = sender
+        .send_request(renewal())
+        .await
+        .expect("same warm driver");
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(axum::body::Body::new(response.into_body()), 4 * 1024 * 1024)
+        .await
+        .expect("live Status");
+    let confirmed = super::super::decode_source_start_response(&bytes, &worker.reference)
+        .expect("actual live session");
+    assert_eq!(json!(confirmed.response().session_id), status["session_id"]);
+    assert_eq!(calls(), before + 2);
+    assert_eq!(retries(), signed_before + 1);
 }
 
 async fn actual_nonowner_forwarding(
