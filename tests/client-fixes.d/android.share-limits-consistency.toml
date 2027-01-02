@@ -1,0 +1,8 @@
+# Manual selections displayed the delivery and link cost of a generic transcode.
+[[fixes]]
+id = "android.share-limits-consistency"
+commits = ["d48504a2526154c40995dacdc2050dd9d3068ca2"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/SharedPlayPreview.kt"
+source_anchor = "quality.rungHeight?.let { height ->"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/SharedLimitsTest.kt"
+test_anchor = "fun manualRequestsDoNotPredictTheGenericTranscode() {"
