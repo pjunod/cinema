@@ -2,6 +2,29 @@ use super::*;
 use plurx_core::segplan::{self, SEGPLAN_VERSION};
 use plurx_core::testfixtures;
 
+#[tokio::test(start_paused = true)]
+async fn probe_budget_counts_only_verified_credit_since_each_stage_began() {
+    use plurx_core::process::bounded::{pausable, SourcePauseController};
+    let owner = SourcePauseController::new_slot_gated(Duration::from_secs(60));
+    pausable(owner.clone(), async {
+        let budget = Duration::from_secs(30);
+        let pass = ProbeClock::start();
+        let revision = owner.request_pause();
+        // No capacity confirmation yet. An empty source group has stopped,
+        // but its request alone gives the probe no execution credit.
+        tokio::time::advance(Duration::from_secs(5)).await;
+        assert!(owner.confirm_capacity_hold(revision));
+        tokio::time::advance(Duration::from_secs(20)).await;
+        owner.end_capacity_hold();
+        assert!(owner.resume(revision));
+        let packets = ProbeClock::start();
+        tokio::time::advance(Duration::from_secs(6)).await;
+        assert_eq!(pass.remaining(budget), Duration::from_secs(19));
+        assert_eq!(packets.remaining(budget), Duration::from_secs(24));
+    })
+    .await;
+}
+
 /// lab5, 2026-11-25: a host OOM killed file 206's metadata probe and the
 /// kill was recorded as a terminal refusal of that delivery route. A probe
 /// killed from outside is transient, as the index pipe already was; a probe
@@ -1936,7 +1959,7 @@ async fn a_pass_that_could_not_run_is_a_failure_not_a_verdict_on_the_file() {
         None,
         temp.path(),
         Duration::from_secs(1),
-        Instant::now(),
+        ProbeClock::start(),
         None,
         Some(&cancel),
     )
@@ -2021,7 +2044,7 @@ async fn a_shared_pass_that_runs_out_of_budget_fails_every_identity() {
         None,
         temp.path(),
         Duration::from_secs(1),
-        Instant::now(),
+        ProbeClock::start(),
         None,
         None,
     )
@@ -2075,7 +2098,7 @@ async fn built_past_the_budget(
         None,
         temp.path(),
         budget,
-        Instant::now(),
+        ProbeClock::start(),
         None,
         None,
     )

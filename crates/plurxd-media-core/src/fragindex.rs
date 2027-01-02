@@ -56,7 +56,7 @@ type SourceFd = i32;
 /// fast copy is not a syscall storm, small enough that the reader parks in one
 /// `read` rather than holding a large buffer.
 const READ_CHUNK: usize = 256 * 1024;
-const PACKET_PROBE_WALL_BUDGET: Duration = Duration::from_secs(30);
+const PACKET_PROBE_ACTIVE_BUDGET: Duration = Duration::from_secs(30);
 
 /// Smallest pass worth measuring: short reads are dominated by open and seek.
 const INDEX_RATE_SAMPLE_MIN_BYTES: u64 = 256 * 1024 * 1024;
@@ -1003,9 +1003,8 @@ async fn held_source_video_packet_bounds(
             0,
         ));
     }
-    let started = Instant::now();
-    let wall_budget = budget.min(PACKET_PROBE_WALL_BUDGET);
-    let remaining = || wall_budget.saturating_sub(started.elapsed());
+    let clock = ProbeClock::start();
+    let remaining = || clock.remaining(budget.min(PACKET_PROBE_ACTIVE_BUDGET));
     let head = packet_probe_attempt(
         source,
         crate::ffmpeg::HeldPacketProbeRequest {
@@ -2719,14 +2718,42 @@ struct ProbedSource {
     dv_refit_origin: Option<RefitPacketOrigin>,
 }
 
+/// Keep the diagnostic wall time, but pass the next child only the part of
+/// the active budget the preceding probes did not spend. A nested packet
+/// search cannot claim a hold that preceded its own first read.
+#[derive(Clone, Copy)]
+struct ProbeClock {
+    wall_start: tokio::time::Instant,
+    credit_at_start: Duration,
+}
+
+impl ProbeClock {
+    fn start() -> Self {
+        Self {
+            wall_start: tokio::time::Instant::now(),
+            credit_at_start: Self::credit(),
+        }
+    }
+
+    fn credit() -> Duration {
+        plurx_core::process::bounded::source_pause_controller()
+            .map_or(Duration::ZERO, |owner| owner.paused_duration())
+    }
+
+    fn remaining(self, budget: Duration) -> Duration {
+        let held = Self::credit().saturating_sub(self.credit_at_start);
+        budget.saturating_sub(self.wall_start.elapsed().saturating_sub(held))
+    }
+}
+
 async fn probe_completion_expectation(
     source: &std::fs::File,
     source_object_version: &str,
     budget: Duration,
     cancel: Option<&tokio_util::sync::CancellationToken>,
     need_refit_origin: bool,
-) -> Result<(ProbedSource, Instant), IndexFailure> {
-    let started = Instant::now();
+) -> Result<(ProbedSource, ProbeClock), IndexFailure> {
+    let started = ProbeClock::start();
     match probe_completion_expectation_inner(
         source,
         source_object_version,
@@ -2740,7 +2767,7 @@ async fn probe_completion_expectation(
         Ok(probed) => Ok((probed, started)),
         Err(mut failure) => {
             failure.diagnostic.elapsed_ms =
-                Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+                Some(u64::try_from(started.wall_start.elapsed().as_millis()).unwrap_or(u64::MAX));
             failure.diagnostic.budget_ms =
                 Some(u64::try_from(budget.as_millis()).unwrap_or(u64::MAX));
             Err(failure)
@@ -2752,7 +2779,7 @@ async fn probe_completion_expectation_inner(
     source: &std::fs::File,
     source_object_version: &str,
     budget: Duration,
-    started: Instant,
+    started: ProbeClock,
     cancel: Option<&tokio_util::sync::CancellationToken>,
     need_refit_origin: bool,
 ) -> Result<ProbedSource, IndexFailure> {
@@ -2770,12 +2797,9 @@ async fn probe_completion_expectation_inner(
                 | std::io::ErrorKind::WouldBlock
         ))
     })?;
-    let result = crate::ffmpeg::held_source_index_probe_json(
-        source,
-        budget.saturating_sub(started.elapsed()),
-        cancel,
-    )
-    .await;
+    let result =
+        crate::ffmpeg::held_source_index_probe_json(source, started.remaining(budget), cancel)
+            .await;
     let reset = view.seek(SeekFrom::Start(0));
     if let Err(error) = reset {
         return Err(IndexFailure::new(
@@ -2811,12 +2835,8 @@ async fn probe_completion_expectation_inner(
                         0,
                     ),
                 })?;
-            let bounds = held_source_video_packet_bounds(
-                source,
-                context,
-                budget.saturating_sub(started.elapsed()),
-            )
-            .await?;
+            let bounds =
+                held_source_video_packet_bounds(source, context, started.remaining(budget)).await?;
             bounds
                 .expectation(context, source_object_version)
                 .map_err(|error| {
@@ -2848,7 +2868,7 @@ async fn probe_completion_expectation_inner(
                 start_seconds: None,
                 packet_limit: Some(1),
             },
-            budget.saturating_sub(started.elapsed()),
+            started.remaining(budget),
         )
         .await
         .map_err(|error| {
@@ -3330,7 +3350,7 @@ async fn build_attested_pass(
                                     probed.expectation.stream_index,
                                     pending.first_pts,
                                     (pending.time_base_num, pending.time_base_den),
-                                    budget.saturating_sub(started.elapsed()),
+                                    started.remaining(budget),
                                     cancel,
                                     video.retains_hevc_parameter_sets(),
                                     None,
@@ -3416,7 +3436,7 @@ async fn build_attested_pass(
                             probed.expectation.stream_index,
                             pending.first_pts,
                             (pending.time_base_num, pending.time_base_den),
-                            budget.saturating_sub(started.elapsed()),
+                            started.remaining(budget),
                             cancel,
                             video.retains_hevc_parameter_sets(),
                             Some(filter.as_deref().unwrap_or("null")),
@@ -3546,11 +3566,7 @@ async fn build_attested_pass(
                 built.first().map(|build| &build.outcome),
                 Some(IndexOutcome::Built(_))
             );
-            let paused = plurx_core::process::bounded::source_pause_controller()
-                .map_or(Duration::ZERO, |control| control.paused_duration());
-            let wait = budget
-                .saturating_sub(started.elapsed().saturating_sub(paused))
-                .max(DV_TITLE_SCAN_GRACE);
+            let wait = started.remaining(budget).max(DV_TITLE_SCAN_GRACE);
             let pending = ride.finish(file.id, task, lead_built, wait).await;
             if let Some(first) = built.first_mut() {
                 first.dv_title = pending;
@@ -3583,7 +3599,7 @@ async fn build_with_args(
     source_handoff: Option<(&std::fs::File, &Path)>,
     runtime_cache: &Path,
     budget: Duration,
-    started: Instant,
+    started: ProbeClock,
     progress: Option<SharedIndexProgress>,
     cancel: Option<&tokio_util::sync::CancellationToken>,
 ) -> IndexBuild {
@@ -3621,7 +3637,7 @@ async fn build_with_args_shared(
     source_handoff: Option<(&std::fs::File, &Path)>,
     runtime_cache: &Path,
     budget: Duration,
-    started: Instant,
+    started: ProbeClock,
     progress: Option<SharedIndexProgress>,
     cancel: Option<&tokio_util::sync::CancellationToken>,
 ) -> Vec<IndexBuild> {
@@ -4023,10 +4039,7 @@ async fn build_with_args_shared(
             shared,
         )));
     }
-    let paused = source_pause
-        .as_ref()
-        .map_or(Duration::ZERO, |control| control.paused_duration());
-    let active_budget = budget.saturating_sub(started.elapsed().saturating_sub(paused));
+    let active_budget = started.remaining(budget);
     let allowance = std::sync::Mutex::new(PassAllowance::new(budget, longest));
     let more = || {
         let covered = furthest.load(std::sync::atomic::Ordering::Relaxed);
@@ -4259,7 +4272,7 @@ async fn build_with_args_shared(
             failure.diagnostic.expectation_provenance =
                 Some(expectation.provenance.as_str().to_owned());
             failure.diagnostic.elapsed_ms =
-                Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+                Some(u64::try_from(started.wall_start.elapsed().as_millis()).unwrap_or(u64::MAX));
             failure.diagnostic.budget_ms =
                 Some(u64::try_from(allowed.as_millis()).unwrap_or(u64::MAX));
             failure.diagnostic.exit_category = exit_category.clone();
@@ -4270,7 +4283,7 @@ async fn build_with_args_shared(
                 file_id = file.id,
                 fragments = index.rows.len(),
                 timescale = index.timescale,
-                elapsed_ms = started.elapsed().as_millis() as u64,
+                elapsed_ms = started.wall_start.elapsed().as_millis() as u64,
                 "built a fragment index"
             );
         }

@@ -79,7 +79,7 @@ async fn until_foreground<T>(
 async fn a_leftover_in_the_stage_cannot_empty_the_index() {
     let fixture = fixture(72_001, &[Sub::Pgs]);
     let cache = crate::test_tempdir().expect("cache");
-    let started = Instant::now();
+    let started = ProbeClock::start();
     let baseline = build_with_args(
         &fixture.file,
         pass_over(&fixture.source, &fixture.file, None),
@@ -126,7 +126,7 @@ async fn a_leftover_in_the_stage_cannot_empty_the_index() {
         None,
         cache.path(),
         Duration::from_secs(60),
-        Instant::now(),
+        ProbeClock::start(),
         None,
         None,
     )
@@ -167,7 +167,7 @@ async fn after_a_riding_pass_fails_the_next_attempt_does_not_ride() {
         None,
         cache.path(),
         Duration::from_secs(60),
-        Instant::now(),
+        ProbeClock::start(),
         None,
         None,
     )
@@ -250,7 +250,7 @@ async fn a_riding_pass_reports_its_tracks_and_bytes_with_its_progress() {
         None,
         cache.path(),
         Duration::from_secs(60),
-        Instant::now(),
+        ProbeClock::start(),
         Some(progress),
         None,
     ));
@@ -317,7 +317,7 @@ pub(crate) async fn paced_index_until_reclaimed(
             None,
             cache,
             Duration::from_secs(60),
-            Instant::now(),
+            ProbeClock::start(),
             None,
             None,
         ),
@@ -388,7 +388,7 @@ async fn standalone_index_yields_to_foreground_and_removes_partial_stage() {
             None,
             cache.path(),
             Duration::from_secs(60),
-            Instant::now(),
+            ProbeClock::start(),
             None,
             None,
         ),
@@ -425,7 +425,7 @@ async fn standalone_index_yields_to_foreground_and_removes_partial_stage() {
             None,
             cache.path(),
             Duration::from_secs(60),
-            Instant::now(),
+            ProbeClock::start(),
             None,
             None,
         ),
