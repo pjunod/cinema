@@ -1,6 +1,6 @@
 # Streaming path map and start times
 
-**Status:** open · **Effort:** E-1632026A9A · **Latest fleet reading:** 2026-12-25 · **Checked against the code:** 2026-12-29
+**Status:** open · **Effort:** E-1632026A9A · **Latest fleet reading:** 2027-01-02 · **Checked against the code:** 2026-12-29
 
 Every path a title can take from Play to a picture, what selects each one, how
 long each takes on the fleet, and which are broken or off their intended path.
@@ -198,7 +198,58 @@ and 50.179 s.
 | Direct | 19 | 17 | 2.3 s | 6.7 s | 5 |
 
 133 of the 141 rolling starts name `vod_index_pending`: the title had no index
-when it was played. That is still the largest cost by far.
+when it was played. The January reading below revisits that wait.
+
+### 3.6 Seven days to 2 January 2027
+
+**168 of 251 reported first frames took more than three seconds.** All four
+nodes answered. The seven days ending at 03:35 UTC included several builds.
+The comparison uses the separate week in §3.5. The mix of films, clients and
+resumes changed, so the difference between weeks cannot measure a patch by
+itself.
+
+| Path | Starts | With a first frame | Median | p90 | Over 3 s |
+|---|---:|---:|---:|---:|---:|
+| Rolling copy | 266 | 106 | 7.4 s | 23.9 s | 85 |
+| Indexed copy | 1,256 | 91 | 4.0 s | 16.2 s | 59 |
+| Direct | 66 | 29 | 3.7 s | 8.8 s | 17 |
+| Progressive | 14 | 13 | 1.3 s | 3.0 s | 1 |
+| Indexed encode | 28 | 10 | 1.6 s | 10.0 s | 5 |
+| Rolling session, engine unknown | 48 | 1 | 2.5 s | — | 0 |
+| Indexed session, engine unknown | 34 | 1 | 3.8 s | — | 1 |
+
+Of 1,753 attempts, 41 were refused, 9 failed and 1,452 had no first-frame
+report. On 31 December, a single film accounted for 1,023 web indexed copy
+requests without a frame report in 140 s. Of these, 1,022 sessions ended as
+`superseded`. The timing and title match the Safari reopen loop fixed in
+#3385. The table counts every request. Even excluding those 1,023 requests,
+429 of 730 attempts lacked a report. Only 45 of 71 combinations of path,
+media and client had even one first-frame report.
+
+**SDR and missing indexes.** Of 42 Apple TV SDR HEVC attempts, 37 took the
+rolling copy route because the index was pending. Just two films accounted
+for all 37. Nine of those starts reported a frame, eight over budget, with a
+median of 5.7 s. Across all clients and media, 261 of 266 rolling copies
+cited a pending index. The rolling copy median fell from 12.5 to 7.4 s. Even
+cold starts took 6.1 s at the median (22 first frames), versus 7.4 s for
+resumes (82).
+
+**Indexed Dolby Vision profile 7.** The benchmark flagged slower indexed
+copies on Android (1.9 to 4.4 s) and web (3.6 to 20.6 s). Android had 22
+reports in 91 starts. The web had 10 in 1,038, or 10 in 15 outside the
+burst. Subtracting each session's creation time from its first-frame time
+left over 3 s on all 10 web plays and 16 of 22 on Android. The remainder
+includes work before creation, fetching the media and presenting it. Nine of
+the ten web starts were resumes. A client trace would separate those steps.
+
+**Session creation can time out after playlist publication.** On 2 January
+the server fell back to a rolling copy (`vod_index_pending`). It published
+51.2 s of media at 3.298 s, hit the HTTP deadline at 10 s and recorded
+`rolling_start` at 11.750 s. The server returned HTTP 503. After the
+replacement index was published, the same probe received an indexed first
+fragment in 1.528 s. Both probes stopped before display. A rolling
+publication timestamp alone cannot tell when a viewer could request the
+playlist.
 
 ## 4. Broken or not on the intended path
 
@@ -307,7 +358,11 @@ Ordered by measured cost.
    predecessor's delete and waits on AVPlayer's own stall-avoidance buffer.
 6. **Resume costs 2.4 s more than a cold start on the indexed engine.** One cause is fixed:
    a resumed title first started a producer at the previous stopping point, which the
-   first request then killed (PR 3037, live since 26 December). Not re-measured yet.
+   first request then killed (PR 3037, live since 26 December). The January
+   reading (§3.6) still shows a gap.
+   Indexed copies took 2.0 s from the beginning (6 reports) and 4.2 s on resume
+   (79 reports, 54 over budget). The cold sample covers five files,
+   four of which also appear in the resume sample.
 7. **182 refused starts, 113 never recovered within a minute.** 59 codeless `http_500`
    (39 on 30 Nov), 80 `media_owner_transition`, 24 `startup_timeout` at the 10 s create
    budget, 12 `transcode_capacity_pending`.
