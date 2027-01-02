@@ -98,8 +98,9 @@ cap on decoder memory.
 
 **The starved exception (2027-01-01).** The target alone can end playback. A
 buffer's duration is the shorter of its audio and video, and a fragmented
-MP4 writes a keyframe group's pictures ahead of its sound. A group larger
-than the target therefore fills the budget with nothing to play, loading
+MP4 writes a fragment's pictures ahead of its sound. Until 2027-01-02 the
+server's progressive copy sent one fragment per keyframe group, and a group
+larger than the target therefore fills the budget with nothing to play, loading
 stops, and Media3 fails the player as stuck (`ERROR_CODE_FAILED_RUNTIME_CHECK`).
 Seen on a 256 MB class tablet: a remux of a 4K title stopped at a 42 MB
 group against the 32 MiB target, at the same media time on every retry.
@@ -109,8 +110,13 @@ twice the target (`playbackStarvedCeilingBytes`). The floor is seconds, not
 Media3's half-second empty threshold, so the rest of a group arrives before
 the playhead does and each large group is not a rebuffer. With that runway
 the target holds as before, and a paused player stays at it, so an incumbent
-and a paused successor hold at most three targets. A group above twice the
-target (64 MiB on a 256 MB class device) still ends playback.
+and a paused successor hold at most three targets. A fragment above twice the
+target (64 MiB on a 256 MB class device) still ends playback, and the same
+title reached one of 64.6 MiB at 6:35. The server now ends a progressive
+fragment after a second (docs/API.md §8.2), which removes that layout. The
+exception remains for servers that do not, and for copied sound that starts
+seconds after the pictures: until it starts, the buffer holds nothing playable
+however the fragments are cut.
 
 Every player uses it: `Controller.kt:4030` (`buildPipeline`, incumbent and
 successor), `LiveTvPlayer.kt:166` (`live = true`),

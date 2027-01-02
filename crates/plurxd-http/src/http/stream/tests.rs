@@ -3615,6 +3615,110 @@ fn progressive_copy_keeps_film_time() {
     }
 }
 
+/// A progressive copy sends sound beside its pictures however far apart the
+/// film's keyframes are, from the start and after a seek, and cutting it
+/// shorter changes no packet.
+#[test]
+fn progressive_copy_interleaves_sound_within_a_long_keyframe_group() {
+    use plurx_core::fmp4::{FragmentReader, Unit};
+    use std::process::Command;
+    plurx_core::testfixtures::require_ffmpeg();
+    let dir = crate::test_tempdir().expect("progressive fragments");
+    let source = dir.path().join("film.mkv");
+    plurx_core::testfixtures::run(
+        Command::new(plurx_core::testfixtures::ffmpeg())
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("testsrc2=size=192x108:rate=25:duration=24")
+            .args(["-f", "lavfi", "-i", "sine=sample_rate=48000:duration=24"])
+            .args(["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt"])
+            .args(["yuv420p", "-g", "250", "-keyint_min", "250"])
+            .args(["-sc_threshold", "0", "-bf", "3", "-c:a", "aac"])
+            .arg(&source),
+    );
+    let copy = |start: f64, whole_groups: bool| {
+        let out = dir.path().join(format!("{start}-{whole_groups}.mp4"));
+        let mut args: Vec<String> = ["-v", "error", "-y"].map(str::to_owned).into();
+        if start > 0.0 {
+            args.extend(plurx_core::transcode::copy_input_seek_args(start));
+        }
+        args.extend(["-i".to_owned(), source.to_string_lossy().into_owned()]);
+        args.extend(["-map", "0:v:0", "-map", "0:a:0", "-c", "copy"].map(str::to_owned));
+        finish_progressive_args(&mut args, Some(start), &out.to_string_lossy());
+        if whole_groups {
+            let at = args
+                .iter()
+                .position(|arg| arg == "-frag_duration")
+                .expect("a progressive copy bounds its fragments");
+            args.drain(at..at + 2);
+        }
+        plurx_core::testfixtures::run(Command::new(plurx_core::testfixtures::ffmpeg()).args(&args));
+        out
+    };
+    // (video seconds, video samples, audio samples) of every fragment.
+    let fragments = |path: &std::path::Path| {
+        let mut reader = FragmentReader::new();
+        reader.push(&std::fs::read(path).expect("copy"));
+        let Some(Unit::Init(init)) = reader.next_unit().expect("init") else {
+            panic!("a copy begins with an init");
+        };
+        let video = init.video().expect("video").clone();
+        let mut found = Vec::new();
+        while let Some(unit) = reader.next_unit().expect("media") {
+            if let Unit::Fragment(fragment) = unit {
+                let sound = fragment
+                    .tracks
+                    .iter()
+                    .filter(|track| track.track_id != video.id)
+                    .map(|track| track.sample_count())
+                    .sum::<usize>();
+                let pictures = fragment.track(video.id).map_or(0, |t| t.sample_count());
+                let seconds = fragment.video_duration(&init) as f64 / f64::from(video.timescale);
+                found.push((seconds, pictures, sound));
+            }
+        }
+        found
+    };
+    // Every packet's time, flags and content, whatever its place in the file.
+    let packets = |path: &std::path::Path| {
+        let probe = plurx_core::testfixtures::run(
+            Command::new(plurx_core::testfixtures::ffprobe())
+                .args(["-v", "error", "-show_data_hash", "sha256"])
+                .args(["-show_entries"])
+                .arg("packet=stream_index,pts,dts,duration,size,flags,data_hash")
+                .args(["-of", "csv=p=0"])
+                .arg(path),
+        );
+        let mut rows: Vec<String> = String::from_utf8_lossy(&probe)
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        rows.sort();
+        rows
+    };
+    for start in [0.0, 11.0] {
+        let served = copy(start, false);
+        let whole = copy(start, true);
+        let longest = |path: &std::path::Path| {
+            fragments(path)
+                .iter()
+                .map(|fragment| fragment.0)
+                .fold(0.0, f64::max)
+        };
+        // The film really has the layout that froze a player.
+        assert!(longest(&whole) > 9.0, "start {start}");
+        let cut = fragments(&served);
+        for (at, (seconds, pictures, sound)) in cut.iter().enumerate() {
+            // One picture over: FFmpeg cuts at the first packet past the bound.
+            assert!(*seconds <= 1.1, "start {start}, fragment {at}: {seconds}");
+            assert!(
+                *pictures == 0 || *sound > 0 || at + 1 == cut.len(),
+                "start {start}, fragment {at}: {pictures} pictures without sound"
+            );
+        }
+        assert_eq!(packets(&served), packets(&whole), "start {start}");
+    }
+}
+
 /// The times of the packets a player shows, in order.
 pub(crate) fn packet_times(path: &std::path::Path, track: &str) -> Vec<f64> {
     let probe = plurx_core::testfixtures::run(

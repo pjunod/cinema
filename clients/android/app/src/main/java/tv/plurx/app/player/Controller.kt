@@ -508,8 +508,7 @@ class Controller internal constructor(
     private val stallReopenBudget = StallReopenBudget()
     private val openStallTracker = OpenPlaybackStallTracker()
     private val stallGuard = ControllerStallGuard(stallReopenBudget, openStallTracker)
-    private var sessionlessStallRecoveryUsed = false
-    private var sessionlessStallRecoveryPositionMs: Long? = null
+    private val sessionlessStallRecovery = SessionlessStallRecovery()
     private var seekJob: Job? = null
 
     /**
@@ -2570,12 +2569,7 @@ class Controller internal constructor(
                     }
                     onStall(openStall)
                 }
-                sessionlessStallRecoveryPositionMs?.let { recoveredAt ->
-                    if (kotlin.math.abs(realPosition() - recoveredAt) >= 5_000) {
-                        sessionlessStallRecoveryUsed = false
-                        sessionlessStallRecoveryPositionMs = null
-                    }
-                }
+                sessionlessStallRecovery.playedTo(realPosition())
                 delay(openStallTracker.nextSampleDelayMs(monotonicNowMs(), establishedPlayback))
             }
         }
@@ -2754,6 +2748,7 @@ class Controller internal constructor(
 
     private fun enqueueSeek(begin: () -> PlaybackIntent.PendingSeek) {
         if (!playbackControlBootstrapFence.isActive()) return
+        sessionlessStallRecovery.resetForViewer()
         revokeAutoBoundaryTransport()
         // The seek is executed on the incumbent without waiting for anything
         // optional. The original-quality re-plan this boundary is owed runs
@@ -2893,6 +2888,7 @@ class Controller internal constructor(
         autoDesiredCandidate = null
         playbackIntent.requestAutomaticCandidate(null, null)
         planReplacement.retain(onPrepared)
+        sessionlessStallRecovery.resetForViewer()
         stallGuard.invalidateForUserAction()
         playbackControl.clearVerdict()
         val tappedAtMs = monotonicNowMs()
@@ -3374,6 +3370,7 @@ class Controller internal constructor(
         val inheritedSeek = playbackIntent.needsSeekForInPlaceSelection()
         val attached = recipeOwnership.attached
         val attachedSession = sessionId
+        sessionlessStallRecovery.resetForViewer()
         stallGuard.invalidateForUserAction()
         playbackControl.clearVerdict()
         progressiveCaptions.off()
@@ -3436,6 +3433,7 @@ class Controller internal constructor(
         val route = routeSubtitle(track, subtitleDelivery).let {
             if (endsReplay && index == null) subtitleReplayOffRoute(it, subtitleDelivery) else it
         }
+        sessionlessStallRecovery.resetForViewer()
         stallGuard.invalidateForUserAction()
         playbackControl.clearVerdict()
         if (clearProgressive) progressiveCaptions.off()
@@ -3502,6 +3500,7 @@ class Controller internal constructor(
     fun setAudioOffset(offsetMs: Long) {
         if (!playbackControlBootstrapFence.isActive()) return
         val position = positionForPlaybackIntent()
+        sessionlessStallRecovery.resetForViewer()
         stallGuard.invalidateForUserAction()
         playbackControl.clearVerdict()
         audioOffsetMs = offsetMs.coerceIn(-15_000, 15_000)
@@ -3999,7 +3998,7 @@ class Controller internal constructor(
         // than inheriting the fired latch from the item it replaced.
         openStallTracker.reset()
         if (session == null) {
-            if (sessionlessStallRecoveryUsed) {
+            if (!sessionlessStallRecovery.claim(positionMs)) {
                 // The owner's obligation: stop the player, THEN say so.
                 // `playWhenReady = false` also resets the open-stall tracker
                 // (PlaybackTelemetry.kt), which is what closes the
@@ -4008,8 +4007,6 @@ class Controller internal constructor(
                 surfaceOwner.exhaustedAfterSessionlessStall(mediaMutationEpoch, positionMs)
                 return
             }
-            sessionlessStallRecoveryUsed = true
-            sessionlessStallRecoveryPositionMs = positionMs
             restartAt(positionMs, "stall", observedAtMs)
             return
         }
@@ -6615,8 +6612,7 @@ class Controller internal constructor(
     fun keepWaiting() {
         if (!playbackControlBootstrapFence.isActive()) return
         stallReopenBudget.reset()
-        sessionlessStallRecoveryUsed = false
-        sessionlessStallRecoveryPositionMs = null
+        sessionlessStallRecovery.resetForViewer()
         stallGuard.invalidateForUserAction()
         playbackControl.clearVerdict()
         stallGuard.setPlaybackRequested(playbackIntent, true) {

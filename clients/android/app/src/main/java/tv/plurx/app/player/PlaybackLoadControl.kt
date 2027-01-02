@@ -54,8 +54,9 @@ internal fun playbackLoadControl(
  * The byte budget with one exception: a player that was told to play and
  * holds less than [floorUs] keeps loading, up to [ceilingBytes]. A buffer's
  * duration is the shorter of its audio and video, and a fragmented MP4 writes
- * a keyframe group's pictures ahead of its sound, so the target can fill with
- * nothing to play. Only playback releases buffered media, so stopping there
+ * a fragment's pictures ahead of its sound, so the target can fill with
+ * nothing to play. A current server ends a progressive copy's fragments after
+ * a second; an older one sends whole keyframe groups. Only playback releases buffered media, so stopping there
  * ends playback instead of bounding it. A paused player is not waiting for
  * media and stays at its target.
  */

@@ -2441,7 +2441,11 @@ probed in parallel with the ffmpeg start under a 1-second budget; on timeout
 the requested `start` is used and a warning is logged.
 
 The remux is `-c:v copy` with
-`-movflags frag_keyframe+empty_moov+default_base_moof+delay_moov` and
+`-movflags frag_keyframe+empty_moov+default_base_moof+delay_moov`,
+`-frag_duration 1000000` (a fragment ends at a keyframe or after a second, so
+sound that starts with the pictures stays beside them; the first fragment still
+waits for a copied track that starts later, such as one with a positive
+`audio_offset_ms`) and
 `-avoid_negative_ts disabled` from the start of the film, which keeps film time,
 or `make_zero` after a seek. No packet is from before the film, and from the
 start a late first picture is held from zero. Ordinary HEVC copies are tagged `hvc1`,

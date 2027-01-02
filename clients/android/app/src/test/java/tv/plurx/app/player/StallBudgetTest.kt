@@ -16,6 +16,27 @@ import tv.plurx.app.data.ReopenReason
 
 /** Regression guards for the production stall-reopen transition. */
 class StallBudgetTest {
+    /** The tablet loop of 2027-01-02: every reopen landed ten seconds back. */
+    @Test
+    fun aReopenThatLandsBehindTheStallDoesNotEarnAnother() {
+        val recovery = SessionlessStallRecovery()
+        assertTrue(recovery.claim(395_200))
+        for (position in 384_800L..395_200L step 200) recovery.playedTo(position)
+        assertFalse(recovery.claim(395_200))
+    }
+
+    @Test
+    fun playingOnPastTheStallOrAViewersActionEarnsAnotherReopen() {
+        val recovery = SessionlessStallRecovery()
+        assertTrue(recovery.claim(395_200))
+        recovery.playedTo(400_199)
+        assertFalse(recovery.claim(400_199))
+        recovery.playedTo(400_200)
+        assertTrue(recovery.claim(400_200))
+        recovery.resetForViewer()
+        assertTrue(recovery.claim(60_000))
+    }
+
     @Test
     fun budgetStopsAfterThreeSameRungAnswers() {
         val budget = StallReopenBudget()
