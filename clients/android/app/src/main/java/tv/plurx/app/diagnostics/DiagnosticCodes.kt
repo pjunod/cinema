@@ -447,6 +447,7 @@ internal object DiagnosticCodes {
         "sharing_route_storage_unavailable",
         "sharing_self_import",
         "sharing_source_not_prepared",
+        "sharing_source_reconnecting",
         "sharing_source_retry",
         "sharing_source_unavailable",
         "sharing_start_capacity",

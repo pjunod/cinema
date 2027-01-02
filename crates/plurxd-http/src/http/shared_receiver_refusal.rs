@@ -218,6 +218,8 @@ impl From<ReceiverStartReason> for ReceiverSourceStartError {
 pub(crate) fn peer_failure(error: PeerError) -> ReceiverStartError {
     use ReceiverStartReason as Reason;
     let reason = match error {
+        PeerError::LiveTerminal(code) => return ReceiverStartError::LiveTerminal(code),
+        PeerError::LiveRetry(retry) => return ReceiverStartError::LiveRetry(retry),
         PeerError::Unavailable | PeerError::Busy { .. } => {
             return ReceiverStartError::PeerUnavailable
         }
@@ -285,6 +287,8 @@ impl ReceiverStartError {
             Self::Conflict => "conflict",
             Self::Unresolved => ReceiverStartReason::Unconfirmed.name(),
             Self::Unknown => ReceiverStartReason::StoreUnavailable.name(),
+            Self::LiveTerminal(code) => code.code(),
+            Self::LiveRetry(retry) => retry.code(),
             Self::PeerUnavailable => "source_unavailable",
             Self::Ending => ReceiverStartReason::Stopped.name(),
             Self::Deadline => "deadline",

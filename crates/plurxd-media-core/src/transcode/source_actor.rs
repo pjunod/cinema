@@ -30,6 +30,63 @@ pub use start_rehearsal::{RehearsalCensus, StartRehearsalReport, StartRehearsalV
 #[cfg(any(test, feature = "test-support"))]
 pub const GROWING_LEASE_TIMEOUT_MS_FOR_TEST: u32 = GROWING_LEASE_TIMEOUT_MS;
 
+// Expiry of the request budget is not evidence the VOD producer stopped.
+fn vod_pending() -> LiveRefusal {
+    LiveRefusal::transient(SourceWorkerError::NotYet)
+}
+
+fn vod_wait_refusal(error: crate::vodserve::VodError) -> LiveRefusal {
+    use crate::vodserve::VodError;
+    match error {
+        VodError::Pending { .. } | VodError::CapacityUnavailable { .. } | VodError::Busy(_) => {
+            vod_pending()
+        }
+        VodError::Gone(_) => LiveRefusal::terminal(SourceWorkerError::Unavailable),
+        // A fragment can fail to materialize or read while the session
+        // is still live. Only Gone proves the session has ended.
+        VodError::Io(_)
+        | VodError::PublicationFailed(_)
+        | VodError::ProducerFailed(_)
+        | VodError::FiniteMaterialization(_) => {
+            LiveRefusal::transient(SourceWorkerError::Unavailable)
+        }
+    }
+}
+
+#[test]
+fn shared_vod_resource_wait_is_pending_for_busy_and_capacity() {
+    use crate::vodserve::VodError;
+    let retry_after = std::time::Duration::from_secs(1);
+    for err in [
+        VodError::Pending { retry_after },
+        VodError::CapacityUnavailable {
+            reason: "full".into(),
+            retry_after,
+        },
+        VodError::Busy(crate::waitpool::WaitRefused::SessionBusy),
+        VodError::Busy(crate::waitpool::WaitRefused::PoolFull),
+    ] {
+        let refusal = vod_wait_refusal(err);
+        assert!(refusal.is_transient());
+        assert_eq!(refusal.error, SourceWorkerError::NotYet);
+    }
+}
+
+#[test]
+fn shared_vod_resource_faults_only_gone_is_terminal() {
+    use crate::vodserve::{Terminal, VodError};
+    for error in [
+        VodError::Io(std::io::Error::other("temporary read failure")),
+        VodError::PublicationFailed("publication timed out".into()),
+        VodError::ProducerFailed("fragment failed".into()),
+    ] {
+        let refusal = vod_wait_refusal(error);
+        assert!(refusal.is_transient());
+        assert_eq!(refusal.error, SourceWorkerError::Unavailable);
+    }
+    assert!(!vod_wait_refusal(VodError::Gone(Terminal::Deleted)).is_transient());
+}
+
 /// A selected-caption window's own answer: still preparing (`Deadline`) or
 /// over its concurrent-work bound (`Capacity`) passes; anything else is this
 /// track's final answer for this request. Frozen and growing sources share it.
@@ -82,7 +139,7 @@ pub(crate) enum TickFence {
 }
 
 /// How far one renewal extends this owner's Source session lease.
-pub(crate) const SOURCE_SESSION_LEASE_MS: i64 = 60_000;
+pub const SOURCE_SESSION_LEASE_MS: i64 = 60_000;
 
 /// The Store's own lease, enforced where the Store cannot say so. A refusal
 /// that passes on its own is transient only while the lease the Store last
@@ -1921,14 +1978,9 @@ impl SourceViewerActor {
         let wait = Arc::new(ResourceWait::new(deadline));
         // Real opens and reads keep their counted guards in the owned job.
         let owned_wait = Arc::clone(&wait);
-        // A frozen VOD's segment wait has no progress signal here; its
-        // deadline ends the request as it always has.
-        let frozen = self.growing_backing().is_none();
-        let vod_segment = segment && !self.0.direct && frozen;
-        let split_object = matches!(
-            resource.kind(),
-            SharingHlsResourceKind::ChildInit { .. } | SharingHlsResourceKind::ChildSegment { .. }
-        );
+        // A frozen init or segment, including a split rendition, may
+        // still be produced after this individual request expires.
+        let vod_segment = segment && !self.0.direct && growing.is_none();
         let actor = self.clone();
         let resource = resource.clone();
         let job = tokio::spawn(Box::pin(async move {
@@ -1944,9 +1996,7 @@ impl SourceViewerActor {
                 // No range lock: the timed-out read may still hold it.
                 Err(self.deadline_refusal(wait.stall_proven(&growing.expect("growing wait"))))
             }
-            Err(_) if vod_segment && !split_object => {
-                Err(LiveRefusal::terminal(SourceWorkerError::Deadline))
-            }
+            Err(_) if vod_segment => Err(vod_pending()),
             Err(_) => Err(LiveRefusal::transient(SourceWorkerError::Deadline)),
         }
     }
@@ -2119,12 +2169,7 @@ impl SourceViewerActor {
                     SourceResourcePayload::File(
                         publication
                             .result
-                            .map_err(|error| match error {
-                                crate::vodserve::VodError::Pending { .. }
-                                | crate::vodserve::VodError::CapacityUnavailable { .. }
-                                | crate::vodserve::VodError::Busy(_) => pending,
-                                _ => ended,
-                            })?
+                            .map_err(vod_wait_refusal)?
                             .ok_or(unsupported)?,
                     ),
                     publication.owner,
@@ -2149,13 +2194,9 @@ impl SourceViewerActor {
                     )
                     .await
                     .ok_or(ended)?;
-                // A VOD segment not produced before its deadline ends the
-                // request, as it always has: the VOD generation that produces
-                // it reports no progress here to tell a slow job from a stuck
-                // one.
                 (
                     SourceResourcePayload::File(
-                        publication.result.map_err(|_| ended)?.ok_or(ended)?,
+                        publication.result.map_err(vod_wait_refusal)?.ok_or(ended)?,
                     ),
                     publication.owner,
                 )

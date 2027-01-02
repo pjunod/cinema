@@ -112,10 +112,11 @@ impl ReceiverStartActor {
             .channel(state, &received)
             .status(self.channel_request(lifetime, deadline))
             .await
-            .map_err(peer_failure)?;
+            .map_err(|error| self.dial_failure(error))?;
         let known = received
             .lineage()
             .map_err(|_| ReceiverStartError::Unresolved)?;
+        self.observe_peer(&mut peer);
         let receipt = peer
             .file_vod_status(
                 &received.credential,
@@ -124,11 +125,13 @@ impl ReceiverStartActor {
                 &known,
             )
             .await
-            .map_err(|_| ReceiverStartError::Unresolved)?;
+            .map_err(|error| live_failure(peer.answer_persistence(), error));
         // Source IO can park; the original login and exact binding must still
         // hold before any observation reaches the client.
         self.current_delivery_attachment(state).await?;
-        Ok(receipt.into_status())
+        let status = receipt?.into_status();
+        self.0.contact.session_progress();
+        Ok(status)
     }
 
     /// Translate one current-rendition exchange onto the Source tuple. Once
@@ -193,8 +196,9 @@ impl ReceiverStartActor {
                     ),
                 ))
                 .await
-                .map_err(peer_failure)
+                .map_err(|error| self.dial_failure(error))
                 .inspect_err(refused("verified_peer"))?;
+        self.observe_peer(&mut peer);
         let receipt = peer
             .file_control(
                 &received.credential,
@@ -224,6 +228,11 @@ impl ReceiverStartActor {
             }
             Err(error) => {
                 super::log_source_peer_failure("control", "control_exchange", error);
+                if peer.answer_persistence()
+                    || matches!(error, crate::sharing_client::PeerError::Unavailable)
+                {
+                    return Err(live_failure(peer.answer_persistence(), error));
+                }
                 return Ok(SharedControlAnswer::Refused(SharedControlRefusal {
                     code: SharedControlRefusalCode::Unavailable,
                     retry_after_ms: Some(500),
@@ -231,11 +240,25 @@ impl ReceiverStartActor {
             }
         };
         Ok(match receipt.into_outcome() {
-            Ok(response) => SharedControlAnswer::Accepted(Box::new(
-                rebind_to_receiver(response, tuple, request)
-                    .ok_or(ReceiverStartError::Unresolved)?,
-            )),
+            Ok(response) => {
+                let rebound = rebind_to_receiver(response, tuple, request)
+                    .ok_or(ReceiverStartError::Unresolved)?;
+                self.0.contact.session_progress();
+                SharedControlAnswer::Accepted(Box::new(rebound))
+            }
             Err(refusal) => {
+                if peer.answer_persistence()
+                    && matches!(
+                        refusal.code,
+                        SharedControlRefusalCode::Unavailable
+                            | SharedControlRefusalCode::OwnerTransition
+                    )
+                {
+                    return Err(ReceiverStartError::LiveRetry(LiveRetry {
+                        pending: false,
+                        retry_after_ms: refusal.retry_after_ms.unwrap_or(1000).clamp(1, 10000),
+                    }));
+                }
                 // Fences and rate limits are the protocol working; the rest
                 // say the Source could not serve control at all.
                 if matches!(
@@ -622,6 +645,9 @@ pub(super) async fn receiver_status(
     };
     let status = match actor.shared_vod_status(&state, deadline).await {
         Ok(status) => status,
+        Err(ReceiverStartError::PeerUnavailable) => return retry_response(LiveRetry::RECONNECTING),
+        Err(ReceiverStartError::LiveRetry(retry)) => return retry_response(retry),
+        Err(ReceiverStartError::LiveTerminal(_)) => return actor.source_ended(state),
         Err(ReceiverStartError::Capacity) => return StatusCode::TOO_MANY_REQUESTS.into_response(),
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
@@ -742,6 +768,9 @@ pub(super) async fn receiver_control(
         .await
     {
         Ok(answer) => answer,
+        Err(ReceiverStartError::PeerUnavailable) => return retry_response(LiveRetry::RECONNECTING),
+        Err(ReceiverStartError::LiveRetry(retry)) => return retry_response(retry),
+        Err(ReceiverStartError::LiveTerminal(_)) => return actor.source_ended(state),
         Err(ReceiverStartError::Capacity) => SharedControlAnswer::Refused(SharedControlRefusal {
             code: SharedControlRefusalCode::RateLimited,
             retry_after_ms: Some(500),

@@ -83,11 +83,12 @@ impl ReceiverStartActor {
             .direct()
             .cloned()
             .ok_or(ReceiverStartError::Unsupported)?;
-        let (peer, _) = self
+        let (mut peer, _) = self
             .channel(state, &received)
             .media(self.channel_request(lifetime, deadline))
             .await
-            .map_err(peer_failure)?;
+            .map_err(|error| self.dial_failure(error))?;
+        let negotiated = self.observe_peer(&mut peer);
         let known = received
             .lineage()
             .map_err(|_| ReceiverStartError::Unresolved)?;
@@ -101,11 +102,11 @@ impl ReceiverStartActor {
                 &direct,
             )
             .await
-            .map_err(peer_failure)?;
+            .map_err(|error| live_failure(negotiated, error));
         // Source IO can park. Reobserve the original B login, exact route,
         // current binding and delivery grant before returning any bytes.
         self.current_delivery_attachment(state).await?;
-        Ok(opened)
+        opened
     }
 }
 
@@ -321,17 +322,17 @@ pub(super) async fn receiver_direct_actor(
         Err(ReceiverStartError::Capacity) => {
             return refusal(StatusCode::TOO_MANY_REQUESTS, "sharing_delivery_capacity")
         }
-        Err(
-            ReceiverStartError::Unknown
-            | ReceiverStartError::PeerUnavailable
-            | ReceiverStartError::Ending,
-        ) => {
+        Err(ReceiverStartError::PeerUnavailable) => return retry_response(LiveRetry::RECONNECTING),
+        Err(ReceiverStartError::LiveRetry(retry)) => return retry_response(retry),
+        Err(ReceiverStartError::LiveTerminal(_)) => return actor.source_ended(state),
+        Err(ReceiverStartError::Unknown | ReceiverStartError::Ending) => {
             return refusal(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "sharing_delivery_unavailable",
             );
         }
-        Err(_) => {
+        // Local authority failure, or the legacy peer refusal classification.
+        Err(ReceiverStartError::Refused(_)) => {
             actor.begin_retirement(
                 state,
                 plurx_core::sharing_receiver_retirement::ReceiverRetirementReason::Revoked,
@@ -341,8 +342,13 @@ pub(super) async fn receiver_direct_actor(
                 "sharing_delivery_unavailable",
             );
         }
+        Err(_) => return retry_response(LiveRetry::RECONNECTING),
     };
+    let contact = actor.0.contact.clone();
     let stream = opened.body.into_data_stream().map(move |frame| {
+        if frame.as_ref().is_ok_and(|bytes| !bytes.is_empty()) {
+            contact.session_progress();
+        }
         let _writer_ownership = &guard;
         frame
     });

@@ -236,6 +236,8 @@ impl PeerConnection {
             host: self.host.clone(),
             verified_endpoint: self.verified_endpoint.clone(),
             receiver_presentation_affirmed: self.receiver_presentation_affirmed,
+            persistence: self.persistence,
+            contact: None,
             _request_guard: None,
         })
     }
@@ -394,6 +396,7 @@ impl SourceChannel {
             }
             (peer, identity, rtt)
         };
+        peer.persistence = identity.supports(persistence::FEATURE);
         peer._request_guard = Some(req.guard);
         peer.sender.deadline = Some(req.deadline);
         if identity.supports(REQUEST_BUDGET_FEATURE) {
@@ -436,14 +439,24 @@ impl SourceChannel {
         input: ChannelResource<'_>,
     ) -> Result<(playback::SourceResourceHead, Body), PeerError> {
         let (peer, identity) = self.media(input.request.clone()).await?;
+        // Classify each response using that stream's verified capability,
+        // including the one-shot status preflight and range reopens.
+        let classify = |negotiated: bool, error: PeerError| match error {
+            PeerError::LiveRetry(_) | PeerError::LiveTerminal(_) => error,
+            _ if negotiated => PeerError::Unavailable,
+            _ => error,
+        };
         if !identity.supports(PERSISTENT_CHANNEL_FEATURE) {
-            self.status(input.request)
-                .await?
+            let mut status = self.status(input.request).await?;
+            let negotiated = status.answer_persistence();
+            status
                 .file_status(input.credential, input.viewer, input.session, input.known)
-                .await?;
+                .await
+                .map_err(|error| classify(negotiated, error))?;
         }
         let supports_range =
             identity.supports(RESOURCE_RANGE_FEATURE) && ResourceRange::allowed(input.resource);
+        let negotiated = peer.answer_persistence();
         let (mut head, body) = peer
             .resource_parts(
                 input.credential,
@@ -453,7 +466,8 @@ impl SourceChannel {
                 input.resource,
                 input.range.filter(|_| supports_range),
             )
-            .await?;
+            .await
+            .map_err(|error| classify(negotiated, error))?;
         head.supports_range = supports_range;
         Ok((head, body))
     }
@@ -552,6 +566,7 @@ mod tests {
                             Response::new(Body::from(identity))
                         } else {
                             assert!(request.uri().path().ends_with("/resources"));
+                            assert_eq!(request.headers()[persistence::HEADER], "v1");
                             let budget = request.headers()[REQUEST_BUDGET_HEADER]
                                 .to_str()
                                 .expect("ASCII budget")
@@ -628,6 +643,7 @@ mod tests {
             PERSISTENT_CHANNEL_FEATURE,
             REQUEST_BUDGET_FEATURE,
             RESOURCE_RANGE_FEATURE,
+            persistence::FEATURE,
         ];
         let released = CancellationToken::new();
         let initial = ChannelRequest {
@@ -646,6 +662,7 @@ mod tests {
             })
             .await
             .expect("verified control");
+        assert!(media.answer_persistence() && control.answer_persistence());
         assert!(!Arc::ptr_eq(&media.connection, &control.connection));
         // A sibling stream may outlive the dialer's session indefinitely.
         let (sibling, _) = channel.media(req()).await.expect("sibling stream");
@@ -766,6 +783,7 @@ mod tests {
             })
             .await
             .expect("legacy peer");
+        assert!(!peer.answer_persistence());
         assert!(peer.sender.budget.is_none());
         assert!(channel.media.lock().await.cached.is_none());
         // Both subsequent dials must reach the barrier while in flight.

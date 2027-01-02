@@ -1171,7 +1171,9 @@ where
 {
     let (field, value, guard) = content;
     let assignment = ingress::actual_assignment(entry).ok_or_else(unavailable)?;
-    ingress::publication_allowed(&state, &assignment).await?;
+    ingress::publication_allowed(&state, &assignment)
+        .await
+        .map_err(|e| e.live_answer(headers))?;
     let (_, grant) = current_reference(&state, headers, &input.start.reference).await?;
     if grant != entry.grant {
         return Err(unavailable());
@@ -1303,7 +1305,6 @@ async fn status(
     connection: Option<axum::Extension<crate::SharingConnectionCancellation>>,
     body: axum::body::Body,
 ) -> Result<axum::response::Response, ApiError> {
-    use axum::response::IntoResponse;
     let deadline = headers.deadline(super::shared_request_budget::CONTROL);
     let bytes = axum::body::to_bytes(body, 128 * 1024)
         .await
@@ -1313,6 +1314,10 @@ async fn status(
     let hash = source_credential_hash(&headers).inspect_err(|_| { tracing::warn!(target: "plurx::sharing", stage = "source_status.credential", error_class = "invalid", "Source status refused"); })?;
     let current = current_reference(&state, &headers, &input.start.reference).await;
     tracing::debug!(target: "plurx::sharing", stage = "source_status.current_reference", current_authority = current.is_ok(), "Source status authority observation");
+    // A failed live proof is not a cleanup receipt. Keep the old
+    // cleanup-only projection for legacy and recovery callers.
+    let live = super::sharing::answer::affirmed(&headers);
+    let current = if live { Ok(current?) } else { current };
     let entry = match current.as_ref() {
         Ok((current_hash, current_grant)) => state.source_http_starts.current_entry(
             *current_grant,
@@ -1343,7 +1348,7 @@ async fn status(
                     Box::pin(superseded::status(&state, &hash, &viewer, &input, require_sealed))
                         .await?
                 {
-                    return Ok(axum::Json(facts).into_response());
+                    return Ok(status_projection(facts, crate::sharing_client::persistence::Terminal::Superseded));
                 }
             }
             Err(missing)
@@ -1355,10 +1360,10 @@ async fn status(
         .inspect_err(|_| { tracing::warn!(target: "plurx::sharing", stage = "source_status.known_lineage", error_class = "operation_refused", "Source status refused"); })
         .map_err(SourceStartFailure::response)?;
     if let Some(terminal) = entry.direct_terminal() {
-        return Ok(
-            axum::Json(terminal_status_facts(&entry, terminal.incarnation_id, true))
-                .into_response(),
-        );
+        return Ok(status_projection(
+            terminal_status_facts(&entry, terminal.incarnation_id, true),
+            crate::sharing_client::persistence::Terminal::Ended,
+        ));
     }
     let owned = match entry.wait(deadline).await {
         Ok(owned) => owned,
@@ -1366,12 +1371,10 @@ async fn status(
             // Compaction may have replaced the live outcome after the first
             // terminal observation. Re-read before mapping a live-only error.
             if let Some(terminal) = entry.direct_terminal() {
-                return Ok(axum::Json(terminal_status_facts(
-                    &entry,
-                    terminal.incarnation_id,
-                    true,
-                ))
-                .into_response());
+                return Ok(status_projection(
+                    terminal_status_facts(&entry, terminal.incarnation_id, true),
+                    crate::sharing_client::persistence::Terminal::Ended,
+                ));
             }
             return Err(error.response());
         }
@@ -1433,7 +1436,9 @@ async fn status(
             // projection below.
             Err(refusal) => {
                 tracing::warn!(target: "plurx::sharing", stage = "source_status.direct_published", transient = refusal.transient, "Source status refused");
-                if refusal.transient {
+                // A recheck after the actor opened can itself fail. Only
+                // the actor can attest retirement, never a failed store read.
+                if refusal.transient || (live && !owned.actor.is_retiring()) {
                     return Err(refusal.answer);
                 }
             }
@@ -1451,7 +1456,7 @@ async fn status(
             }
         }
         if let Ok((response, guard)) = opened {
-            ingress::publication_allowed(&state, &owned.assignment).await.inspect_err(|_| { tracing::warn!(target: "plurx::sharing", stage = "source_status.publication_allowed", error_class = "operation_refused", "Source status refused"); })?;
+            ingress::publication_allowed(&state, &owned.assignment).await.inspect_err(|_| { tracing::warn!(target: "plurx::sharing", stage = "source_status.publication_allowed", error_class = "operation_refused", "Source status refused"); }).map_err(|e|e.live_answer(&headers))?;
             entry
                 .observe_published(&owned, &response)
                 .inspect_err(|_| { tracing::warn!(target: "plurx::sharing", stage = "source_status.observed_reply", error_class = "operation_refused", "Source status refused"); })
@@ -1485,7 +1490,21 @@ async fn status(
         owned.assignment.binding().incarnation_id(),
         owned.actor.settlement_status() == Some(Ok(())),
     );
-    Ok(axum::Json(facts).into_response())
+    Ok(status_projection(
+        facts,
+        crate::sharing_client::persistence::Terminal::Ended,
+    ))
+}
+
+// Preserve the exact cleanup payload for older callers. Only an affirmed
+// live request consumes the terminal marker at the outer guard.
+fn status_projection(
+    facts: Value,
+    terminal: crate::sharing_client::persistence::Terminal,
+) -> axum::response::Response {
+    let mut response = axum::Json(facts).into_response();
+    response.extensions_mut().insert(terminal);
+    response
 }
 async fn end(
     axum::extract::State(state): axum::extract::State<crate::state::AppState>,
@@ -2146,7 +2165,9 @@ async fn resources(
     let opened = owned.actor.open_resource(&input.resource, deadline).await;
     let (_, current_grant) =
         current_reference(&state, &headers, &input.operation.start.reference).await?;
-    ingress::publication_allowed(&state, &owned.assignment).await?;
+    ingress::publication_allowed(&state, &owned.assignment)
+        .await
+        .map_err(|e| e.live_answer(&headers))?;
     if current_grant != grant {
         return Err(unavailable());
     }
@@ -2159,7 +2180,9 @@ async fn resources(
                 SharingHlsResourceKind::SubtitlePlaylist { .. }
                     | SharingHlsResourceKind::SubtitleSegment { .. }
             );
-        if error == SourceWorkerError::Capacity
+        if error == SourceWorkerError::NotYet && refusal.is_transient() {
+            segment_pending()
+        } else if error == SourceWorkerError::Capacity
             || (error == SourceWorkerError::Deadline && native_caption)
         {
             ApiError::TypedRetry {
@@ -2171,6 +2194,10 @@ async fn resources(
         } else if refusal.is_transient() {
             // The receiver relays this as unavailable and keeps the session.
             live_refusal_retry()
+        } else if error == SourceWorkerError::Unavailable
+            && super::sharing::answer::affirmed(&headers)
+        {
+            ApiError::typed(StatusCode::GONE, "session_ended", "Shared playback ended")
         } else {
             SourceStartFailure::from(error).response()
         }
@@ -2946,13 +2973,26 @@ async fn current_reference<H: AuthenticationHeaders + Send + Sync + ?Sized>(
         store::sharing_catalogue_details::SourceDetailsRead,
     };
     let (hash, grant) = super::shared_library::authority(state, headers).await?;
-    let SourceDetailsRead::Authorized(witness) = state
+    let removed = || {
+        if super::sharing::answer::affirmed(headers.raw_headers()) {
+            ApiError::typed(
+                StatusCode::GONE,
+                "source_changed",
+                "Shared title no longer available",
+            )
+        } else {
+            unavailable()
+        }
+    };
+    let witness = match state
         .store
         .source_item_file_witness(&hash, grant, target.item_id.clone(), target.file_id.clone())
         .await
         .map_err(|_| unavailable())?
-    else {
-        return Err(unavailable());
+    {
+        SourceDetailsRead::Authorized(witness) => witness,
+        SourceDetailsRead::Capacity => return Err(unavailable()),
+        SourceDetailsRead::Unavailable => return Err(removed()),
     };
     if !witness.matches_source_file(
         target.server_id,
@@ -2961,7 +3001,7 @@ async fn current_reference<H: AuthenticationHeaders + Send + Sync + ?Sized>(
         &target.item_id,
         &target.file_id,
     ) {
-        return Err(unavailable());
+        return Err(removed());
     }
     let envelope = state
         .store
@@ -2980,7 +3020,7 @@ async fn current_reference<H: AuthenticationHeaders + Send + Sync + ?Sized>(
     )
     .map_err(|_| unavailable())?;
     if key.file_revision(&witness).map_err(|_| unavailable())? != target.revision {
-        return Err(unavailable());
+        return Err(removed());
     }
     Ok((hash, grant))
 }
@@ -2996,6 +3036,64 @@ fn live_refusal_retry() -> ApiError {
         code: crate::sharing_client::SOURCE_LIVE_RETRY_CODE,
         message: "Shared playback is briefly unavailable".to_owned(),
         retry_after_seconds: 1,
+    }
+}
+
+fn segment_pending() -> ApiError {
+    ApiError::TypedRetry {
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        code: "segment_pending",
+        message: "The segment is being produced".into(),
+        retry_after_seconds: 1,
+    }
+}
+
+#[tokio::test]
+async fn shared_admission_store_custody_timeout_and_direct_failures_retry() {
+    use super::sharing::answer::project;
+    use crate::transcode::source_actor::SourceWorkerError;
+    let gate = ingress::RegistrationGate::default();
+    let _held = gate
+        .acquire(std::time::Instant::now() + std::time::Duration::from_secs(1))
+        .await
+        .unwrap();
+    let timed_out = gate.acquire(std::time::Instant::now()).await.unwrap_err();
+    for (site, error) in [
+        // current_reference, member reads, registration, ACK repair and the
+        // 32-slot custody cap all answer through this exact constructor.
+        ("store or custody", unavailable()),
+        ("registration deadline", timed_out),
+        (
+            "direct deadline",
+            SourceStartFailure::from(SourceWorkerError::Deadline).response(),
+        ),
+        (
+            "direct stale proof",
+            SourceStartFailure::from(SourceWorkerError::Unavailable).response(),
+        ),
+        (
+            "direct body cap",
+            SourceStartFailure::from(SourceWorkerError::Capacity).response(),
+        ),
+        ("unresolved", SourceStartFailure::Unresolved.response()),
+        ("vod wait", segment_pending()),
+    ] {
+        let response = project(error.into_response()).await;
+        assert!(
+            matches!(
+                response.status(),
+                StatusCode::SERVICE_UNAVAILABLE | StatusCode::TOO_MANY_REQUESTS
+            ),
+            "{site}"
+        );
+        assert_eq!(response.headers()["retry-after"], "1", "{site}");
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["persistence"], "transient", "{site}");
+        assert_eq!(value["retry_after_ms"], 1000, "{site}");
+        assert_eq!(value["code"] == "segment_pending", site == "vod wait");
     }
 }
 

@@ -28,6 +28,9 @@ use uuid::Uuid;
 #[path = "sharing_body.rs"]
 mod body_relay;
 pub use body_relay::{owned_body, relay_body, BodyBounds, BodyReceipt};
+#[path = "sharing_persistence.rs"]
+pub mod persistence;
+use persistence::LiveRetry;
 
 #[path = "sharing_playback_client.rs"]
 mod playback;
@@ -94,6 +97,8 @@ fn peer_retry_after_secs(value: Option<&HeaderValue>) -> u64 {
 
 #[derive(Clone, Copy, Debug)]
 pub enum PeerError {
+    LiveRetry(LiveRetry),
+    LiveTerminal(persistence::Terminal),
     Unavailable,
     /// This completed optional Start is waiting on Source title qualification.
     StartNotPrepared {
@@ -194,6 +199,8 @@ fn dial_delay(index: usize, count: usize) -> Duration {
 pub const RESOURCE_RANGE_FEATURE: &str = "resource_range_v1";
 pub const SOURCE_FEATURES: &[&str] = &[
     RESOURCE_RANGE_FEATURE,
+    // T1. Live media, status and control answers.
+    persistence::FEATURE,
     START_BUDGET_FEATURE,
     GRANT_END_FEATURE,
     CATALOGUE_BROWSE_FEATURE,
@@ -290,6 +297,8 @@ pub struct PeerConnection {
     host: String,
     verified_endpoint: Option<Endpoint>,
     receiver_presentation_affirmed: bool,
+    persistence: bool,
+    contact: Option<persistence::Contact>,
 }
 
 /// Supplies the current egress for a new pinned dial.
@@ -519,6 +528,8 @@ impl PeerConnection {
             host,
             verified_endpoint: None,
             receiver_presentation_affirmed: false,
+            persistence: false,
+            contact: None,
         })
     }
     pub fn receiver_presentation_affirmed(&self) -> bool {
@@ -546,6 +557,7 @@ impl PeerConnection {
         if identity.features.len() > 32 || identity.features.iter().any(|f| f.len() > 64) {
             return Err(PeerError::InvalidResponse);
         }
+        self.persistence = identity.supports(persistence::FEATURE);
         Ok(identity)
     }
     async fn request<T: DeserializeOwned>(

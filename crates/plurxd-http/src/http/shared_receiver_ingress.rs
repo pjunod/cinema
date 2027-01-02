@@ -116,7 +116,10 @@ pub(crate) fn actor_error(error: ReceiverStartError) -> ApiError {
             StatusCode::SERVICE_UNAVAILABLE,
             ReceiverStartReason::Unconfirmed.viewer_code(),
         ),
-        ReceiverStartError::Unavailable | ReceiverStartError::PeerUnavailable => {
+        ReceiverStartError::LiveTerminal(_) => (StatusCode::GONE, "sharing_start_stopped"),
+        ReceiverStartError::Unavailable
+        | ReceiverStartError::LiveRetry(_)
+        | ReceiverStartError::PeerUnavailable => {
             (StatusCode::SERVICE_UNAVAILABLE, "sharing_start_unavailable")
         }
         ReceiverStartError::ResourceBusy { retry_after_secs } => {

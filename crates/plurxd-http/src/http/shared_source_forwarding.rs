@@ -1399,8 +1399,24 @@ fn decode_control(body: &[u8]) -> Result<Response, ApiError> {
     } else {
         None
     };
+    // The signed control hop preserves bytes, not response extensions.
+    // Restore the terminal marker only from a settled Status projection.
+    // An unresolved cleanup answer is never proof of settlement.
+    let settled = status == StatusCode::OK
+        && serde_json::from_slice::<serde_json::Value>(&bytes)
+            .ok()
+            .is_some_and(|v| {
+                v["state"] == "settled"
+                    && v.get("incarnation_id").is_some()
+                    && v.get("confirmation_id").is_none()
+            });
     let mut response = Response::new(Body::from(bytes));
     *response.status_mut() = status;
+    if settled {
+        response
+            .extensions_mut()
+            .insert(crate::sharing_client::persistence::Terminal::Ended);
+    }
     if let Some(code) = code {
         response
             .extensions_mut()

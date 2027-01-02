@@ -393,6 +393,8 @@ fn clone_error(error: &PeerError) -> PeerError {
             code,
             stage: *stage,
         },
+        PeerError::LiveTerminal(code) => PeerError::LiveTerminal(*code),
+        PeerError::LiveRetry(retry) => PeerError::LiveRetry(*retry),
         PeerError::Busy { retry_after_secs } => PeerError::Busy {
             retry_after_secs: *retry_after_secs,
         },
