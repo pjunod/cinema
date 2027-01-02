@@ -246,6 +246,16 @@ struct SharedSharingManagementClient {
 }
 
 extension SharedSharingManagementClient {
+    func renameShare(_ scope: SharedLimitScope, from current: String, to name: String) async throws {
+        let value = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty, value.utf8.count <= 128, SharedSharingUnmanagedImport.displayable(value) != nil else {
+            throw SharedSharingManagementError.invalid("Enter a name of up to 128 bytes.")
+        }
+        let kind = scope.source ? "exports" : "imports"
+        try await mutation("sharing/\(kind)/\(id(scope.id))/name", method: "PUT",
+                           body: ["expected_name": .string(current), "name": .string(value)])
+    }
+
     private func limitsPath(_ scope: SharedLimitScope) throws -> String {
         let kind = scope.source ? "exports" : "imports"
         return "sharing/\(kind)/\(try id(scope.id))/limits"

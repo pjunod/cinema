@@ -890,8 +890,16 @@ struct SharedEncoreLibraryView: View {
             EncoreTouchLandscape(item: item, width: cardWidth)
             #endif
         } else {
-            PosterCard(item: item, width: cardWidth)
+            PosterCard(item: posterItem(item), width: cardWidth)
         }
+    }
+
+    // The share badge already includes the source height. Suppress only the
+    // poster's duplicate chip, keeping the full catalogue item for navigation.
+    private func posterItem(_ item: Item) -> Item {
+        var poster = item
+        if grid.badges[item.id] != nil { poster.resolution = nil }
+        return poster
     }
 
     /// Where the posters will be.

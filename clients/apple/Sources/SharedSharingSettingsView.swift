@@ -10,6 +10,8 @@ struct SharedSharingSettingsView: View {
             SharedSharingEnableSection()
             Section {
                 NavigationLink("Playback limits") { SharedLimitSettings() }
+                NavigationLink("Libraries you are sharing") { SharedSharingManagementView(page: .exports) }
+                NavigationLink("Libraries shared with you") { SharedSharingManagementView(page: .imports) }
             }
             Section {
                 // Under Encore they are on the Libraries page.

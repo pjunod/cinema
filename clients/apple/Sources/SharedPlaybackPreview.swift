@@ -45,7 +45,9 @@ struct SharedPlaybackPreview: View {
                 result = .make(response.decision, server: server)
             } catch {
                 guard !Task.isCancelled else { return }
-                result = .failure((error as? APIError)?.refusalCode, server: server)
+                let policy = SharedItems.shared.library(containing: start.reference)?.playbackLimits
+                result = .failure((error as? APIError)?.refusalCode, server: server,
+                                  policy: policy, originalHeight: file.height)
             }
         }
     }
@@ -59,7 +61,7 @@ struct SharedVerdictCard: View {
         if verdict?.canTryOriginal == true { return StatusPalette.color(.warn) }
         if verdict?.pill != nil, verdict?.reason != nil { return .blue }
         if verdict?.pill == "Fits your link" { return StatusPalette.color(.ok) }
-        return Palette.accent
+        return Palette.muted
     }
 
     var body: some View {
@@ -74,15 +76,12 @@ struct SharedVerdictCard: View {
                 else if let route = verdict.route { Text(route).font(.callout) }
                 #else
                 if let route = verdict.route {
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 5) {
-                            ForEach(Array(route.components(separatedBy: " · ").enumerated()), id: \.offset) { _, part in
-                                Text(part).font(.caption.weight(.semibold))
-                                    .padding(.vertical, 4).padding(.horizontal, 7)
-                                    .background(Palette.onBg.opacity(0.07), in: RoundedRectangle(cornerRadius: 5))
-                            }
-                        }.fixedSize(horizontal: true, vertical: false)
-                        Text(route).font(.caption.weight(.semibold))
+                    PlayerChromeFlow(spacing: 5, lineSpacing: 4) {
+                        ForEach(Array((verdict.formatChips.isEmpty ? [route] : verdict.formatChips).enumerated()), id: \.offset) { _, part in
+                            Text(part).font(.caption.weight(.semibold))
+                                .padding(.vertical, 4).padding(.horizontal, 7)
+                                .background(Palette.onBg.opacity(0.07), in: RoundedRectangle(cornerRadius: 5))
+                        }
                     }
                 }
                 if let reason = verdict.reason { Text(reason).font(.callout) }

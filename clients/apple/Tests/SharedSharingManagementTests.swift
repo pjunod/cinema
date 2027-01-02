@@ -1,6 +1,7 @@
 import Foundation
 import XCTest
 import UIKit
+import SwiftUI
 #if os(iOS)
 import AVFoundation
 #endif
@@ -10,19 +11,20 @@ private final class SharedManagementHTTP: URLProtocol {
     static var body = Data()
     static var status = 200
     static var requests: [URLRequest] = []
+    static var routes: [String: Data] = [:]
     static var beforeResponse: (() -> Void)?
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
         Self.requests.append(request); Self.beforeResponse?()
         client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: Self.status, httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: Self.body); client?.urlProtocolDidFinishLoading(self)
+        client?.urlProtocol(self, didLoad: Self.routes[request.url!.path] ?? Self.body); client?.urlProtocolDidFinishLoading(self)
     }
     override func stopLoading() {}
 }
 
 final class SharedSharingManagementTests: XCTestCase {
-    override func tearDown() { SharedManagementHTTP.requests = []; SharedManagementHTTP.status = 200; SharedManagementHTTP.beforeResponse = nil; Session.shared.setCredentials(origin: "", token: nil) }
+    override func tearDown() { SharedManagementHTTP.routes = [:]; SharedManagementHTTP.requests = []; SharedManagementHTTP.status = 200; SharedManagementHTTP.beforeResponse = nil; Session.shared.setCredentials(origin: "", token: nil) }
     private let uuid = "11111111-1111-4111-8111-111111111111"
     private let server = "22222222-2222-4222-8222-222222222222"
     private let epoch = "33333333-3333-4333-8333-333333333333"
@@ -573,3 +575,114 @@ extension SharedSharingManagementTests {
         } catch { XCTAssertEqual(SharedManagementHTTP.requests.count, 1) }
     }
 }
+
+#if DEBUG
+extension SharedSharingManagementTests {
+    @MainActor func testSharingLimitManagementScreens() async throws {
+        guard let path = ProcessInfo.processInfo.environment["SHARED_LIMIT_PROOFS"] else { throw XCTSkip("Simulator screenshots") }
+        let folder = URL(fileURLWithPath: path)
+        let root = try JSONSerialization.jsonObject(with: Data(contentsOf: folder.appendingPathComponent("limits-fixtures.json"))) as! [String: Any]
+        let api = try client()
+        var routes = [String: Data]()
+        func stub(_ path: String, _ body: Any) throws {
+            routes["/api/v1/" + path] = try JSONSerialization.data(withJSONObject: body)
+        }
+        let libraries = [["id": 1, "name": "Movies", "kind": "movies"], ["id": 2, "name": "TV", "kind": "shows"]] as [[String: Any]]
+        try stub("libraries", libraries)
+        try stub("sharing/endpoints", ["manifest": NSNull()])
+        try stub("sharing/limits", XCTUnwrap(root["defaults"]))
+        var exports = [[String: Any]](), imports = [[String: Any]]()
+        let people = ["dana", "rob", "maya", "tom", "alex"]
+        for (offset, key) in people.enumerated() {
+            let name = key.capitalized + "’s Cinema"
+            let id = String(offset + 1) + uuid.dropFirst()
+            let group = offset < 2 ? "exports" : "imports"
+            let samples = try XCTUnwrap(root[group] as? [String: Any])
+            try stub("sharing/\(group)/\(id)/limits", XCTUnwrap(samples[key]))
+            let code = "1234567890abcdef"
+            if offset < 2 {
+                let grant: [String: Any] = ["id": id, "recipient_server_id": server, "state": "active", "scope_generation": 1,
+                                            "credential_generation": 1, "catalogue_generation": 1, "mutation_generation": 1, "pending_expires_at_ms": 1]
+                exports.append(["grant": grant, "recipient_name": name, "invitation_id": uuid, "claim_id": epoch,
+                                "library_ids": offset == 0 ? ["1", "2"] : ["1"], "pairing_code": code])
+            } else {
+                let endpoint: [String: Any] = ["ipv4": "100.64.1.2", "ts_fqdn": "cinema.example.ts.net", "port": 8443,
+                                               "spki_sha256": String(repeating: "a", count: 64)]
+                let summary: [String: Any] = ["id": id, "source_server_id": server, "catalogue_epoch": epoch, "source_name": name,
+                    "claim_id": uuid, "remote_grant_id": epoch, "state": "active", "assignment_generation": 2,
+                    "lifecycle_generation": 3, "endpoint_generation": 2, "endpoints": [endpoint]]
+                imports.append(["import": summary, "pairing_code": code])
+                let source: [String: Any] = ["state": "active", "import_id": id, "server_id": server, "catalogue_epoch": epoch,
+                                             "lifecycle_generation": 3, "expected_assignment_generation": 2]
+                let movies: [String: Any] = ["library_id": "1", "name": "Movies", "kind": "movies", "anime": false]
+                let tv: [String: Any] = ["library_id": "2", "name": "TV", "kind": "shows", "anime": false]
+                var titles = source, groups = source
+                titles["libraries"] = offset == 2 ? [movies, tv] : [movies]
+                groups["assignments"] = [["library_id": "1", "user_ids": Array(1...[3, 1, 2][offset - 2])]]
+                try stub("sharing/imports/\(id)/libraries", titles)
+                try stub("sharing/imports/\(id)/assignments", groups)
+            }
+        }
+        try stub("sharing/exports", ["exports": exports, "next": NSNull()])
+        try stub("sharing/imports", ["imports": imports])
+        SharedManagementHTTP.routes = routes
+        for style in [UIUserInterfaceStyle.dark, .light] {
+            try await captureLimits(SharedLimitSettings(client: api), name: "1", style: style, folder: folder)
+            let rob = SharedLimitScope(id: "2" + uuid.dropFirst(), source: true)
+            try await captureLimits(SharedSharingManagementView(page: .exports, client: api, expandedScope: rob),
+                                    name: "2", style: style, folder: folder)
+            try await captureLimits(SharedSharingManagementView(page: .imports, client: api),
+                                    name: "3", style: style, folder: folder)
+            let tom = SharedLimitScope(id: "4" + uuid.dropFirst(), source: false)
+            try await captureLimits(SharedSharingManagementView(page: .imports, client: api, expandedScope: tom),
+                                    name: "3-edit", style: style, folder: folder)
+        }
+        XCTAssertTrue(SharedManagementHTTP.requests.contains { $0.url?.path.hasSuffix("/assignments") == true })
+        XCTAssertTrue(SharedManagementHTTP.requests.allSatisfy { $0.httpMethod == "GET" })
+    }
+}
+
+@MainActor
+func captureLimits<Content: View>(_ content: Content, name: String, style: UIUserInterfaceStyle, folder: URL) async throws {
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+    let window = UIWindow(windowScene: scene)
+    window.windowLevel = .alert + 1
+    defer { window.isHidden = true; window.rootViewController = nil }
+    #if os(tvOS)
+    let device = "atv"
+    #else
+    let device = UIDevice.current.userInterfaceIdiom == .pad ? "ipad" : "ios"
+    #endif
+    let mode = style == .dark ? "dark" : "light"
+    let root = NavigationStack { content }
+        .environmentObject(RemoteNavigationCoordinator())
+        .tint(Palette.accent)
+        .environment(\.colorScheme, style == .dark ? .dark : .light)
+    let host = UIHostingController(rootView: root)
+    host.overrideUserInterfaceStyle = style
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+    try await Task.sleep(for: .milliseconds(850))
+    func capture(_ part: String) throws {
+        let image = UIGraphicsImageRenderer(bounds: window.bounds).image { _ in
+            window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+        }
+        try XCTUnwrap(image.pngData()).write(to: folder.appendingPathComponent("\(device)-\(name)\(part)-\(mode).png"))
+    }
+    try capture("")
+    func scroll(_ view: UIView) -> UIScrollView? {
+        if let list = view as? UIScrollView, list.contentSize.height > list.bounds.height { return list }
+        return view.subviews.lazy.compactMap { scroll($0) }.first
+    }
+    if let list = scroll(window) {
+        let end = list.contentSize.height - list.bounds.height + list.adjustedContentInset.bottom
+        var index = 0
+        while list.contentOffset.y + 8 < end && index < 5 {
+            index += 1
+            list.setContentOffset(CGPoint(x: 0, y: min(end, list.contentOffset.y + list.bounds.height * 0.7)), animated: false)
+            try await Task.sleep(for: .milliseconds(420))
+            try capture("-\(index)")
+        }
+    }
+}
+#endif

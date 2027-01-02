@@ -240,13 +240,9 @@ enum EncoreSharedChoices {
     static let madeHeading = "Made from the soundtrack"
     static let timingHeading = "Timing"
 
-    @MainActor static func quality(_ plan: SharedPlaybackPlan, choose: @escaping (PlaybackQuality) -> Void) -> [RemoteChoice] {
+    static func quality(_ plan: SharedPlaybackPlan, choose: @escaping (PlaybackQuality) -> Void) -> [RemoteChoice] {
         PlaybackQuality.allCases.map { quality in
-            let restriction = plan.restriction(quality)
-            return RemoteChoice(id: quality.rawValue, label: plan.qualityLabel(quality), selected: plan.rawQuality == quality,
-                                detail: restriction, unavailable: restriction != nil) {
-                if restriction == nil { choose(quality) }
-            }
+            RemoteChoice(id: quality.rawValue, label: quality.label, selected: plan.rawQuality == quality) { choose(quality) }
         }
     }
 
@@ -510,8 +506,12 @@ struct EncoreSharedPlayerScreen: View {
         .remoteChoicePresentation(isPresented: Binding(get: { panel != nil && !compactSubtitles }, set: { if !$0 { panel = nil } }),
                                   scope: scope + ":panel", backdrop: .video, onDismiss: panelClosed) {
             if let panel {
-                RemoteChoicePanel(scope: scope + ":panel", title: panel.rawValue.capitalized, choices: choices(panel),
-                                  note: panel == .more ? playbackInfo : nil)
+                RemoteChoicePanel(
+                    scope: scope + ":panel", title: panel.rawValue.capitalized, choices: choices(panel),
+                    note: panel == .more ? plan.sharedPlaybackInfo(
+                        server: facts.server,
+                        status: EncoreSharedWords.status(controller.statusSummary, plan: plan, server: facts.server)
+                    ) : nil)
             }
         }
         .confirmationDialog("Bring playback back to this device for these subtitles?", isPresented: $confirmingLocal, titleVisibility: .visible) {
@@ -880,7 +880,7 @@ struct EncoreSharedPlayerScreen: View {
         case .audio:
             return EncoreSharedChoices.audio(plan) { change("Changing the audio", SharedDirectedChange(audioIndex: .some($0))) }
         case .quality:
-            return EncoreSharedChoices.quality(plan) { change("Changing the quality", SharedDirectedChange(quality: $0)) }
+            return plan.sharedQualityChoices { change("Changing the quality", SharedDirectedChange(quality: $0)) }
         case .subtitles:
             let made = EncoreSharedChoices.Made(
                 assets: captions.eligibleAssets, selected: captions.selected,
@@ -898,12 +898,6 @@ struct EncoreSharedPlayerScreen: View {
                 }
             }
         }
-    }
-
-    private var playbackInfo: String {
-        let method = EncoreSharedWords.status(controller.statusSummary, plan: plan, server: facts.server)
-        let lines = plan.sharingInfo(server: facts.server).map { "\($0.0)   \($0.1)" }
-        return ([method] + lines).joined(separator: "\n")
     }
 
     private func report() {

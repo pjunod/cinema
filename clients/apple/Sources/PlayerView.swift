@@ -5482,7 +5482,7 @@ struct SharedPlayerControls: View {
         })
     }
     private func openQualityChoices() {
-        openChoices("Quality", choices: EncoreSharedChoices.quality(plan) { quality in
+        openChoices("Quality", choices: plan.sharedQualityChoices { quality in
             Task { await controller.change(SharedDirectedChange(quality: quality)) }
         })
     }

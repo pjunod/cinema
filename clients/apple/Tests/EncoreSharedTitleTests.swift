@@ -48,6 +48,7 @@ final class EncoreSharedTitleTests: XCTestCase {
     private var windows: [UIWindow] = []
     private var suites: [String] = []
     private let savedTheme = UserDefaults.standard.string(forKey: "plurx.theme")
+    private var limitScene: String?
     private var delivery = "available"
     private var watches: [Int: [String: Any]] = [:]
     private var status = 200
@@ -145,7 +146,22 @@ final class EncoreSharedTitleTests: XCTestCase {
             row["kind"] = "movie"; row["title"] = Self.filmTitles[id - 7]; row["year"] = 2023
             row["overview"] = "A salvage crew finds a trawler adrift with its nets full and nobody aboard. The log stops in the middle of a sentence, and the radio is still warm."
             if listed { row["resolution"] = [10, 13].contains(id) ? 1080 : 2160 }
+            if limitScene == "grid", listed {
+                row["resolution"] = [2160, 1080, 720][(id - 7) % 3]
+                row["dynamic_range"] = "sdr"
+            }
+            if limitScene == "grid" {
+                row["title"] = ["Harbour Lights", "Paper Kites", "Low Tide", "The Long Field", "Ember Street",
+                                "Night Ferry", "Still Water", "A Summer Away", "Still Life"][id - 7]
+            } else if id == 7, let limitScene {
+                row["title"] = ["link_bound": "Northern Line", "original": "The Salt Road",
+                                "not_offered": "Glass Orchard"][limitScene] ?? "Harbour Lights"
+                row["year"] = ["link_bound": 2025, "original": 2024, "not_offered": 2022][limitScene] ?? 2023
+            }
             pictures(id == 7 ? 1 : id - 6, runtime: 7_440_000)
+            if limitScene != nil {
+                row["presentation"] = ["runtime_ms": 7_080_000, "ratings": []]
+            }
         } else if id == 1 {
             row["kind"] = "series"; row["title"] = "Harbor Lights"; row["year"] = 2023
             row["overview"] = "A harbor town, its night desk and the ledger nobody will talk about."
@@ -193,6 +209,13 @@ final class EncoreSharedTitleTests: XCTestCase {
         let url = request.url!, path = url.path, name = url.lastPathComponent
         func json(_ value: Any, _ status: Int = 200) throws -> (Int, String, Data) { (status, "application/json", try JSONSerialization.data(withJSONObject: value)) }
         if name == "decision", let playbackPreview {
+            if limitScene == "not_offered" {
+                return try json(["code": "sharing_limits_not_offered", "message": "Over this share’s limits"], 409)
+            }
+            if limitScene == "full" {
+                return try json(["code": "sharing_share_streams_full", "message": "All streams are in use"], 409)
+            }
+            if limitScene == "unknown" { return try json(["message": "Unknown"], 502) }
             let file = try file("50", title: 7, height: 2160, hdr: "hdr10", label: "HDR10+", audio: 1)
             let base = try XCTUnwrap(file["file_base"] as? String)
             var result = playbackPreview
@@ -203,6 +226,15 @@ final class EncoreSharedTitleTests: XCTestCase {
             result["delivery"] = ["mode": "transcode", "url": base + "/stream.mp4", "sessions_url": base + "/hls/sessions"]
             result["source"] = ["height": 2160, "hdr": "hdr10", "hdr_format": "HDR10"]
             result["delivered_dynamic_range"] = "hdr10"
+            if limitScene == "limited" {
+                result["source"] = ["height": 2160, "hdr": "dolby_vision", "hdr_format": "Dolby Vision"]
+            }
+            if limitScene == "original" {
+                result["method"] = "remux"
+                result["delivery"] = ["mode": "remux", "url": base + "/stream.mp4", "sessions_url": base + "/hls/sessions"]
+                result["source"] = ["height": 2160, "hdr": "dolby_vision", "hdr_format": "Dolby Vision"]
+                result["delivered_dynamic_range"] = "dolby_vision"
+            }
             return try json(result)
         }
         if path.contains("/art/") { return (200, "image/png", pictures[String(name.prefix(1))] ?? Data()) }
@@ -223,7 +255,9 @@ final class EncoreSharedTitleTests: XCTestCase {
         guard let id = Int(name) else { return (404, "application/json", Data("{}".utf8)) }
         var detail: [String: Any] = ["item": try title(id), "delivery_status": delivery, "lifecycle_generation": 3, "files": []]
         if id == 7 {
-            detail["files"] = [try file("50", title: 7, height: 2160, hdr: "hdr10", label: "HDR10+", audio: 1),
+            let dv = limitScene.map { ["limited", "original", "not_offered"].contains($0) } ?? false
+            detail["files"] = [try file("50", title: 7, height: 2160, hdr: dv ? "dolby_vision" : "hdr10",
+                                        label: dv ? "Dolby Vision" : "HDR10+", audio: 1),
                                try file("51", title: 7, height: 1080, hdr: nil, label: nil, audio: 3)]
         } else if id > 100 {
             detail["files"] = [try file("50", title: id, height: 2160, hdr: "dolby_vision", label: "Dolby Vision", audio: 1)]
@@ -269,7 +303,9 @@ final class EncoreSharedTitleTests: XCTestCase {
         UserDefaults.standard.set(sidebar, forKey: EncoreShellMetrics.sidebarKey)
         #endif
         let navigation = RemoteNavigationCoordinator()
-        navigation.paths[.libraries] = [.sharedItem(library.identity.reference(String(id)), library)]
+        navigation.paths[.libraries] = limitScene == "grid"
+            ? [.sharedLibrary(library, parent: nil, title: nil)]
+            : [.sharedItem(library.identity.reference(String(id)), library)]
         let home = HomeView(initialTab: .libraries).environmentObject(model)
             .environmentObject(navigation)
             .environmentObject(RemotePlaybackAdapter())
@@ -348,6 +384,50 @@ final class EncoreSharedTitleTests: XCTestCase {
         XCTAssertEqual(asked("/sessions"), 0)
         XCTAssertNil(screen.navigation.consumePlaybackRequest(films.identity.reference("7")))
     }
+
+    #if DEBUG
+    func testSharingLimitProductionPages() async throws {
+        guard let path = ProcessInfo.processInfo.environment["SHARED_LIMIT_PROOFS"] else { throw XCTSkip("Simulator screenshots") }
+        let raw = try Data(contentsOf: URL(fileURLWithPath: path + "/limits-fixtures.json"))
+        let root = try XCTUnwrap(JSONSerialization.jsonObject(with: raw) as? [String: Any])
+        let answers = try XCTUnwrap(root["decisions"] as? [String: [String: Any]])
+        watches[7] = nil
+        for (name, sharer) in [("grid", "Maya"), ("original", "Rob"), ("limited", "Maya"), ("link_bound", "Tom"),
+                               ("not_offered", "Dana"), ("unknown", "Alex"), ("full", "Dana"), ("loading", "Maya")] {
+            limitScene = name
+            playbackPreview = answers[name] ?? [:]
+            if ["limited", "original", "link_bound"].contains(name) {
+                XCTAssertNotNil(answers[name])
+            }
+            let row = SharedLibraryRow(identity: films.identity, name: "Movies", sourceName: sharer + "’s Cinema",
+                                       kind: films.kind, playbackLimits: SharedPlaybackLimits(maxHeight: 1080, maxBitrateKbps: 20000))
+            let before = asked("/decision")
+            let pending = DispatchSemaphore(value: 0)
+            if name == "loading" {
+                SharedTitleHTTP.respond = { [weak self] request in
+                    if request.url?.lastPathComponent == "decision" { _ = pending.wait(timeout: .now() + 6) }
+                    return try self?.answer(request) ?? (404, "application/json", Data())
+                }
+            }
+            defer { pending.signal() }
+            let screen = try show(7, in: row)
+            if name != "grid" {
+                try await wait("Preview for \(name)") { self.asked("/decision") > before }
+            }
+            try await settle(0.95)
+            let number = name == "grid" ? "5" : name == "link_bound" ? "7" : "4-" + name
+            try snapshot(screen, number + "-dark")
+            screen.model.appearance = .light
+            screen.window.rootViewController?.overrideUserInterfaceStyle = .light
+            try await settle(0.45)
+            try snapshot(screen, number + "-light")
+            screen.window.isHidden = true
+            screen.window.rootViewController = nil
+            if name == "grid" { XCTAssertEqual(asked("/decision"), before) }
+        }
+        XCTAssertEqual(asked("/sessions") + asked("/hls/"), 0)
+    }
+    #endif
 
     func testSharingLimitPreviewLeavesPlayFirstAndOffersOriginal() async throws {
         playbackPreview = ["fit": ["measured": true, "link_kbps": 38000, "delivered_kbps": 25000,

@@ -5,6 +5,19 @@ import VisionKit
 #endif
 
 struct SharedSharingManagementView: View {
+    enum Page { case all, exports, imports }
+    private let page: Page
+    private let suppliedAPI: SharedSharingManagementClient?
+    @State private var limitsClient: SharedSharingManagementClient?
+    @State private var expandedScope: SharedLimitScope?
+
+    init(page: Page = .all, client: SharedSharingManagementClient? = nil,
+         expandedScope: SharedLimitScope? = nil) {
+        self.page = page
+        self.suppliedAPI = client
+        _expandedScope = State(initialValue: expandedScope)
+    }
+
     @StateObject private var secrets = SharedSharingSecretDraft()
     @StateObject private var networkSecrets = SharedSharingSecretDraft()
     @State private var networkLinks: [SharedSharingManagementClient.NetworkShare] = []
@@ -75,79 +88,97 @@ struct SharedSharingManagementView: View {
                         Button("Stop waiting") { networkWaiting = false; networkLinks = [] }
                     }
                 }
-                Section {
-                    Button { panel = panel == .invite ? nil : .invite } label: {
-                        SharedSharingActionRow(symbol: "paperplane.fill", title: "Invite a server",
-                                               detail: "Share some of this server's libraries", open: panel == .invite)
-                    }
-                    if panel == .invite { inviteContent }
-                    Button { panel = panel == .use ? nil : .use } label: {
-                        SharedSharingActionRow(symbol: "qrcode.viewfinder", title: "Use an invitation",
-                                               detail: "Add libraries another server shares with you", open: panel == .use)
-                    }
-                    if panel == .use { useContent }
-                }
-                Section("Shared with this server") {
-                    if imports.isEmpty && unmanagedImports.isEmpty {
-                        Text("No other server shares libraries with this one yet.").foregroundStyle(Palette.muted)
-                    } else {
-                        Text("Servers whose libraries people on this server can watch.").font(.caption).foregroundStyle(Palette.muted)
-                    }
-                    // Read-only: the app shows that the import exists, so it is
-                    // neither mistaken for lost nor imported twice, but offers
-                    // no action it could not check first.
-                    ForEach(unmanagedImports) { row in
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack {
-                                Text(row.sourceName ?? "Another server").font(.headline)
-                                Spacer()
-                                if let state = row.state { SharedSharingStateLabel(state: state) }
-                            }
-                            Text("Manage this server from the web app. Your other servers are unaffected.").font(.caption).foregroundStyle(Palette.muted)
+                if page == .all {
+                    Section {
+                        Button { panel = panel == .invite ? nil : .invite } label: {
+                            SharedSharingActionRow(symbol: "paperplane.fill", title: "Invite a server",
+                                                   detail: "Share some of this server's libraries", open: panel == .invite)
                         }
+                        if panel == .invite { inviteContent }
+                        Button { panel = panel == .use ? nil : .use } label: {
+                            SharedSharingActionRow(symbol: "qrcode.viewfinder", title: "Use an invitation",
+                                                   detail: "Add libraries another server shares with you", open: panel == .use)
+                        }
+                        if panel == .use { useContent }
                     }
                 }
-                ForEach(imports) { row in importSection(row) }
-                Section("This server shares with") {
-                    if exports.isEmpty { Text("This server isn't sharing with anyone yet.").foregroundStyle(Palette.muted) }
-                    ForEach(exports) { row in
-                        Button { editingExport = row } label: {
-                            HStack {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(row.recipientName).font(.headline)
-                                    Text(row.grant.state == "pending" ? "Open to approve their pairing code" : "Open to choose what they can watch")
-                                        .font(.caption).foregroundStyle(Palette.muted)
+                if page != .exports {
+                    Section(page == .all ? "Libraries shared with you" : "") {
+                        if imports.isEmpty && unmanagedImports.isEmpty {
+                            Text("No other server shares libraries with this one yet.").foregroundStyle(Palette.muted)
+                        } else {
+                            Text("From other Cinemas. Choose who on this server can watch each one.").font(.caption).foregroundStyle(Palette.muted)
+                        }
+                        // Read-only: the app shows that the import exists, so it is
+                        // neither mistaken for lost nor imported twice, but offers
+                        // no action it could not check first.
+                        ForEach(unmanagedImports) { row in
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack {
+                                    Text(row.sourceName ?? "Another server").font(.headline)
+                                    Spacer()
+                                    if let state = row.state { SharedSharingStateLabel(state: state) }
                                 }
-                                Spacer()
-                                SharedSharingStateLabel(state: row.grant.state)
+                                Text("Manage this server from the web app. Your other servers are unaffected.").font(.caption).foregroundStyle(Palette.muted)
                             }
                         }
-                        if row.grant.state == "active" {
-                            SharedShareLimits(scope: .init(id: row.id, source: true), name: row.recipientName)
-                                .id(row.id)
+                    }
+                    ForEach(imports) { row in importSection(row) }
+                }
+                if page != .imports {
+                    Section(page == .all ? "Libraries you are sharing" : "") {
+                        Text("With other Cinemas. Each one sees only the libraries you choose.")
+                            .font(.caption).foregroundStyle(Palette.muted)
+                        if exports.isEmpty { Text("This server isn't sharing with anyone yet.").foregroundStyle(Palette.muted) }
+                        ForEach(exports) { row in
+                            if row.grant.state == "active", let api = limitsClient {
+                                let scope = SharedLimitScope(id: row.id, source: true)
+                                let titles = libraries.filter { row.libraryIds.contains(String($0.id)) }.map(\.name)
+                                SharedShareLimits(api: api, libraries: titles, action: { editingExport = row },
+                                                  rename: { try await rename(scope, current: row.recipientName, value: $0) },
+                                                  delete: { confirmation = .revoke(row.id) }, locked: busy,
+                                                  openInitially: expandedScope == scope, scope: scope, name: row.recipientName)
+                                    .id(scope)
+                            } else {
+                                Button { editingExport = row } label: {
+                                    VStack(alignment: .leading) {
+                                        Text(row.recipientName).font(.headline)
+                                        Text(row.grant.state == "pending" ? "Open to approve their pairing code" : "Open to choose what they can watch")
+                                            .font(.caption).foregroundStyle(Palette.muted)
+                                    }
+                                    SharedSharingStateLabel(state: row.grant.state)
+                                }
+                                Button("Stop sharing with \(row.recipientName)", role: .destructive) {
+                                    confirmation = .revoke(row.id)
+                                }.disabled(busy)
+                            }
                         }
-                        Button("Stop sharing with \(row.recipientName)", role: .destructive) { confirmation = .revoke(row.id) }.disabled(busy)
-                    }
-                    if let nextExport { Button("Show more") { Task { await loadMore(nextExport) } }.disabled(busy) }
-                }
-                Section("Connection") {
-                    SettingsDisclosure("Private network") {
-                        Text("Connect this server's Tailscale account once so it can create invitations for servers outside your network. The key is encrypted on this server and never sent to anyone you invite.").font(.caption).foregroundStyle(Palette.muted)
-                        Link("Create a Tailscale API key", destination: URL(string: "https://login.tailscale.com/admin/settings/keys")!)
-                        SecureField("Tailscale API key", text: Binding(get: { networkSecrets.snapshot()?.invitation ?? "" }, set: { networkSecrets.edit(invitation: $0) }))
-                        Button("Connect Tailscale") { Task { await authorizeNetwork() } }.disabled(busy || (networkSecrets.snapshot()?.invitation.isEmpty ?? true))
-                    }
-                    SettingsDisclosure("This server's addresses") {
-                        if let manifest { SharedSharingEndpointSummary(endpoints: manifest.endpoints); Text("Revision \(manifest.revision)").font(.caption).foregroundStyle(Palette.muted) }
-                        else { Text("No addresses are set for this server.").foregroundStyle(Palette.muted) }
-                        Button("Edit addresses") { editingEndpoints = .server }.disabled(busy)
+                        if let nextExport { Button("Show more") { Task { await loadMore(nextExport) } }.disabled(busy) }
                     }
                 }
-                Section { Button { Task { await load() } } label: { Label("Refresh", systemImage: "arrow.clockwise") }.disabled(busy) }
+                if page == .all {
+                    Section("Connection") {
+                        SettingsDisclosure("Private network") {
+                            Text("Connect this server's Tailscale account once so it can create invitations for servers outside your network. The key is encrypted on this server and never sent to anyone you invite.").font(.caption).foregroundStyle(Palette.muted)
+                            Link("Create a Tailscale API key", destination: URL(string: "https://login.tailscale.com/admin/settings/keys")!)
+                            SecureField("Tailscale API key", text: Binding(get: { networkSecrets.snapshot()?.invitation ?? "" }, set: { networkSecrets.edit(invitation: $0) }))
+                            Button("Connect Tailscale") { Task { await authorizeNetwork() } }.disabled(busy || (networkSecrets.snapshot()?.invitation.isEmpty ?? true))
+                        }
+                        SettingsDisclosure("This server's addresses") {
+                            if let manifest { SharedSharingEndpointSummary(endpoints: manifest.endpoints); Text("Revision \(manifest.revision)").font(.caption).foregroundStyle(Palette.muted) }
+                            else { Text("No addresses are set for this server.").foregroundStyle(Palette.muted) }
+                            Button("Edit addresses") { editingEndpoints = .server }.disabled(busy)
+                        }
+                    }
+                    Section { Button { Task { await load() } } label: { Label("Refresh", systemImage: "arrow.clockwise") }.disabled(busy) }
+                }
             }
         }
         .cinemaForm()
-        .navigationTitle("Servers and invitations")
+        .navigationTitle(page == .all ? "Servers and invitations" : page == .exports ? "Libraries you are sharing" : "Libraries shared with you")
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
         .sheet(item: $editingEndpoints) { target in NavigationStack { SharedSharingEndpointEditor(target: target) } }
         .sheet(item: $editingImport) { row in NavigationStack { SharedSharingAssignmentEditor(source: row.import) } }
         .sheet(item: $editingExport) { row in NavigationStack { SharedSharingExportEditor(row: row, libraries: libraries) } }
@@ -281,10 +312,12 @@ struct SharedSharingManagementView: View {
     @ViewBuilder private func importSection(_ row: SharedSharingImport) -> some View {
         let state = row.import.state
         Section {
-            HStack {
-                Text(row.import.sourceName).font(.headline)
-                Spacer()
-                SharedSharingStateLabel(state: state)
+            if state != "active" {
+                HStack {
+                    Text(row.import.sourceName).font(.headline)
+                    Spacer()
+                    SharedSharingStateLabel(state: state)
+                }
             }
             if ["claiming", "pending"].contains(state) {
                 VStack(alignment: .leading, spacing: 4) {
@@ -296,16 +329,23 @@ struct SharedSharingManagementView: View {
                     Text("Read this code to the other server's owner. They approve it on their server.").font(.caption).foregroundStyle(Palette.muted)
                 }
             }
-            if state == "active" {
-                SharedShareLimits(scope: .init(id: row.id, source: false), name: row.import.sourceName)
-                    .id(row.id)
+            if state == "active", let api = limitsClient {
+                let scope = SharedLimitScope(id: row.id, source: false)
+                SharedShareLimits(api: api, libraries: [], action: { editingImport = row },
+                                  rename: { try await rename(scope, current: row.import.sourceName, value: $0) },
+                                  delete: { confirmation = .disconnect(row.id) }, locked: busy,
+                                  openInitially: expandedScope == scope, item: row.import, scope: scope, name: row.import.sourceName)
+                    .id(scope)
+            } else {
+                Button("Choose who can watch") { editingImport = row }.disabled(true)
             }
-            Button("Choose who can watch") { editingImport = row }.disabled(busy || state != "active")
             SettingsDisclosure("More") {
                 Button("Renew the connection key") { Task { await rotate(row) } }.disabled(busy || state != "active")
                 Button("Pair again with the invitation entered above") { Task { await rePair(row) } }.disabled(busy || enteredInvitation.isEmpty)
                 Button("Edit this server's addresses") { editingEndpoints = .source(row.import) }.disabled(busy || !["claiming", "pending", "active"].contains(state))
-                Button("Disconnect \(row.import.sourceName)", role: .destructive) { confirmation = .disconnect(row.id) }.disabled(busy)
+                if state != "active" {
+                    Button("Disconnect \(row.import.sourceName)", role: .destructive) { confirmation = .disconnect(row.id) }.disabled(busy)
+                }
             }
             SettingsDisclosure("Details") {
                 LabeledContent("Server ID", value: row.import.sourceServerId).font(.caption)
@@ -350,12 +390,23 @@ struct SharedSharingManagementView: View {
         qrRead = nil; message = error.localizedDescription
     }
     #endif
+    private func rename(_ scope: SharedLimitScope, current: String, value: String) async throws {
+        guard !busy, let limitsClient, secrets.snapshot() != nil else { throw APIError.badURL }
+        try await limitsClient.renameShare(scope, from: current, to: value)
+        expandedScope = nil
+        await load()
+    }
+
     private func load() async {
         guard secrets.snapshot() != nil else { return }; busy = true; defer { busy = false }
         do {
-            let client = try SharedSharingManagementClient()
-            let libs = try await client.libraries(); let imported = try await client.imports(); let page = try await client.exports(); let endpoints = try await client.endpoints()
+            let client = try suppliedAPI ?? SharedSharingManagementClient()
+            let libs = try await client.libraries()
+            let imported = try await client.imports()
+            let page = try await client.exports()
+            let endpoints = try await client.endpoints()
             try client.requireCurrent(); guard secrets.snapshot() != nil else { return }
+            limitsClient = client
             libraries = libs; imports = imported.managed; unmanagedImports = imported.unmanaged; exports = page.rows; nextExport = page.next; exportCursors = []; manifest = endpoints; message = ""
         } catch { message = error.localizedDescription }
     }
