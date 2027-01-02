@@ -48632,6 +48632,16 @@ async fn watch_summary_and_progress_rails_match_the_separate_reads_on_every_back
             .await
             .unwrap_or_else(|error| panic!("{backend}: first opener: {error}"));
         store
+            .apply_metadata(
+                fixture.show,
+                &MetadataPatch {
+                    backdrop_path: Some("show-wide.jpg".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: show backdrop: {error}"));
+        store
             .set_watched(fixture.user, fixture.second_show_episodes[0], true)
             .await
             .unwrap_or_else(|error| panic!("{backend}: second opener: {error}"));
@@ -48698,6 +48708,28 @@ async fn watch_summary_and_progress_rails_match_the_separate_reads_on_every_back
             vec![fixture.episodes[1], fixture.second_show_episodes[1]],
             "{backend}: one next episode per show, by show title"
         );
+        assert_eq!(
+            next_up
+                .iter()
+                .map(|row| row.show_backdrop.as_deref())
+                .collect::<Vec<_>>(),
+            vec![Some("show-wide.jpg"), None],
+            "{backend}: an episode carries its own show's backdrop"
+        );
+        let found = store
+            .search_items("Episode", 500)
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: search: {error}"));
+        for (episode, backdrop) in [
+            (fixture.episodes[1], Some("show-wide.jpg")),
+            (fixture.second_show_episodes[1], None),
+        ] {
+            let hit = found
+                .iter()
+                .find(|hit| hit.item.id == episode)
+                .unwrap_or_else(|| panic!("{backend}: search finds episode {episode}"));
+            assert_eq!(hit.show_backdrop.as_deref(), backdrop, "{backend}: search");
+        }
         let rails = store
             .progress_rails(fixture.user, 20)
             .await
