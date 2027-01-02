@@ -138,6 +138,12 @@ struct WaitingLink {
 /// ticks.
 const HEADROOM_MAX_AGE: Duration = Duration::from_secs(60);
 
+const PAST_DEADLINE: &str = "its deadline passed";
+const NO_ALLOWANCE: &str = "the cache allowance has no room for it";
+const BASE_UNUSABLE: &str = "the retained output directory is unusable";
+const SUPERSEDED: &str = "its source or producer attempt is no longer current";
+const OVER_CAP: &str = "the output outgrew its reserved allowance";
+
 impl RollingCollection {
     #[cfg(test)]
     pub(crate) async fn hold_optional_capture_for_test(&self) -> tokio::sync::OwnedMutexGuard<()> {
@@ -152,9 +158,9 @@ impl RollingCollection {
         object: crate::rolling_output::CommittedObject,
     ) {
         match self.admit(source, name, object) {
-            None => self.refuse(),
-            Some(false) => {}
-            Some(true) => {
+            Err(reason) => self.refuse(reason),
+            Ok(false) => {}
+            Ok(true) => {
                 let owner = Arc::clone(self);
                 tokio::task::spawn_blocking(move || {
                     let _gate = Arc::clone(&owner.gate).blocking_lock_owned();
@@ -164,49 +170,48 @@ impl RollingCollection {
         }
     }
 
-    /// Charge and queue one object. `None` refuses the collection; otherwise
-    /// whether the caller must start the worker.
+    /// Charge and queue one object: whether the caller must start the worker,
+    /// or why this collection is refused.
     fn admit(
         &self,
         source: PathBuf,
         name: &str,
         object: crate::rolling_output::CommittedObject,
-    ) -> Option<bool> {
-        if !retained_member(name, object.bytes)
-            || self.refused.load(Acquire)
-            || Instant::now() >= self.deadline
-        {
-            return None;
+    ) -> Result<bool, &'static str> {
+        if self.refused.load(Acquire) {
+            return Err("already refused");
         }
-        let cache_pins = (
-            crate::playback_cache::pin(&source).ok()?,
-            crate::playback_cache::pin(&self.artifact.directory).ok()?,
-        );
+        if !retained_member(name, object.bytes) {
+            return Err("an object that cannot be served from retention");
+        }
+        if Instant::now() >= self.deadline {
+            return Err(PAST_DEADLINE);
+        }
+        let pin =
+            |path| crate::playback_cache::pin(path).map_err(|_| "the playback cache refused a pin");
+        let cache_pins = (pin(&source)?, pin(&self.artifact.directory)?);
         // The disk must still hold everything scratch is authorised to write
         // with this link's bytes pinned beside it. Atomics only: no statvfs
         // on the publication path.
-        if let Err(reason) = self.headroom.admits(HEADROOM_MAX_AGE) {
-            tracing::info!(
-                target: "plurxd::vodserve",
-                reason,
-                "rolling retention abandoned: free-space headroom"
-            );
-            return None;
-        }
+        self.headroom.admits(HEADROOM_MAX_AGE)?;
         let mut waiting = self.waiting.lock().expect("waiting links lock");
         // Keep room for the playlist in the bounded verified GET inventory.
-        if waiting.closed
-            || waiting.names.len() >= plurx_core::transcode::manifest::MAX_OBJECTS - 1
-            || waiting.names.contains(name)
-        {
-            return None;
+        if waiting.closed {
+            return Err("an object landed after completion");
+        }
+        if waiting.names.len() >= plurx_core::transcode::manifest::MAX_OBJECTS - 1 {
+            return Err("too many objects");
+        }
+        if waiting.names.contains(name) {
+            return Err("an object was written twice");
         }
         let charge = self
             .artifact
             .charge
             .load(Acquire)
             .checked_add(object.bytes)
-            .filter(|charge| *charge <= self.cap)?;
+            .filter(|charge| *charge <= self.cap)
+            .ok_or(OVER_CAP)?;
         self.artifact.charge.store(charge, Release);
         waiting.names.insert(name.to_owned());
         waiting.links.push_back(WaitingLink {
@@ -215,7 +220,7 @@ impl RollingCollection {
             object,
             _cache_pins: cache_pins,
         });
-        Some(!std::mem::replace(&mut waiting.worker, true))
+        Ok(!std::mem::replace(&mut waiting.worker, true))
     }
 
     /// Link everything queued, in order. Blocking; the caller holds the gate.
@@ -258,7 +263,10 @@ impl RollingCollection {
             Ok::<_, io::Error>(())
         })();
         if result.is_err() || Instant::now() >= self.deadline {
-            self.refuse();
+            self.refuse(match &result {
+                Err(_) => "an object could not be linked",
+                Ok(()) => PAST_DEADLINE,
+            });
             // A link that landed after an abandonment pins bytes nobody
             // will ever serve: take it back here, under the gate.
             if result.is_ok() {
@@ -284,20 +292,29 @@ impl RollingCollection {
     /// its links pin disk the ledger no longer counts. Every refusal routes
     /// here: a refused capture, an unverified completion, a stopped session,
     /// and failed free-space headroom.
-    pub(crate) fn refuse(&self) {
-        self.abandon();
+    /// The first reason is logged: an output that is not kept says why.
+    pub(crate) fn refuse(&self, reason: &'static str) {
+        self.abandon(reason);
     }
 
-    pub(crate) fn abandon(&self) {
+    pub(crate) fn abandon(&self, reason: &'static str) {
         if self.published.load(Acquire) {
             return;
         }
+        // First, so that only the caller whose reason is logged can make a
+        // concurrent capture or completion see this collection as refused.
+        let first = !self.artifact.abandoned.swap(true, AcqRel);
         self.refused.store(true, Release);
-        if self.artifact.abandoned.swap(true, AcqRel) {
-            return;
+        if first && self.retire_unpublished() {
+            self.log_not_kept(reason);
         }
+    }
+
+    /// Hand the unpublished artifact to the collector. False when publication
+    /// won the race, and the output is kept after all.
+    fn retire_unpublished(&self) -> bool {
         let Some(shared) = self.shared.upgrade() else {
-            return;
+            return true;
         };
         let mut state = shared
             .retained_artifacts
@@ -305,14 +322,14 @@ impl RollingCollection {
             .lock()
             .expect("retained registry lock");
         if self.published.load(Acquire) {
-            return;
+            return false;
         }
         if state.preparations.contains_key(&self.artifact.nonce) {
             // The reservation becomes the charge for what was linked; the
             // collector frees exactly this amount once the directory is gone.
             let charge = self.artifact.charge.load(Acquire);
             let Some(bytes) = state.bytes.checked_add(charge) else {
-                return;
+                return true;
             };
             state.bytes = bytes;
             self.artifact.accounted.store(charge, Release);
@@ -320,6 +337,17 @@ impl RollingCollection {
             state.rolling_retired.push_back(Arc::clone(&self.artifact));
         }
         state.collections.remove(&self.artifact.nonce);
+        true
+    }
+
+    fn log_not_kept(&self, reason: &'static str) {
+        tracing::info!(
+            target: "plurxd::vodserve",
+            file_id = self.artifact.file_id,
+            nonce = %self.artifact.nonce,
+            reason,
+            "rolling output not retained"
+        );
     }
 
     /// Whether this collection was abandoned before publication.
@@ -373,12 +401,28 @@ impl RollingCollection {
 
     /// Called only by the original actor's normal, duration-verified exit
     /// classification. The exact complete inventory includes mux/audio/tail.
+    /// Nothing completes this output later, so any failure refuses it.
     pub(crate) async fn finish(
         self: &Arc<Self>,
         inventory: crate::rolling_output::CompleteRollingInventory,
         playlist: &[u8],
         attempt: u64,
     ) -> Option<Arc<RollingArtifact>> {
+        match self.publish(inventory, playlist, attempt).await {
+            Ok(artifact) => Some(artifact),
+            Err(reason) => {
+                self.refuse(reason);
+                None
+            }
+        }
+    }
+
+    async fn publish(
+        self: &Arc<Self>,
+        inventory: crate::rolling_output::CompleteRollingInventory,
+        playlist: &[u8],
+        attempt: u64,
+    ) -> Result<Arc<RollingArtifact>, &'static str> {
         // The last links may still be queued: finish them under the gate this
         // completion keeps, inside the one bounded wait.
         let drained = tokio::time::timeout(Duration::from_secs(2), async {
@@ -393,30 +437,26 @@ impl RollingCollection {
         })
         .await;
         let Ok(Ok(_gate)) = drained else {
-            // Nothing completes this output later: free its links now.
-            tracing::warn!(
-                target: "plurxd::vodserve",
-                "rolling retention abandoned: its last links did not land in time"
-            );
-            self.refuse();
-            return None;
+            return Err("its last links did not land in time");
         };
-        if self.refused.load(Acquire)
-            || Instant::now() >= self.deadline
-            || self.published.load(Acquire)
-            || playlist.len() > 1 << 20
-            || !self.artifact.production.current(attempt).await
-        {
-            self.refuse();
-            return None;
+        if self.refused.load(Acquire) || self.published.load(Acquire) {
+            return Err("already settled");
+        }
+        if Instant::now() >= self.deadline {
+            return Err(PAST_DEADLINE);
+        }
+        if playlist.len() > 1 << 20 {
+            return Err("the playlist is too large");
+        }
+        if !self.artifact.production.current(attempt).await {
+            return Err(SUPERSEDED);
         }
         let (rates, members, writing_nonce, video_prefix) = inventory;
         let Some(segment_windows) = SegmentWindows::from_durations(
             members.iter().filter_map(|(_, _, duration)| *duration),
             video_prefix,
         ) else {
-            self.refuse();
-            return None;
+            return Err("the playlist's segment times are unusable");
         };
         {
             let objects = self
@@ -431,19 +471,16 @@ impl RollingCollection {
                     })
                 })
             {
-                self.refuse();
-                return None;
+                return Err("the links and the completed output do not match");
             }
         }
         let charge = self
             .artifact
             .charge
             .load(Acquire)
-            .checked_add(playlist.len() as u64)?;
-        if charge > self.cap {
-            self.refuse();
-            return None;
-        }
+            .checked_add(playlist.len() as u64)
+            .filter(|charge| *charge <= self.cap)
+            .ok_or(OVER_CAP)?;
         self.artifact.charge.store(charge, Release);
         let owner = Arc::clone(self);
         let playlist_body = playlist.to_vec();
@@ -452,8 +489,9 @@ impl RollingCollection {
             std::fs::write(path, playlist_body)
         })
         .await
-        .ok()?
-        .ok()?;
+        .ok()
+        .and_then(Result::ok)
+        .ok_or("the playlist could not be written")?;
         let mut objects = members
             .into_iter()
             .map(
@@ -482,14 +520,13 @@ impl RollingCollection {
             manifest_digest: hex::encode(rates.identity),
             producer_health: None,
         };
-        if !self.artifact.production.current(attempt).await
-            || self.refused.load(Acquire)
-            || Instant::now() >= self.deadline
-        {
-            self.refuse();
-            return None;
+        if !self.artifact.production.current(attempt).await || self.refused.load(Acquire) {
+            return Err(SUPERSEDED);
         }
-        let shared = self.shared.upgrade()?;
+        if Instant::now() >= self.deadline {
+            return Err(PAST_DEADLINE);
+        }
+        let shared = self.shared.upgrade().ok_or("the server is stopping")?;
         let mut state = shared
             .retained_artifacts
             .state
@@ -499,8 +536,21 @@ impl RollingCollection {
         // abandonment racing this publication either wins (nothing is
         // published) or loses (abandon becomes a no-op).
         if self.artifact.abandoned.load(Acquire) {
-            return None;
+            return Err("already settled");
         }
+        if state.preparations.get(&self.artifact.nonce).copied() != Some(self.cap) {
+            return Err("its reservation is gone");
+        }
+        if state
+            .rolling
+            .contains_key(&self.artifact.production.binding())
+        {
+            return Err("the same output is already retained");
+        }
+        let bytes = state
+            .bytes
+            .checked_add(charge)
+            .ok_or("the retained byte count overflowed")?;
         self.artifact
             .complete
             .set(RollingComplete {
@@ -508,16 +558,8 @@ impl RollingCollection {
                 manifest,
                 segment_windows,
             })
-            .ok()?;
-        let cap = state.preparations.get(&self.artifact.nonce).copied()?;
-        if cap != self.cap
-            || state
-                .rolling
-                .contains_key(&self.artifact.production.binding())
-        {
-            return None;
-        }
-        state.bytes = state.bytes.checked_add(charge)?;
+            .map_err(|_| "already settled")?;
+        state.bytes = bytes;
         self.artifact.accounted.store(charge, Release);
         state.preparations.remove(&self.artifact.nonce);
         state.rolling.insert(
@@ -529,7 +571,7 @@ impl RollingCollection {
         );
         state.collections.remove(&self.artifact.nonce);
         self.published.store(true, Release);
-        Some(Arc::clone(&self.artifact))
+        Ok(Arc::clone(&self.artifact))
     }
 }
 
@@ -540,6 +582,9 @@ impl Drop for RollingCollection {
         self.artifact.producer_alive.store(false, Release);
         if self.published.load(Acquire) {
             return;
+        }
+        if !self.artifact.abandoned.load(Acquire) {
+            self.log_not_kept("its session was dropped before the output was complete");
         }
         if let Some(shared) = self.shared.upgrade() {
             let mut state = shared
@@ -720,7 +765,7 @@ fn shed_unpublished(shared: &Shared) -> usize {
         .collect::<Vec<_>>();
     let shed = live.len();
     for collection in live {
-        collection.abandon();
+        collection.abandon("the disk is short of free space");
     }
     shed
 }
@@ -753,38 +798,78 @@ impl VodServe {
         file_id: i64,
         item_title: &str,
     ) -> Option<Arc<RollingCollection>> {
+        match self
+            .admit_rolling_collection(
+                production,
+                budget,
+                estimate,
+                deadline,
+                headroom,
+                session_dir,
+                file_id,
+                item_title,
+            )
+            .await
+        {
+            Ok(collection) => Some(collection),
+            Err(reason) => {
+                tracing::info!(
+                    target: "plurxd::vodserve",
+                    file_id,
+                    reason,
+                    "rolling retention not started"
+                );
+                None
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)] // one collection's complete admission
+    async fn admit_rolling_collection(
+        &self,
+        production: Arc<crate::rolling_provenance::RollingProduction>,
+        budget: u64,
+        estimate: u64,
+        deadline: Instant,
+        headroom: Arc<crate::scratch_ledger::RetainedHeadroom>,
+        session_dir: &std::path::Path,
+        file_id: i64,
+        item_title: &str,
+    ) -> Result<Arc<RollingCollection>, &'static str> {
         let shared = &self.shared;
         // Hard links need one filesystem, and Windows has no device identity
         // to prove it with; there retention simply stays off.
         if cfg!(windows) {
-            return None;
+            return Err("this platform cannot link its output");
         }
-        if headroom.admits(HEADROOM_MAX_AGE).is_err() {
-            return None;
-        }
+        headroom.admits(HEADROOM_MAX_AGE)?;
         // A rolling-only manager has not necessarily entered VOD generation,
         // which normally creates this immediate owned base. Do not require a
         // synthetic VOD request, and never follow a substituted base symlink.
         match tokio::fs::symlink_metadata(&shared.base).await {
             Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                tokio::fs::create_dir(&shared.base).await.ok()?;
+                tokio::fs::create_dir(&shared.base)
+                    .await
+                    .map_err(|_| BASE_UNUSABLE)?;
             }
-            _ => return None,
+            _ => return Err(BASE_UNUSABLE),
         }
         // No reservation for a collection that cannot take a single link: a
         // session directory on another filesystem (EXDEV) would leave the
         // feature silently inert while holding its allowance. Checked once
         // the base exists, so a fresh node's first collection is not refused.
         if !same_filesystem(session_dir, &shared.base).await {
-            return None;
+            return Err("the session directory is on another filesystem");
         }
-        if estimate == 0
-            || estimate > budget
-            || deadline <= Instant::now()
-            || !shared.retained_artifacts.own_namespace(&shared.base).await
-        {
-            return None;
+        if estimate == 0 || estimate > budget {
+            return Err(NO_ALLOWANCE);
+        }
+        if deadline <= Instant::now() {
+            return Err(PAST_DEADLINE);
+        }
+        if !shared.retained_artifacts.own_namespace(&shared.base).await {
+            return Err(BASE_UNUSABLE);
         }
         shared.retained_artifacts.collect_orphans().await;
         let (nonce, directory) = {
@@ -796,18 +881,27 @@ impl VodServe {
             let reserved = state
                 .preparations
                 .values()
-                .try_fold(0_u64, |sum, bytes| sum.checked_add(*bytes))?;
+                .try_fold(0_u64, |sum, bytes| sum.checked_add(*bytes));
             // Reserve only this collection's bounded estimate; refuse when it
             // does not fit beside retained bytes and other reservations.
-            if !state.startup_done
-                || !state.orphans.is_empty()
-                || state.artifact_count() >= MAX_ARTIFACTS
-                || state.bytes.checked_add(reserved)?.checked_add(estimate)? > budget
+            if !state.startup_done || !state.orphans.is_empty() {
+                return Err("startup cleanup of earlier output is not finished");
+            }
+            if state.artifact_count() >= MAX_ARTIFACTS {
+                return Err("too many outputs are already retained");
+            }
+            if reserved
+                .and_then(|reserved| state.bytes.checked_add(reserved)?.checked_add(estimate))
+                .is_none_or(|total| total > budget)
             {
-                return None;
+                return Err(NO_ALLOWANCE);
             }
             let nonce = uuid::Uuid::new_v4();
-            let directory = state.namespace.as_ref()?.join(nonce.to_string());
+            let directory = state
+                .namespace
+                .as_ref()
+                .ok_or(BASE_UNUSABLE)?
+                .join(nonce.to_string());
             state.preparations.insert(nonce, estimate);
             (nonce, directory)
         };
@@ -818,7 +912,8 @@ impl VodServe {
             .expect("retained registry lock")
             .preparations
             .get(&nonce)
-            .copied()?;
+            .copied()
+            .ok_or("its reservation is gone")?;
         let gate = Arc::new(Mutex::new(()));
         let collection = Arc::new(RollingCollection {
             shared: Arc::downgrade(shared),
@@ -848,10 +943,14 @@ impl VodServe {
             }),
         });
         let owner = Arc::clone(&collection);
-        tokio::task::spawn_blocking(move || std::fs::create_dir(&owner.artifact.directory))
-            .await
-            .ok()?
-            .ok()?;
+        let created =
+            tokio::task::spawn_blocking(move || std::fs::create_dir(&owner.artifact.directory))
+                .await;
+        if !matches!(created, Ok(Ok(()))) {
+            let reason = "its directory could not be created";
+            collection.abandon(reason);
+            return Err(reason);
+        }
         shared
             .retained_artifacts
             .state
@@ -859,7 +958,7 @@ impl VodServe {
             .expect("retained registry lock")
             .collections
             .insert(nonce, Arc::downgrade(&collection));
-        Some(collection)
+        Ok(collection)
     }
 
     /// Abandon every unpublished rolling collection on this node. Called when
@@ -968,7 +1067,7 @@ impl VodServe {
         };
         match collecting {
             Some(collection) => {
-                collection.abandon();
+                collection.abandon("stopped from Activity");
                 RetainedRelease::Released
             }
             None => RetainedRelease::Unknown,

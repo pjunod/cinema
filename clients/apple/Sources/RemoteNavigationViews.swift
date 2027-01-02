@@ -746,6 +746,8 @@ struct RemoteOwnedPresentationProbe: UIViewRepresentable {
     let navigation: RemoteNavigationCoordinator
     let token: UUID
     let scope: String
+    /// A tab's own page rather than something shown over one.
+    var isTabPage = false
     final class Probe: UIView {
         var attach: ((UIView) -> Void)?
         override func didMoveToWindow() { super.didMoveToWindow(); if window != nil { attach?(self) } }
@@ -761,7 +763,7 @@ struct RemoteOwnedPresentationProbe: UIViewRepresentable {
                 identifiers.insert(ObjectIdentifier(current))
                 controller = current.parent
             }
-            navigation.attachPresentation(token, scope: scope, controllers: identifiers)
+            navigation.attachPresentation(token, scope: scope, controllers: identifiers, isTabPage: isTabPage)
         }
         return view
     }

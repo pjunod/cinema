@@ -119,8 +119,8 @@ log. An adopted pass prints as `adopted N passes from development check
 
 Everything the job runs from the snapshot is in the workspace key, which must
 equal the head's: the crates, the manifests and lockfile, and the harness.
-The harness includes `compile.yml`, the FFmpeg, native-deps and Cargo cache
-actions, the scripts the cache action and the build run
+The harness includes `compile.yml`, the FFmpeg, native-deps, Rust toolchain
+and Cargo cache actions, the scripts the cache action and the build run
 (`scripts/ci-cargo-jobs`, `ci-require-disk`, `ci-runner-cache-audit`,
 `ci-cache-prune`, `ci-cargo-cache-prepare`, `ci-cargo-cache-refresh`), and
 the Python the tools import (`validation/__init__.py`, `runner.py`,

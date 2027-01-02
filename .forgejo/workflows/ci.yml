@@ -739,9 +739,7 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - uses: https://github.com/dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
-        with:
-          components: rustfmt, clippy
+      - uses: ./.github/actions/rust-toolchain
       - uses: ./.github/actions/rust-native-deps
         with:
           desktop: "true"
@@ -905,9 +903,7 @@ jobs:
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: https://github.com/dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
-        with:
-          components: clippy
+      - uses: ./.github/actions/rust-toolchain
       - name: Resolve pinned Rust executables for the long contract run
         run: |
           cargo_bin="$(rustup which --toolchain 1.97.1 cargo)"
@@ -1016,7 +1012,7 @@ jobs:
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: https://github.com/dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+      - uses: ./.github/actions/rust-toolchain
       - id: cargo-cache
         uses: ./.github/actions/cargo-cache
         with:
@@ -1069,7 +1065,7 @@ jobs:
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: https://github.com/dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+      - uses: ./.github/actions/rust-toolchain
       - id: cargo-cache
         uses: ./.github/actions/cargo-cache
         with:
@@ -1144,7 +1140,7 @@ jobs:
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: https://github.com/dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+      - uses: ./.github/actions/rust-toolchain
       - id: cargo-cache
         uses: ./.github/actions/cargo-cache
         with:
@@ -1211,13 +1207,14 @@ jobs:
       - cluster_transport_recovery_learner
     if: github.server_url != 'https://github.com' && (always() && needs.scope.outputs.cluster_auth == 'true')
     runs-on: [ci-nonvoter-store]
-    timeout-minutes: 30
+    # Building the validator alone took up to 27 minutes on a busy host.
+    timeout-minutes: 60
     steps:
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
           fetch-depth: 0
-      - uses: https://github.com/dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+      - uses: ./.github/actions/rust-toolchain
       - id: cargo-cache
         uses: ./.github/actions/cargo-cache
         with:
@@ -1356,7 +1353,7 @@ jobs:
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: https://github.com/dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+      - uses: ./.github/actions/rust-toolchain
       - id: cargo-cache
         uses: ./.github/actions/cargo-cache
         with:
@@ -1488,7 +1485,7 @@ jobs:
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: https://github.com/dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+      - uses: ./.github/actions/rust-toolchain
       - id: cargo-cache
         uses: ./.github/actions/cargo-cache
         with:
@@ -1683,7 +1680,7 @@ jobs:
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: https://github.com/dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+      - uses: ./.github/actions/rust-toolchain
       - id: cargo-cache
         uses: ./.github/actions/cargo-cache
         with:
@@ -1852,7 +1849,7 @@ jobs:
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: https://github.com/dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+      - uses: ./.github/actions/rust-toolchain
       - id: cargo-cache
         uses: ./.github/actions/cargo-cache
         with:
@@ -3032,7 +3029,7 @@ jobs:
           persist-credentials: false
           ref: ${{ github.sha }}
       # Cache setup reads rustc on the host to select its toolchain directory.
-      - uses: https://github.com/dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+      - uses: ./.github/actions/rust-toolchain
       - id: cargo-cache
         uses: ./.github/actions/cargo-cache
         with:

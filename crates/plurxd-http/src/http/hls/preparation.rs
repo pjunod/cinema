@@ -2993,6 +2993,8 @@ pub(super) enum PreparationStageRefusal {
     PrimeFailed,
     PrimeNotReady,
     FelRunwayUnavailable,
+    /// The viewer played up to the switch before its runway was rendered.
+    FelRunwayLate,
     /// The runway was missed because the viewer paused or sought.
     FelViewerMoved,
     ActivationRefused,
@@ -3148,6 +3150,49 @@ impl DeferredFelStage {
             false
         }
     }
+}
+
+/// Settle a pending split layout on a successor whose output is not captured:
+/// it is served muxed.
+///
+/// An unbuilt successor was admitted for a split that may have kept the
+/// incumbent's audio, so the muxed soundtrack it falls back to must still match
+/// the incumbent's decoder. A verified peer's FEL has no such prediction to
+/// lose. Its owner already rendered the muxed soundtrack, the response names
+/// it, and the switch is the same one a local FEL successor makes: a new
+/// player, whose audio does not have to match the incumbent's.
+pub(super) fn settle_uncaptured_layout(
+    predecessor: &crate::transcode::SessionRequest,
+    staged: &mut crate::transcode::SessionRequest,
+    source: &MediaFile,
+    verified_by_peer: bool,
+) -> Result<(), PreparationStageRefusal> {
+    use crate::transcode::VodCopyLayout;
+    if !staged
+        .vod_copy_layout
+        .as_ref()
+        .is_some_and(VodCopyLayout::pending)
+    {
+        return Ok(());
+    }
+    if !verified_by_peer
+        && matches!(
+            staged.vod_copy_layout,
+            Some(VodCopyLayout::PendingEncodedV1)
+        )
+        && !plurx_core::playback::audio::AudioDelivery::splice_compatible(
+            predecessor.audio_delivery.as_ref(),
+            predecessor.audio_index,
+            staged.audio_delivery.as_ref(),
+            staged.audio_index,
+            &source.audio_streams,
+        )
+    {
+        return Err(PreparationStageRefusal::AudioConfigurationChanged);
+    }
+    staged.split_audio = false;
+    staged.vod_copy_layout = None;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3338,29 +3383,15 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
             prime_worker,
         )
         .await;
-    if !captures_output
-        && staged_request
-            .vod_copy_layout
-            .as_ref()
-            .is_some_and(crate::transcode::VodCopyLayout::pending)
-    {
-        if matches!(
-            staged_request.vod_copy_layout,
-            Some(crate::transcode::VodCopyLayout::PendingEncodedV1)
-        ) && !plurx_core::playback::audio::AudioDelivery::splice_compatible(
-            predecessor.request.audio_delivery.as_ref(),
-            predecessor.request.audio_index,
-            staged_request.audio_delivery.as_ref(),
-            staged_request.audio_index,
-            &source.audio_streams,
+    if !captures_output {
+        if let Err(reason) = settle_uncaptured_layout(
+            &predecessor.request,
+            &mut staged_request,
+            source,
+            deferred_fel.is_some(),
         ) {
-            return PreparationStageOutcome::refused(
-                session_id,
-                PreparationStageRefusal::AudioConfigurationChanged,
-            );
+            return PreparationStageOutcome::refused(session_id, reason);
         }
-        staged_request.split_audio = false;
-        staged_request.vod_copy_layout = None;
     }
     // Early refusal of processed work the commit fence would retire anyway.
     // Decoder constraints are compared without their revisions, which create
@@ -3529,19 +3560,16 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
             PreparationStageRefusal::SourceUnavailable,
         );
     }
-    let playlist_url = format!("/api/v1/hls/{staged_session_id}/index.m3u8");
     let playlist_url = if subtitle_catalog.is_some() {
-        let mode = crate::media_sessions::PREPARED_VOD_NATIVE_MODE;
-        format!(
-            "{playlist_url}?native={mode}&acquisition_start_ms={}",
-            resume_ms.max(0)
-        )
+        crate::media_sessions::PreparedVodPlaylist::Subtitles {
+            acquisition_start_ms: resume_ms,
+        }
     } else if single_variant {
-        let mode = crate::media_sessions::PREPARED_VOD_NATIVE_MODE;
-        format!("{playlist_url}?native={mode}")
+        crate::media_sessions::PreparedVodPlaylist::SingleVariant
     } else {
-        playlist_url
-    };
+        crate::media_sessions::PreparedVodPlaylist::Media
+    }
+    .url(&staged_session_id);
     // A staged copy keeps the file's HDR10+; a staged re-encode's encoding is
     // not built yet, so whether it carries it is unknown and it has no row.
     let (hdr10plus, delivered_hdr10plus) = grade.map_or((None, None), |grade| {
@@ -4022,6 +4050,7 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
                 fel_minimum_runway, fel_offer_interval, viewer_sought_forward,
                 SUCCESSOR_MAX_HEAD_START_MS, VIEWER_MOVED,
             };
+            const VIEWER_PASSED_SWITCH: &str = "viewer_passed_switch";
 
             let runway = tokio::select! {
                 biased;
@@ -4058,7 +4087,7 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
                             return Err(if sought {
                                 VIEWER_MOVED
                             } else {
-                                "viewer_passed_switch"
+                                VIEWER_PASSED_SWITCH
                             });
                         }
                     }
@@ -4100,10 +4129,10 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
                     "FEL successor runway not ready");
                 return PreparationStageOutcome::refused(
                     session_id,
-                    if cause == VIEWER_MOVED {
-                        PreparationStageRefusal::FelViewerMoved
-                    } else {
-                        PreparationStageRefusal::FelRunwayUnavailable
+                    match cause {
+                        VIEWER_MOVED => PreparationStageRefusal::FelViewerMoved,
+                        VIEWER_PASSED_SWITCH => PreparationStageRefusal::FelRunwayLate,
+                        _ => PreparationStageRefusal::FelRunwayUnavailable,
                     },
                 );
             }

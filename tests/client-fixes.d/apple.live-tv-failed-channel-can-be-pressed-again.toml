@@ -1,8 +1,0 @@
-# A press on a channel that had just failed did nothing until its tuner was released.
-[[fixes]]
-id = "apple.live-tv-failed-channel-can-be-pressed-again"
-commits = ["c8be1e8bd7419a25db10d82b98143d2d9eeaf0a2"]
-source = "clients/apple/Sources/LiveTvView.swift"
-source_anchor = "new press on this channel must start it again meanwhile"
-test = "clients/apple/Tests/LiveTvTests.swift"
-test_anchor = "func testAFailedChannelCanBePressedAgainWhileItsTunerIsStillBeingReleased()"

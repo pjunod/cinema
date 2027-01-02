@@ -11,7 +11,9 @@ back the way they were. If subtitles were already on, it is only the rewind.
 
 ## 1. What the viewer does
 
-On Apple TV and on Android TV / Google TV, in the library player:
+On Apple TV and on Android TV / Google TV, in the library player, in the
+player for another server's shared library, and in Android's downloads player
+(§5 has what differs in the last two):
 
 | Way in | Detail |
 |---|---|
@@ -100,11 +102,46 @@ title, is. A play that never uses the feature adds no request.
 - **View.** The view applies the session's effects through the existing seek
   and subtitle-selection paths; it adds no second path to either.
 
-## 5. Not in this change
+## 5. The other players
 
-- The shared-library player and Android's downloads player. Both have their
-  own transport and subtitle wiring; `replay` is routed there but does nothing
-  yet.
+The same hold, button, hint, pill and marked span, with the same rules from
+the same case file. What differs comes from what each player can do.
+
+**Another server's shared library** (Apple TV, Android TV):
+
+- **No snap.** The rewind is a plain 30 seconds. There is no cue file for a
+  track on another server, so the start is never moved to the start of a line.
+- **Which subtitles.** Only the tracks the subtitles panel offers, which are
+  the ones the other server sends as text. Captions made from the soundtrack
+  count as subtitles already on.
+- **The track is borrowed.** Turning it on is a request to the other server,
+  answered when it answers, and it may cost a reopen of the stream; so may
+  taking it back. The player remembers the track it borrowed and what it
+  replaced apart from the replay itself. A track that arrives after the replay
+  is over is still taken back, and a track the server refuses leaves the
+  replay running with the pill saying there are none. If the server will not
+  put the old track back, Off is asked once, so the replay's own track goes
+  either way; if that fails too the track stays on, and the player still knows
+  it is not the viewer's.
+- **A choice during the replay is the viewer's.** Captions made from the
+  soundtrack send the borrowed track back first, so it cannot come on over
+  them later. An audio or quality change made under a replay keeps the
+  replay's subtitles.
+- **Apple only:** the replay lives in the player's controller, so it ends on
+  position and at the title's end with nothing drawing it, and a start that is
+  retried asks for the viewer's own subtitles, never the borrowed track.
+- The plain layout of the Apple shared player, which has no transport row or
+  timeline, has no replay.
+
+**Downloads** (Android TV):
+
+- A download carries only the captions chosen when it was saved, on for the
+  whole of it, with nothing to switch. The replay is the rewind, the pill and
+  the span: `Replaying` when the download has captions, and
+  `Replaying · no subtitles for this title` when it has none. No snap.
+
+## 6. Not built
+
 - Phones, tablets and the web. `select_hold` has no producer on touch or
   desktop, and the button is ten-foot only.
 - Saying "what was that?" aloud. Neither Siri nor Google Assistant passes a

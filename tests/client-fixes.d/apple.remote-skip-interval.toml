@@ -1,8 +1,0 @@
-# A system skip command moved a fixed 10 seconds whatever interval it carried.
-[[fixes]]
-id = "apple.remote-skip-interval"
-commits = ["59704ef729d46500b60df5b6c34e0fdafd3c00c8"]
-source = "clients/apple/Sources/RemoteCommandOwner.swift"
-source_anchor = "static func seconds(requested: TimeInterval?) -> Double {"
-test = "clients/apple/Tests/AppleClientTests.swift"
-test_anchor = "func testASystemSkipMovesByTheIntervalItAskedFor() throws {"

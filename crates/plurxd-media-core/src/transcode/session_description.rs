@@ -156,6 +156,63 @@ pub fn deferred_fel_stage_enhancement(
         .map(|response| response.enhancement)
 }
 
+/// Which delivered fact of a staged peer FEL's response differs from what its
+/// worker verified, if any. The origin writes the response and the worker
+/// checks it against its own preview before it attaches the prepared root.
+pub fn deferred_fel_stage_mismatch(
+    response_json: &str,
+    preview: &crate::media_sessions::RemoteStartResponse,
+    candidate_id: Option<plurx_core::playback::candidate::CandidateId>,
+    control: Option<crate::playback_control::ControlBootstrap>,
+    source: &MediaFile,
+    title_scan: Option<&plurx_core::playback::enhancement::TitleScanFacts>,
+) -> Option<&'static str> {
+    let Ok(response) =
+        serde_json::from_str::<crate::transcode::start_response::StartResponse>(response_json)
+    else {
+        return Some("response");
+    };
+    let enhancement = session_enhancement_with_title(
+        Some(source),
+        &preview.kind,
+        preview.grade,
+        preview.processed_dv_profile,
+        preview.processed_fel,
+        None,
+        None,
+        None,
+        title_scan,
+    );
+    [
+        ("candidate", response.quality_candidate_id == candidate_id),
+        ("session", response.session_id == preview.session_id),
+        (
+            "playlist",
+            crate::media_sessions::PreparedVodPlaylist::offers(
+                &response.playlist_url,
+                &preview.session_id,
+                preview.start_seconds,
+            ),
+        ),
+        ("start", response.start_seconds == preview.start_seconds),
+        ("duration", response.duration_ms == preview.duration_ms),
+        ("audio", response.delivered_audio == preview.audio_delivery),
+        ("height", response.height == preview.target_height),
+        ("control", response.control == control),
+        (
+            "enhancement",
+            enhancement.is_some() && deferred_fel_stage_enhancement(response_json) == enhancement,
+        ),
+        (
+            "dynamic range",
+            response.delivered_dynamic_range.as_deref() == Some("dolby_vision")
+                && response.delivered_dolby_vision_profile == Some(8),
+        ),
+    ]
+    .into_iter()
+    .find_map(|(fact, same)| (!same).then_some(fact))
+}
+
 /// `http::hls::session_title_scan` for an owner that holds the Store but not the
 /// application state, such as the adaptive staged Adopt that re-derives the
 /// staged response's indicator.

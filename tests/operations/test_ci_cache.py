@@ -151,8 +151,7 @@ class CiCacheContractCase(unittest.TestCase):
         )[0]
         self.assertRegex(
             job,
-            r"(?s)uses: https://github\.com/dtolnay/rust-toolchain@[0-9a-f]{40}"
-            r"[^\n]*\n.*?uses: \./\.github/actions/cargo-cache\n"
+            r"(?s)uses: \./\.github/actions/rust-toolchain\n.*?uses: \./\.github/actions/cargo-cache\n"
             r"        with:\n          lane: coverage\n",
         )
 

@@ -34,6 +34,9 @@ const CDP_DEVTOOLS_TIMEOUT_MS = 90_000;
 // healthy cold start. Keep both waits bounded while allowing that contention.
 const CDP_JSON_TIMEOUT_MS = 5_000;
 const CDP_PAGE_TARGET_TIMEOUT_MS = 60_000;
+// A debug plurxd measures its video tools before it answers. On the shared
+// Forgejo host that took 25 to 63 s in the runs of late December 2026.
+const SERVER_START_TIMEOUT_MS = 180_000;
 const D3_RECORD_LIMIT = 32_768;
 const D3_SAMPLE_MS = 100;
 
@@ -2032,6 +2035,7 @@ async function startServer(options, fixtureDirectory) {
   const logFile = path.join(runtime, "plurxd.log");
   let log = null;
   let child = null;
+  let closed = null;
   try {
   const dataDir = path.join(runtime, "data");
   await fsp.mkdir(dataDir, { recursive: true });
@@ -2055,16 +2059,20 @@ async function startServer(options, fixtureDirectory) {
     env: { ...process.env, PLURX_LOG: options.server_log || "info" },
     stdio: ["ignore", "pipe", "pipe"],
   });
-  child.stdout.pipe(log);
-  child.stderr.pipe(log);
+  // The first pipe to end must not close the log on the other.
+  child.stdout.pipe(log, { end: false });
+  child.stderr.pipe(log, { end: false });
+  closed = new Promise((resolve) => child.once("close", resolve));
   let exited = null;
   child.on("exit", (code, signal) => { exited = { code, signal }; });
   child.on("error", (error) => { exited = { error }; });
   await waitFor(async () => {
-    if (exited) throw exited.error || new Error(`plurxd exited ${exited.code ?? exited.signal}`);
+    // `waitFor` retries whatever throws, so a server that is gone ends the wait.
+    if (exited) return true;
     const response = await fetch(`${baseUrl}/healthz`, { signal: AbortSignal.timeout(1000) });
     return response.ok;
-  }, options.startup_timeout_ms || 60_000, "plurxd health");
+  }, options.startup_timeout_ms || SERVER_START_TIMEOUT_MS, "plurxd health");
+  if (exited) throw exited.error || new Error(`plurxd exited ${exited.code ?? exited.signal}`);
   const setup = await api(baseUrl, "/setup", {
     method: "POST",
     body: { username: "playback-lab", password: "playback-lab" },
@@ -2180,7 +2188,9 @@ async function startServer(options, fixtureDirectory) {
   };
   } catch (error) {
     await stopChild(child, 2_000);
-    if (log) log.end();
+    // `exit` can come before the last output has reached the file.
+    if (closed) await Promise.race([closed, new Promise((resolve) => setTimeout(resolve, 2_000))]);
+    if (log) await new Promise((resolve) => log.end(resolve));
     const tail = fs.existsSync(logFile) ? fs.readFileSync(logFile, "utf8").slice(-4000) : "";
     if (options.keep_runtime) process.stdout.write(`KEEP    failed runtime ${runtime}\n`);
     else await fsp.rm(runtime, { recursive: true, force: true });
