@@ -201,9 +201,12 @@ The stage is seven jobs (names are part of receipt authentication):
 5. **`Rust units: second run of failures`** runs only when something failed:
    exactly those tests again at the head, from the shards' archive, in a
    light VM (3 CPUs, 4 GiB). If every one passes, they are
-   **environment-sensitive**: still red, each still needs a pass on a shard,
-   and the merge-base is not built. Diagnostic. A flaky test the change adds
-   reads as environment-sensitive here, not as new.
+   **environment-sensitive**: this job is green, so that its answer reaches
+   the next one (the Forgejo runner sends a job's outputs only when the job
+   succeeds), and the merge-base is not built. `Rust unit verdict` is still
+   red: each test still needs a pass on a shard. In every other case this job
+   fails. Diagnostic. A flaky test the change adds reads as
+   environment-sensitive here, not as new.
 6. **`Rust units: merge-base check of failures`** runs unless the second run
    answered that nothing failed again; a second run that broke or never ran
    does not skip it. One job, so one CPU budget (4), runs all the failures at

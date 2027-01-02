@@ -2259,13 +2259,28 @@ class VerdictTests(unittest.TestCase):
             with self.subTest(log=log):
                 status, outputs, text = self.recheck(["app t::a", "app t::b"], log)
                 # Never a pass, and never the phrase ci-fleet reads as "the change broke it".
-                self.assertEqual((status, outputs), (1, {"reproduced": reproduced}))
+                self.assertEqual((status, outputs), (int(reproduced == "true"), {"reproduced": reproduced}))
                 self.assertNotIn("NEW failure (", text)
                 self.assertEqual("the merge-base was not built" in text, reproduced == "false")
         status, _outputs, text = self.recheck(["app t::a", "app t::b"], passed.format("a") + failed.format("b"))
         self.assertIn("- ENVIRONMENT-SENSITIVE failure (`app`, failed on its shard, passes when run again at the head; "
                       "0.010 s): `app t::a`", text)
         self.assertIn("- `app`, fails again at the head; the merge-base check classifies it: `app t::b`", text)
+
+    def test_the_answer_that_skips_the_merge_base_leaves_a_job_that_succeeds(self):
+        # The Forgejo runner (v13.2.0, internal/pkg/report/reporter.go) sends a job's outputs only when the job
+        # succeeded. A second run that failed on purpose lost its answer, and the merge-base was built for nothing.
+        header = (ROOT / ".forgejo/workflows/rust-units.yml").read_text().split("\n  rust_units_baseline:\n", 1)[1]
+        condition = "needs.rust_units_recheck.outputs.reproduced != "
+        skips_on = re.search(re.escape(condition) + r"'(\w+)'", header.split("    runs-on:", 1)[0]).group(1)
+        passed, failed = ("        {} [   0.010s] app t::a\n".format(status) for status in ("PASS", "FAIL"))
+        for log, merge_base_runs in ((passed, False), (failed, True), ("", True), (None, True)):
+            with self.subTest(log=log):
+                status, outputs, _text = self.recheck(["app t::a"], log)
+                delivered = outputs if status == 0 else {}
+                self.assertEqual(delivered.get("reproduced") != skips_on, merge_base_runs)
+        # A second run that succeeds clears nothing: the gate reads the shards' failures.
+        self.assertNotEqual(workflow_gate(FAILURES="true", RECHECK="success", BASELINE="skipped").returncode, 0)
 
     def test_the_merge_base_check_waits_for_the_second_run_and_only_its_answer_skips_it(self):
         workflow = (ROOT / ".forgejo/workflows/rust-units.yml").read_text()
