@@ -2232,13 +2232,13 @@ impl CreateSession {
     }
 
     fn shared_auto(&self) -> bool {
+        let force = self.overrides.as_ref().and_then(|o| o.force.as_deref());
+        // A mandatory burn can force the route while leaving quality on
+        // Auto. Only an explicit Auto answer carries that distinction.
         (self.shared_link.is_some() || self.shared_max_kbps.is_some())
             && self.automatic()
-            && self
-                .overrides
-                .as_ref()
-                .and_then(|o| o.force.as_deref())
-                .is_none_or(|force| force == "auto")
+            && (matches!(force, None | Some("auto"))
+                || (force == Some("transcode") && self.quality_auto == Some(true)))
             && self.intent.is_none()
     }
 
@@ -10238,7 +10238,10 @@ async fn plan_source_playback(
         shared_link: body.automatic_shared_link(),
         shared_max_kbps: body.shared_max_kbps.filter(|_| shared_auto),
         shared_max_height: body.height.filter(|_| shared_auto),
-        shared_encode_only: shared_auto && (!bounded || body.copy == Some(false)),
+        shared_encode_only: shared_auto
+            && (!bounded
+                || body.copy == Some(false)
+                || body.overrides.as_ref().and_then(|o| o.force.as_deref()) == Some("transcode")),
         hdr10t: (shared_auto && body.hdr10 == Some(false)).then_some(0),
         subtitle: body.subtitle_burn.or(body.subtitle),
         audio_offset_ms: body.audio_offset_ms,

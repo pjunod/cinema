@@ -1840,7 +1840,7 @@ async fn decision_for_file(
         .shared_link
         .filter(|_| matches!(marker_policy, PlanningReadPolicy::StoredSourceEvidence));
     let shared_auto = matches!(marker_policy, PlanningReadPolicy::StoredSourceEvidence)
-        && q.force() == playback::Force::Auto
+        && (q.force() == playback::Force::Auto || q.shared_encode_only)
         && (source_link.is_some() || q.shared_max_height.is_some() || q.shared_max_kbps.is_some());
     let mut shared_peak_kbps = None;
     let mut shared_link_bound = false;
@@ -1869,36 +1869,6 @@ async fn decision_for_file(
             })
             .map(|peak| peak.max(shared_original_kbps(file.bitrate).unwrap_or_default()));
     }
-    let step_down = q
-        .shared_max_height
-        .is_some_and(|limit| file.height.is_none_or(|h| h > limit));
-    let link_requires_encode = source_link.is_some_and(|link| {
-        shared_peak_kbps
-            .is_none_or(|peak| peak > crate::transcode::shared_link_budget(link.down_kbps))
-    });
-    if shared_auto
-        && decision.method != playback::PlaybackMethod::Transcode
-        && (q.shared_encode_only || step_down || link_requires_encode)
-    {
-        shared_link_bound = !q.shared_encode_only && !step_down;
-        decision = playback::decide_forced(
-            &file,
-            &q.profile(decision_now_ms),
-            playback::Force::Transcode,
-            &decision_render_caps(node, q.caps_v2.as_ref()),
-        );
-        decision.reasons[0] = if step_down {
-            "original exceeds the shared Auto height ceiling"
-        } else if q.shared_encode_only {
-            "shared Start requires an encoded presentation"
-        } else if shared_peak_kbps.is_some() {
-            "original peak exceeds the measured shared link budget"
-        } else {
-            "original peak is unknown on the measured shared link"
-        }
-        .to_owned();
-    }
-
     // The grade of the plan **with no subtitle burn**. Read here, before
     // `apply_selected_subtitle` can rewrite it, because both users below are
     // asking what adding a burn would cost — and a plan that is already SDR
@@ -1977,6 +1947,39 @@ async fn decision_for_file(
         container_default_audio,
         whole_file_only,
     );
+    // Settle mandatory subtitle and audio encodes before attributing a
+    // change of route to the link. For a mandatory encode only a different
+    // selected rung can make the link binding.
+    let step_down = q
+        .shared_max_height
+        .is_some_and(|limit| file.height.is_none_or(|h| h > limit));
+    let link_requires_encode = source_link.is_some_and(|link| {
+        shared_peak_kbps
+            .is_none_or(|peak| peak > crate::transcode::shared_link_budget(link.down_kbps))
+    });
+    if shared_auto
+        && decision.method != playback::PlaybackMethod::Transcode
+        && (q.shared_encode_only || step_down || link_requires_encode)
+    {
+        shared_link_bound = !q.shared_encode_only && !step_down;
+        decision = playback::decide_forced(
+            &file,
+            &q.profile(decision_now_ms),
+            playback::Force::Transcode,
+            &decision_render_caps(node, q.caps_v2.as_ref()),
+        );
+        decision.reasons[0] = if step_down {
+            "original exceeds the shared Auto height ceiling"
+        } else if q.shared_encode_only {
+            "shared Start requires an encoded presentation"
+        } else if shared_peak_kbps.is_some() {
+            "original peak exceeds the measured shared link budget"
+        } else {
+            "original peak is unknown on the measured shared link"
+        }
+        .to_owned();
+    }
+
     let dv_hdr_processing = plurx_core::store::stored_switch(
         state
             .applied
@@ -2360,9 +2363,17 @@ async fn decision_for_file(
     // as completed-transfer evidence for its candidate recipes.
     let candidate_prior =
         prior_for_candidate_policy(network_prior.as_ref(), quality_candidates.is_some());
+    // The shared v2 request negotiates its grade through the decoder
+    // document. The legacy flat bit is normally absent on this path.
+    let shared_hdr =
+        shared_auto && decision.delivered_dynamic_range == "hdr10" && q.hdr10t != Some(0);
     let fallback_height = state
         .transcode
-        .auto_height_for_request(Some(&file), candidate_prior, q.hdr10t == Some(1))
+        .auto_height_for_request(
+            Some(&file),
+            candidate_prior,
+            shared_hdr || q.hdr10t == Some(1),
+        )
         .await;
     let display_aspect = state.transcode.quality_display_aspect(&file).await;
     let quality_candidate_id = selection_candidates
@@ -2405,7 +2416,7 @@ async fn decision_for_file(
         // A lower rung can require a different codec and decoder claim.
         use plurx_core::transcode::OutputGrade;
         let mut hdr_heights = Vec::new();
-        if decision.delivered_dynamic_range == "hdr10" && q.hdr10t != Some(0) {
+        if shared_hdr {
             let burn = selected_subtitle.filter(|_| selected_subtitle_requires_burn);
             for height in [
                 crate::transcode::HDR10_HEIGHT,

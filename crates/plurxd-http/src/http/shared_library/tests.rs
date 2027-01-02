@@ -3947,6 +3947,65 @@ async fn shared_link_fit_and_start(
     use plurx_core::playback::PlaybackMethod;
     let mut affirmed = headers.clone();
     affirmed.insert("x-plurx-receiver-link", "v1".parse().unwrap());
+    // Mandatory PGS burn changes the route even without a link budget.
+    // Only the slower link actually changes the selected encode.
+    for (down_kbps, bound) in [(100_000, false), (5_000, true)] {
+        let mut input = decision_input();
+        input.subtitle = Some(0);
+        input.link = Some(LinkRate {
+            down_kbps,
+            age_ms: 100,
+        });
+        let response = source_decision(&fixture.state, &affirmed, input)
+            .await
+            .unwrap();
+        let payload: Value = serde_json::from_slice(
+            &to_bytes(response.into_body(), 4 * 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let decision = &payload["decision"];
+        assert_eq!(decision["method"], json!(PlaybackMethod::Transcode));
+        assert_eq!(decision["fit"]["link_bound"], bound);
+    }
+    // The Receiver keeps force=transcode on a burn successor only when
+    // another override survives. Both shapes still request Auto quality.
+    for retained in [false, true] {
+        let mut wire = serde_json::to_value(body()).unwrap();
+        wire.as_object_mut().unwrap().remove("height");
+        wire["copy"] = json!(false);
+        wire["quality_auto"] = json!(true);
+        wire["subtitle_burn"] = json!(0);
+        if retained {
+            wire["overrides"] = json!({"compatible_hdr_base":false,"force":"transcode"});
+        } else {
+            wire.as_object_mut().unwrap().remove("overrides");
+        }
+        let mut session: super::super::hls::CreateSession =
+            serde_json::from_value(wire.clone()).unwrap();
+        session.shared_link = Some(LinkRate {
+            down_kbps: 5_000,
+            age_ms: 100,
+        });
+        assert!(session.automatic_shared_link().is_some());
+        let start = prepare_source_playback(&fixture.state, &affirmed, target.clone(), session)
+            .await
+            .unwrap();
+        assert!(!start.copies_video());
+        assert_eq!(start.request().subtitle_burn, Some(0));
+        let rung = start.decision_for_test().shared_rung.unwrap();
+        assert!(rung.peak_kbps <= 4_000);
+        assert_eq!(start.resolved_height(), 480);
+        wire["quality_auto"] = json!(!retained);
+        wire["overrides"] = json!({"force": if retained { "transcode" } else { "original" }});
+        let mut explicit: super::super::hls::CreateSession = serde_json::from_value(wire).unwrap();
+        explicit.shared_link = Some(LinkRate {
+            down_kbps: 5_000,
+            age_ms: 100,
+        });
+        assert!(explicit.automatic_shared_link().is_none());
+    }
     let file = fixture.state.store.get_file(0).await.unwrap().unwrap();
     let video = crate::vodserve::copy_video_pipeline(&file, None, false, false, false);
     // The title reports 1 Mb/s. Its second six-second window needs 8 Mb/s.
@@ -4109,6 +4168,15 @@ async fn sharing_source_preparation_uses_complete_live_file_and_real_principal_e
         )
         .expect("fixture purpose key");
     writer.execute("INSERT INTO files(id,item_id,path,size,mtime,duration_ms,container,video_codec,width,height,bit_depth,bitrate) VALUES(0,?1,?2,20,1000,60000,'mp4','h264',1920,1080,8,1000000)",rusqlite::params![fixture.item,source.to_str().expect("path")]).expect("actual Source file");
+    writer
+        .execute(
+            "UPDATE files SET subtitle_streams=?1 WHERE id=0",
+            [
+                json!([{"index":0,"codec":"hdmv_pgs_subtitle","default":false,"forced":false}])
+                    .to_string(),
+            ],
+        )
+        .unwrap();
     let hash = secret_hash(SecretDomain::Grant, &fixture.secret);
     let SourceDetailsRead::Authorized(witness) = fixture
         .state
@@ -4382,6 +4450,113 @@ async fn sharing_source_preparation_uses_complete_live_file_and_real_principal_e
     );
 }
 
+async fn shared_hdr_link_fit_and_start(
+    fixture: &BodyFixture,
+    headers: &HeaderMap,
+    target: super::super::hls::SourcePlaybackTarget,
+    mut caps: plurx_core::playback::DeviceCaps,
+) {
+    use super::super::{
+        hls::{prepare_source_playback, CreateSession},
+        shared_playback::{source_decision, SourceDecisionRequest},
+    };
+    use crate::sharing::decision_wire::{LinkFit, LinkRate};
+    use plurx_core::transcode::{EncoderCaps, Pipeline};
+    use std::sync::Arc;
+    // Synthetic encoder proof only. No device or producer is opened.
+    let mut state = fixture.state.clone();
+    state.replace_transcode_for_test(Arc::new(
+        crate::transcode::TranscodeManager::new(
+            Arc::clone(&state.store),
+            fixture._directory.path().join("qsv"),
+            EncoderCaps {
+                qsv: true,
+                ..Default::default()
+            },
+            Pipeline::Cpu,
+        )
+        .with_hdr10_passthrough(true)
+        .with_hdr10_passthrough_qsv(true),
+    ));
+    Arc::make_mut(&mut state.system).hdr10_passthrough = true;
+    let file = state.store.get_file(0).await.unwrap().unwrap();
+    let video = crate::vodserve::copy_video_pipeline(&file, None, false, false, false);
+    let index = plurx_core::segplan::FragmentIndex::new(
+        1_000,
+        vec![plurx_core::segplan::IndexRow {
+            dts: 0,
+            duration: 6_000,
+            bytes: 60_000_000,
+            video_bytes: 59_999_900,
+            class: plurx_core::fmp4::CutClass::CleanIdr,
+            first_cto: None,
+        }],
+        "sha",
+        crate::fragindex::identity_for(&file, video),
+    );
+    state.store.put_fragment_index(0, &index).await.unwrap();
+    let mut affirmed = headers.clone();
+    affirmed.insert("x-plurx-receiver-link", "v1".parse().unwrap());
+    caps.video
+        .iter_mut()
+        .find(|e| e.codec == "hevc")
+        .unwrap()
+        .profiles = vec!["main10".into()];
+    let link = Some(LinkRate {
+        down_kbps: 60_000,
+        age_ms: 100,
+    });
+    let response = source_decision(
+        &state,
+        &affirmed,
+        SourceDecisionRequest {
+            reference: target.clone(),
+            caps: caps.clone(),
+            link,
+            audio: None,
+            subtitle: None,
+            audio_offset_ms: None,
+            force: None,
+        },
+    )
+    .await
+    .unwrap();
+    let payload: Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let decision = &payload["decision"];
+    let fit: LinkFit = serde_json::from_value(decision["fit"].clone()).unwrap();
+    assert_eq!(fit.original_fits, Some(false));
+    assert_eq!(decision["delivered_dynamic_range"], "hdr10");
+    caps.transports
+        .push(crate::sharing::receiver_presentation::CLIENT_TRANSPORT.into());
+    caps.transports
+        .push(crate::sharing::receiver_presentation::RELAY_TRANSPORT.into());
+    let mut session: CreateSession = serde_json::from_value(json!({
+        "playback_id":"shared-4k","request_id":uuid::Uuid::new_v4(),
+        "quality_auto":true,"presentation":"vod","caps":caps
+    }))
+    .unwrap();
+    session.shared_link = link;
+    let start = prepare_source_playback(&state, &affirmed, target.clone(), session.clone())
+        .await
+        .unwrap();
+    assert_eq!(start.resolved_height(), 2160);
+    assert!(start.request().hdr10);
+    let rung = start.decision_for_test().shared_rung.unwrap();
+    assert_eq!((rung.peak_kbps - rung.total_kbps) * 2, 28_000);
+    assert_eq!(rung.total_kbps, fit.delivered_kbps);
+    session.hdr10 = Some(false);
+    let sdr = prepare_source_playback(&state, &affirmed, target, session)
+        .await
+        .unwrap();
+    assert!(!sdr.request().hdr10);
+    assert!(sdr.resolved_height() <= 1080);
+}
+
 #[tokio::test]
 async fn shared_auto_preserves_unindexed_hdr10_hevc_before_source_start() {
     use plurx_core::playback::PlaybackMethod;
@@ -4545,7 +4720,7 @@ async fn shared_auto_preserves_unindexed_hdr10_hevc_before_source_start() {
     );
     let body:super::super::hls::CreateSession=serde_json::from_value(json!({"playback_id":"shared-auto-regression","request_id":uuid::Uuid::new_v4(),"copy":true,"aac":true,"presentation":"vod","caps":caps})).expect("copy request");
     let prepared =
-        super::super::hls::prepare_source_playback(&fixture.state, &headers, target, body)
+        super::super::hls::prepare_source_playback(&fixture.state, &headers, target.clone(), body)
             .await
             .expect("Source HDR10 copy preparation");
     assert_eq!(
@@ -4563,6 +4738,13 @@ async fn shared_auto_preserves_unindexed_hdr10_hevc_before_source_start() {
         prepared.request().kind,
         crate::transcode::SessionKind::Copy { .. }
     ));
+    Box::pin(shared_hdr_link_fit_and_start(
+        &fixture,
+        &headers,
+        target,
+        caps.clone(),
+    ))
+    .await;
     // A cold H.264 Source can build its index; it still uses copy admission.
     writer
         .execute("UPDATE files SET video_codec='h264',hdr=NULL,bit_depth=8,width=1920,height=1080 WHERE id=0", [])
