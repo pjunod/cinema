@@ -386,6 +386,9 @@ impl SourceObserver {
 struct ReadActivity {
     // Zero for readers that do not use the shared direct lease policy.
     direct_until: std::sync::atomic::AtomicI64,
+    // A failed direct heartbeat suspends new reads until the exact
+    // owner is confirmed. Only the existing owner heartbeat can resume it.
+    verifying_direct: std::sync::atomic::AtomicBool,
     known: std::sync::atomic::AtomicBool,
     active: std::sync::atomic::AtomicUsize,
     rolling: std::sync::atomic::AtomicBool,
@@ -398,6 +401,22 @@ struct ReadActivity {
     completed_read: std::sync::atomic::AtomicBool,
     read_settled: tokio::sync::Notify,
     foreground_bytes: std::sync::atomic::AtomicU64,
+}
+impl ReadActivity {
+    fn verifying(&self) -> bool {
+        self.verifying_direct
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+    fn verify_direct(&self, pending: bool) {
+        let _gate = self.gate.lock().expect("source read gate");
+        if self
+            .verifying_direct
+            .swap(pending, std::sync::atomic::Ordering::AcqRel)
+            && !pending
+        {
+            self.reads_resumed.notify_waiters();
+        }
+    }
 }
 pub struct SourceReadActivity(Arc<ReadActivity>);
 impl SourceReadActivity {
@@ -619,6 +638,7 @@ impl SourceObserver {
     pub(crate) fn try_active_read(&self) -> Option<SourceReadActivity> {
         let _gate = self.reads.gate.lock().expect("source read gate");
         if !self.has_authority()
+            || self.reads.verifying()
             || self
                 .reads
                 .reads_held
@@ -732,6 +752,12 @@ impl SourceObserver {
             resumed.as_mut().enable();
             if !self.has_authority() {
                 return Err("source authority lost".into());
+            }
+            if self.reads.verifying() {
+                tokio::select! {
+                    ()=&mut resumed=>continue,
+                    ()=self.authority_lost()=>return Err("source authority lost".into()),
+                }
             }
             if !self
                 .reads
@@ -951,6 +977,10 @@ async fn run_owner(
                 }
             }
         }
+        if reads.verifying() && now >= token.lease_expires_at_ms {
+            reads.authority_lost.cancel();
+            cleanup_pending = true;
+        }
         if cleanup_pending {
             projection.phase = ForegroundSourcePhase::CleanupPending;
             projection.source_quiescent = false;
@@ -995,12 +1025,25 @@ async fn run_owner(
             .await;
         match result {
             Ok(Some(next)) => {
+                let expired = token.owner.producer_attempt == SHARED_DIRECT
+                    && source_fence::unix_ms() >= token.lease_expires_at_ms;
                 token = next;
-                if token.owner.producer_attempt == SHARED_DIRECT {
+                if expired {
+                    reads.authority_lost.cancel();
+                    cleanup_pending = true;
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Err("direct lease expired".into()));
+                    }
+                    continue;
+                }
+                if token.owner.producer_attempt == SHARED_DIRECT && !cleanup_pending {
                     reads.direct_until.store(
                         token.lease_expires_at_ms,
                         std::sync::atomic::Ordering::Release,
                     );
+                    // A successful CAS from our previous exact token is
+                    // durable confirmation after an inconclusive lookup.
+                    reads.verify_direct(false);
                 }
                 published_projection = projection.clone();
                 last_publication_ms = now;
@@ -1017,13 +1060,21 @@ async fn run_owner(
                     && reply.is_none()
                     && outcome.is_err()
                     && token.owner.producer_attempt == SHARED_DIRECT;
-                if !refresh {
+                if refresh {
+                    reads.verify_direct(true);
+                } else {
                     reads.authority_lost.cancel();
                 }
                 let resolved = store.resolve_foreground_source(token.clone()).await;
-                // Only a failed periodic refresh can borrow the remainder
-                // of an existing lease. A failed phase change, CAS rejection,
-                // missing owner or expired fence still stops reads.
+                // During a store outage keep the waiter, never the right
+                // to read. The existing heartbeat uses the exact token for
+                // its next CAS. Rejection, absence and expiry are terminal.
+                if refresh
+                    && resolved.is_err()
+                    && source_fence::unix_ms() < token.lease_expires_at_ms
+                {
+                    continue;
+                }
                 if refresh
                     && refresh_still_owned(
                         &token,
@@ -1031,6 +1082,7 @@ async fn run_owner(
                         source_fence::unix_ms(),
                     )
                 {
+                    reads.verify_direct(false);
                     continue;
                 }
                 reads.authority_lost.cancel();
@@ -1066,7 +1118,7 @@ struct DirectReader {
 /// retains its own custody reference independently of the HTTP waiter.
 pub struct SharedDirectSession {
     request: SourceRequest,
-    transfer: tokio::sync::OnceCell<tokio::sync::Mutex<DirectTransfer>>,
+    transfer: tokio::sync::Mutex<Option<Arc<SharedDirectLease>>>,
 }
 impl SharedDirectSession {
     pub(crate) fn new(request: SourceRequest) -> Self {
@@ -1076,26 +1128,38 @@ impl SharedDirectSession {
         }
     }
 
-    pub async fn ready(&self) -> Result<(), String> {
-        self.transfer
-            .get_or_try_init(|| async {
-                let custody = self.request.register(SHARED_DIRECT).await?;
-                DirectTransfer::from_custody(Arc::new(custody))
-                    .await
-                    .map(tokio::sync::Mutex::new)
-            })
-            .await
-            .map(|_| ())
+    // Called only after a new range has passed the actor's authority,
+    // file and renewal checks. Old bodies cannot adopt a replacement.
+    pub async fn ready(&self) -> Result<Arc<SharedDirectLease>, String> {
+        let mut current = self.transfer.lock().await;
+        if let Some(lease) = current.as_ref() {
+            if lease.transfer.lock().await.observer.has_authority() {
+                return Ok(Arc::clone(lease));
+            }
+        }
+        *current = None;
+        let custody = self.request.register(SHARED_DIRECT).await?;
+        let transfer = DirectTransfer::from_custody(Arc::new(custody)).await?;
+        let lease = Arc::new(SharedDirectLease {
+            transfer: tokio::sync::Mutex::new(transfer),
+        });
+        *current = Some(Arc::clone(&lease));
+        Ok(lease)
     }
+}
 
+pub struct SharedDirectLease {
+    transfer: tokio::sync::Mutex<DirectTransfer>,
+}
+impl SharedDirectLease {
     pub async fn reserve_read(&self, max: usize) -> std::io::Result<(usize, DirectTransferRead)> {
-        self.transfer
-            .get()
-            .ok_or_else(|| std::io::Error::other("direct session not registered"))?
-            .lock()
+        let mut transfer = self.transfer.lock().await;
+        transfer
+            .observer
+            .reads_allowed()
             .await
-            .reserve_read(max)
-            .await
+            .map_err(std::io::Error::other)?;
+        transfer.reserve_read(max).await
     }
 }
 
@@ -1444,4 +1508,35 @@ fn shared_direct_refresh_tolerates_only_the_same_unexpired_lease() {
     let mut changed = token.clone();
     changed.fence += 1;
     assert!(!refresh_still_owned(&token, Some(&changed), 99));
+}
+
+#[tokio::test]
+async fn shared_direct_outage_parks_reads_until_verified_or_revoked() {
+    let (commands, _receiver) = mpsc::unbounded_channel();
+    let reads = Arc::new(ReadActivity::default());
+    reads.direct_until.store(
+        source_fence::unix_ms() + LEASE_MS,
+        std::sync::atomic::Ordering::Release,
+    );
+    let observer = SourceObserver {
+        commands,
+        reads: reads.clone(),
+        foreground_bytes: 1024,
+        startup_burst_bytes: 1024,
+    };
+    reads.verify_direct(true);
+    let next = observer.begin_read();
+    tokio::pin!(next);
+    assert!(futures_util::poll!(&mut next).is_pending());
+    assert!(observer.has_authority());
+    assert!(observer.try_active_read().is_none());
+    reads.verify_direct(false);
+    drop(next.await.expect("exact renewal releases the same waiter"));
+    reads.verify_direct(true);
+    let revoked = observer.begin_read();
+    tokio::pin!(revoked);
+    assert!(futures_util::poll!(&mut revoked).is_pending());
+    reads.authority_lost.cancel();
+    assert!(revoked.await.is_err());
+    assert!(!observer.has_authority());
 }

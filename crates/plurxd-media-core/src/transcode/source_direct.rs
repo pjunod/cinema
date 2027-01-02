@@ -811,6 +811,7 @@ impl TranscodeManager {
             // The shared transfer keeps one request (including its file)
             // and a custody handle for the lifetime of this direct owner.
             .checked_add(arc_layout::<crate::source_custody::SharedDirectSession>()?)?
+            .checked_add(arc_layout::<crate::source_custody::SharedDirectLease>()?)?
             .checked_add(arc_layout::<crate::source_custody::SourceCustody>()?)?
             .checked_add(prepared.file.requested_heap_bytes()?)?
             .checked_add(assignment_heap)?

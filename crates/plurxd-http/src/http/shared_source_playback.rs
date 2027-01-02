@@ -1899,6 +1899,7 @@ struct SourceMediaPins {
 // An owned read job retains its actual Source barrier independently of the
 // waiting Body future. File drops before guard when the last owner goes away.
 struct SourceFileReader {
+    transfer: Option<std::sync::Arc<crate::source_custody::SharedDirectLease>>,
     file: std::sync::Mutex<SourceReadFile>,
     _pins: Option<SourceMediaPins>,
     guard: std::sync::Arc<crate::transcode::source_actor::SourceResponseGuard>,
@@ -1935,9 +1936,10 @@ async fn source_file_body(
         #[cfg(target_os = "linux")]
         crate::vodserve::ReadyFile::Copy { .. } => return Err(unavailable()),
     };
-    if let Some(session) = &guard.source_request {
-        session.ready().await.map_err(|_| unavailable())?;
-    }
+    let transfer = match &guard.source_request {
+        Some(session) => Some(session.ready().await.map_err(|_| unavailable())?),
+        None => None,
+    };
     let conversion_guard = std::sync::Arc::clone(&guard);
     // Tokio may already own an outstanding blocking operation. The conversion
     // task is detached from waiter cancellation and holds the real barrier until
@@ -1949,6 +1951,7 @@ async fn source_file_body(
             std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(start))?;
         }
         Ok::<_, std::io::Error>(std::sync::Arc::new(SourceFileReader {
+            transfer,
             file: std::sync::Mutex::new(SourceReadFile {
                 file: Some(file),
                 #[cfg(test)]
@@ -1969,7 +1972,7 @@ async fn source_file_body(
                 return Ok(None);
             }
             let chunk = remaining.min(64 * 1024) as usize;
-            let (size, read_activity) = match &reader.guard.source_request {
+            let (size, read_activity) = match &reader.transfer {
                 Some(session) => {
                     let (count, activity) = tokio::select! {biased;
                         ()=reader.guard.cancelled()=>return Err(std::io::Error::other("Source body retired")),
