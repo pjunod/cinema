@@ -5,16 +5,20 @@ Only the complete union of authenticated retained and newly passed cases succeed
 The result bundle preserves failed assertions and native screenshots.
 """
 import argparse
+import contextlib
 import datetime
 import hashlib
 import json
 import os
 import plistlib
+import pwd
 import re
 import shutil
 from pathlib import Path
 import subprocess
 import sys
+import threading
+import time
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -150,6 +154,163 @@ def screenshot_name(name):
     return f"{path.stem}-{digest}{path.suffix}"
 
 
+APP = "tv.plurx.app"
+# The test framework asks the app's main thread for work all the time. In ten
+# full runs a healthy app answered within about 4 s; frozen ones took 9 to 76 s.
+FREEZE_SECONDS = (6, 20)
+MAX_SAMPLES = 6
+MAX_REPORTS = 4
+MAX_EVIDENCE = 4 * 1024 * 1024
+
+
+class MainThreadWatch:
+    """Since when the app's log shows a request its main thread has not answered."""
+
+    ASKED = b"XCTPerformOnMainRunLoop[not MT]: about to"
+    ANSWERED = b"XCTPerformOnMainRunLoop[MT]: inside"
+
+    def __init__(self):
+        self.pid, self.since, self.rest = None, None, b""
+
+    def feed(self, data, now):
+        whole, newline, rest = (self.rest + data).rpartition(b"\n")
+        self.rest = rest[-4096:]
+        asked, answered = whole.rfind(self.ASKED), whole.rfind(self.ANSWERED)
+        if answered >= 0:
+            self.since = None
+        if asked <= answered:
+            return
+        found = re.search(rb"plurx\[(\d+):", whole[whole.rfind(b"\n", 0, asked) + 1:asked])
+        pid = int(found[1]) if found else None
+        if pid and (self.since is None or pid != self.pid):
+            self.pid, self.since = pid, now
+
+
+class FreezeWatcher(threading.Thread):
+    """Save a `sample` of the app while its main thread is stuck.
+
+    Xcode appends the app's log to the result bundle as it arrives, and this
+    only reads that file, so a healthy app is never touched. It is a daemon
+    thread: it cannot outlive the script, however the script ends. Nothing it
+    does or fails to do reaches the test result.
+    """
+
+    LOG = f"Staging/*/Diagnostics/*/*/StandardOutputAndStandardError-{APP}.txt"
+
+    def __init__(self, bundle, device, folder):
+        super().__init__(name="freeze-watcher", daemon=True)
+        self.bundle, self.device, self.folder = bundle, device, folder
+        self.notes, self.taken = [], 0
+        self.watch, self.path, self.log, self.looked = MainThreadWatch(), None, None, None
+        self.done, self.sampled = threading.Event(), (None, 0)
+
+    def run(self):
+        try:
+            while not self.done.wait(1) and self.taken < MAX_SAMPLES:
+                self.step(time.monotonic())
+        except Exception as error:  # Evidence is optional; the run is not.
+            self.notes.append(f"freeze watcher stopped: {error!r}")
+        finally:
+            if self.log:
+                self.log.close()
+
+    def step(self, now):
+        # A relaunched test runner may start another log.
+        if self.looked is None or now - self.looked >= 15:
+            self.looked = now
+            newest = max(self.bundle.glob(self.LOG), key=lambda path: path.stat().st_mtime, default=None)
+            if newest and newest != self.path:
+                if self.log:
+                    self.log.close()
+                self.path, self.log, self.watch = newest, newest.open("rb"), MainThreadWatch()
+        while self.log and not self.done.is_set() and (data := self.log.read(8 * 1024 * 1024)):
+            self.watch.feed(data, now)
+        since = self.watch.since
+        if since is None:
+            return
+        freeze, count = self.sampled
+        if freeze != since:
+            count = 0
+        if count < len(FREEZE_SECONDS) and now - since >= FREEZE_SECONDS[count]:
+            self.sampled = (since, count + 1)
+            self.sample(self.watch.pid, now - since)
+
+    def sample(self, pid, seconds):
+        # Only the app on this run's own simulator, whoever has the number now.
+        command = subprocess.run(["/bin/ps", "-ww", "-o", "command=", "-p", str(pid)],
+                                 text=True, capture_output=True, timeout=10).stdout
+        if f"/Devices/{self.device}/" not in command or "/plurx.app/" not in command:
+            return
+        self.taken += 1
+        self.folder.mkdir(parents=True, exist_ok=True)
+        path = self.folder / f"app-freeze-{self.taken}-pid{pid}-after-{seconds:.0f}s.sample.txt"
+        child = subprocess.Popen(["/usr/bin/sample", str(pid), "2", "10", "-mayDie", "-file", str(path)],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.monotonic() + 60
+        try:
+            while child.poll() is None and time.monotonic() < deadline and not self.done.wait(0.1):
+                pass
+        finally:
+            if child.poll() is None:
+                child.kill()
+            child.wait()
+        if path.exists() and path.stat().st_size > MAX_EVIDENCE:
+            os.truncate(path, MAX_EVIDENCE)
+        self.notes.append(path.name if path.exists() else f"sample of pid {pid} failed: exit {child.returncode}")
+
+    def stop(self):
+        self.done.set()
+        if self.is_alive():
+            self.join(10)
+
+
+def crash_reports(device, started, folder, wait=0, source=None):
+    """Copy this run's crash reports of the app, and nothing else, from the account.
+
+    The report must name the app and this run's own simulator, which no other
+    run shares. `wait` covers the seconds the system needs to write one.
+    """
+    source = source or Path(pwd.getpwuid(os.getuid()).pw_dir) / "Library/Logs/DiagnosticReports"
+    deadline, copied = time.monotonic() + wait, []
+    while True:
+        for path in sorted(source.glob("plurx-[0-9]*.ips")):
+            if path.is_symlink() or not path.is_file():
+                continue
+            facts = path.stat()
+            if facts.st_mtime < started or facts.st_size > MAX_EVIDENCE:
+                continue
+            report = path.read_bytes()
+            try:
+                header = json.loads(report.split(b"\n", 1)[0])
+            except ValueError:
+                continue
+            if (not isinstance(header, dict) or header.get("bundleID") != APP
+                    or device.encode() not in report):
+                continue
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / path.name).write_bytes(report)
+            copied.append(path.name)
+            if len(copied) == MAX_REPORTS:
+                break
+        if copied or time.monotonic() >= deadline:
+            return copied
+        time.sleep(1)
+
+
+def app_evidence(watcher, device, started, folder, summary):
+    """What was saved about a frozen or crashed app. Never raises."""
+    notes = []
+    try:
+        watcher.stop()
+        notes += watcher.notes
+        died = any(word in str(failure.get("failureText")) for failure in summary.get("testFailures") or []
+                   for word in ("crashed", "Lost connection to the application"))
+        notes += crash_reports(device, started, folder, wait=20 if died else 0)
+    except Exception as error:
+        notes.append(f"evidence incomplete: {error!r}")
+    return notes
+
+
 def source_snapshot():
     sha = run("git", "rev-parse", "HEAD", capture_output=True).stdout.strip()
     dirty = bool(run("git", "status", "--porcelain", capture_output=True).stdout.strip())
@@ -208,7 +369,8 @@ def main():
         (output / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
         print(output / "receipt.json")
         return 0 if receipt["status"] == "passed" else 1
-    device = None
+    device = watcher = None
+    started, evidence = time.time(), output / "screenshots" / "app-evidence"
     try:
         runtime = options.runtime or current_runtime("tvOS")
         receipt["xcode"] = run("xcodebuild", "-version", capture_output=True).stdout.strip()
@@ -231,6 +393,9 @@ def main():
         command += [f"-only-testing:plurx-tvOSUITests/{test}"
                     for test in selected]
         receipt["command"] = command
+        watcher = FreezeWatcher(Path(receipt["result_bundle"]), device, evidence)
+        with contextlib.suppress(RuntimeError):  # No thread, no evidence; the run goes on.
+            watcher.start()
         with (output / "xcodebuild.log").open("w") as log:
             run(*command, stdout=log, stderr=subprocess.STDOUT)
         # xcodebuild can succeed while a test selection is empty. Require the
@@ -248,6 +413,8 @@ def main():
     except (subprocess.CalledProcessError, RuntimeError) as error:
         receipt["error"] = str(error)
     finally:
+        if watcher:
+            watcher.stop()
         timeouts = {}
         try:
             end_sha, end_dirty, end_hash = source_snapshot()
@@ -316,6 +483,10 @@ def main():
         receipt["suite_passes"] = {**retained, **{test: {"source_sha": sha, "own": True}
                                                   for test in sorted(own_passes)}}
         receipt["native_suite_complete"] = set(receipt["suite_passes"]) == set(REQUIRED)
+        if watcher and (notes := app_evidence(watcher, device, started, evidence, summary)):
+            receipt["app_evidence"] = notes
+            print("App freeze or crash evidence (artifact tv-diagnostics, screenshots/app-evidence): "
+                  + "; ".join(notes))
         receipt["finished_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
         (output / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
     if plan_path and not receipt["native_suite_complete"]:

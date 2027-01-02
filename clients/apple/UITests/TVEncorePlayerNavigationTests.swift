@@ -185,6 +185,11 @@ final class TVEncorePlayerNavigationTests: TVNavigationTestCase {
             assertFocus(opener, in: app, context: "Shared \(name) Back restores its control", timeout: 10)
         }
 
+        // The clock moves before the picture does. A skip that never lands
+        // leaves this message up until the player gives up, 30 s later.
+        let waiting = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS 'Waiting for Fixture Source'"))
+        waitUntil("The skip made while paused lands", app: app, timeout: 10) { waiting.count == 0 }
+
         // About is under these controls too, with the other server's words.
         let about = app.buttons["player-about"], words = app.descendants(matching: .any)["player-about-text"]
         XCTAssertFalse(words.exists, "Nothing about the title shows until it is asked for")
