@@ -115,6 +115,63 @@ internal fun subtitleReplayTracks(
     )
 }
 
+/** The title's own tracks the shared-library player offers: the ones another server can render as text. */
+internal fun sharedOfferedSubtitles(tracks: List<SubTrack>): List<SubTrack> =
+    tracks.filter { it.native == true && it.index in 0..1024 }
+
+/**
+ * Whether the shared-library player already shows captions: ones [made] from the
+ * soundtrack, or a chosen track that is not forced. A choice the plan no longer
+ * lists counts as on, so a replay never covers something it cannot name.
+ */
+internal fun sharedReplayCaptionsOn(tracks: List<SubTrack>, chosen: Int?, made: Boolean): Boolean =
+    made || chosen != null && tracks.firstOrNull { it.index == chosen.toLong() }?.let(::isForcedSubtitle) != true
+
+/** The offered track a shared-library replay turns on. All are native text, so none costs more to leave. */
+internal fun sharedReplayCandidate(tracks: List<SubTrack>, preferred: String?, audio: String?): SubTrack? {
+    val offered = sharedOfferedSubtitles(tracks)
+    val pick = pickReplayTrack(
+        subtitleReplayTracks(offered, deliveredRange = null) { SubtitleDelivery.NativeSession },
+        preferred = DeviceCaptionLanguage.normalized(preferred),
+        audio = DeviceCaptionLanguage.normalized(audio),
+    )
+    return offered.firstOrNull { it.index == pick }
+}
+
+/**
+ * The track a shared-library replay turned on, and what it has to put back;
+ * null for [replaced] is subtitles off. [asks] counts the times it has been
+ * asked back.
+ */
+internal data class SharedReplayLoan(val track: Int, val replaced: Int?, val asks: Int = 0)
+
+/**
+ * One look at a loan: how it stands now, the subtitle to [ask] the other
+ * server for, and whether the track was [refused] the replay.
+ */
+internal data class SharedLoanStep(val loan: SharedReplayLoan?, val ask: Boolean = false, val subtitle: Int? = null, val refused: Boolean = false)
+
+/**
+ * The other server answers when it answers, so a loan is followed by what is
+ * [selected] once nothing is [settling], never by what was asked.
+ *
+ * While the replay is [lending] the track, an ask that settled without it was
+ * refused. Once the replay is over the track is asked back at once, which
+ * also overtakes a loan still on its way. If it is still on the picture when
+ * that has settled, Off is asked once more: the replay's own track has to go
+ * even where the old one will not come back. After that the loan stands, so
+ * the track is never taken for the viewer's.
+ */
+internal fun sharedReplayLoanStep(loan: SharedReplayLoan?, lending: Boolean, settling: Boolean, selected: Int?): SharedLoanStep = when {
+    loan == null -> SharedLoanStep(null)
+    lending -> SharedLoanStep(loan, refused = !settling && selected != loan.track)
+    loan.asks == 0 -> SharedLoanStep(loan.copy(asks = 1), ask = true, subtitle = loan.replaced)
+    settling -> SharedLoanStep(loan)
+    selected != loan.track -> SharedLoanStep(null)
+    loan.asks == 1 -> SharedLoanStep(loan.copy(asks = 2), ask = true, subtitle = null)
+    else -> SharedLoanStep(loan)
+}
+
 /**
  * [pickReplayTrack], and then among the tracks of the language it picked, one
  * that [returns] to the forced track on now without a reopen, if there is any.

@@ -10844,7 +10844,7 @@ final class PlayerController: ObservableObject {
     /// Collapse the spellings used by settings, ffprobe, and AVFoundation's
     /// `extendedLanguageTag` into the same comparison key. Region subtags are
     /// dropped ("en-US" is English) before the alias lookup.
-    private static func languageCode(_ raw: String?) -> String? {
+    static func languageCode(_ raw: String?) -> String? {
         guard let raw else { return nil }
         let code = raw
             .lowercased()

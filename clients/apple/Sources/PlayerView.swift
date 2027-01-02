@@ -1133,7 +1133,7 @@ struct PlayerView: View {
 
                 #if os(tvOS)
                 SubtitleReplayOverlay(
-                    controller: controller,
+                    label: controller.subtitleReplay.pillLabel,
                     concealed: controller.isPlaybackBlocked || findingNext || upNext != nil,
                     topInset: controlsVisible && marqueeChrome ? marqueeHeaderBottom - playerFrame.safeTop : 0
                 )
@@ -5147,7 +5147,7 @@ struct SharedPlayerSessionView: View {
         guard retry == nil else { return }
         if controller.remoteStartAvailable { startOnRequest(); return }
         guard let reference = plan.subject.context.reference else { return }
-        let from = SharedPlaybackContinuation(after: controller.plan ?? plan, positionMs: positionMs)
+        let from = controller.keepingViewerSubtitles(SharedPlaybackContinuation(after: controller.plan ?? plan, positionMs: positionMs))
         retry = Task {
             await controller.stop()
             let fresh = try? await model.prepareSharedPlayback(reference: reference, fileId: from.fileId, continuing: from)

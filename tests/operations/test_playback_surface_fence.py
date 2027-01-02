@@ -326,7 +326,12 @@ class PlaybackSurfaceFenceTest(unittest.TestCase):
         # `notice` is a refused control or change, never a playback fault.
         # `preparing` only lets a viewer action interrupt a prepared change
         # that has not reached its switch; it draws no surface.
-        self.assertEqual(shared, ["busy", "failure", "notice", "plan", "playback", "playing", "preparing", "starting", "statusSummary"])
+        # `subtitleReplay` is the "What was that?" replay in progress (#3378),
+        # behind the pill and the marked span, and `subtitleReplaySeekMs` is
+        # where its rewind is going until the player has moved. Neither names a
+        # fault.
+        self.assertEqual(shared, ["busy", "failure", "notice", "plan", "playback", "playing", "preparing", "starting",
+                                  "statusSummary", "subtitleReplay", "subtitleReplaySeekMs"])
         self.assertEqual(published, [
             # Caption placement refreshes the Level 5 diagnostic in Playback Info.
             "captionPlacement",

@@ -155,6 +155,51 @@ fun OfflinePlayerScreen(downloadId: String, onExit: () -> Unit, vm: tv.plurx.app
         lastInteraction += 1
     }
 
+    // "What was that?" (docs/clients/SUBTITLE-REPLAY.md). A download carries only
+    // the captions chosen for it, on throughout with nothing to switch them, so a
+    // replay here is the rewind and the pill.
+    val replay = remember(downloadId) { SubtitleReplaySession() }
+    // The hint after a skip back; the ticket restarts its window on another one.
+    var skippedBack by remember { mutableStateOf(false) }
+    var skipBackTicket by remember { mutableIntStateOf(0) }
+    LaunchedEffect(skipBackTicket, controlsVisible) {
+        if (controlsVisible && skippedBack) delay(CHIP_MS)
+        skippedBack = false
+    }
+
+    fun observeReplay() {
+        if (replay.state == null) return
+        // At rest on the last frame there is nothing left of the replay to play.
+        val position = if (player.playbackState == Player.STATE_ENDED) Long.MAX_VALUE else player.currentPosition
+        replay.observe(position, record?.subtitleIndex != null)
+    }
+
+    fun seekTo(targetMs: Long) {
+        player.seekTo(targetMs)
+        observeReplay()
+    }
+
+    /** A skip by a fixed step, from the buttons and the remote's own keys. */
+    fun skipped(deltaMs: Long) {
+        if (television && deltaMs < 0) {
+            skippedBack = true
+            skipBackTicket += 1
+        }
+    }
+
+    /** "What was that?" False when there is nothing to replay, which leaves a held Select the tap it otherwise is. */
+    fun startSubtitleReplay(): Boolean {
+        if (failure != null || infoOpen) return false
+        val begun = replay.begin(player.currentPosition, record?.subtitleIndex != null, candidate = null, cues = null)
+        val start = begun.seekToMs ?: return false
+        pendingMs = null
+        seekTo(start)
+        if (!player.playWhenReady) player.play()
+        controlsVisible = false
+        focusAfterComposition = null
+        return true
+    }
+
     fun inputState(): PlayerInputState = when {
         failure != null -> PlayerInputState.Failed
         infoOpen -> PlayerInputState.Info
@@ -177,7 +222,7 @@ fun OfflinePlayerScreen(downloadId: String, onExit: () -> Unit, vm: tv.plurx.app
     fun applyOutcome(routed: PlayerInputOutcome, input: PlayerContractInput): Boolean {
         val outcome = if (dockedNow.value) dockedOutcome(routed, input) else routed
         fun commit() {
-            pendingMs?.let(player::seekTo)
+            pendingMs?.let(::seekTo)
             pendingMs = null
             poke()
         }
@@ -212,7 +257,8 @@ fun OfflinePlayerScreen(downloadId: String, onExit: () -> Unit, vm: tv.plurx.app
                 // `durationMs` is 0 until the player reports one, and a record
                 // may never carry it. Clamping to it then sent every skip to
                 // the start of the film.
-                player.seekTo(clampToKnownDuration(player.currentPosition + delta, durationMs))
+                seekTo(clampToKnownDuration(player.currentPosition + delta, durationMs))
+                skipped(delta)
                 poke()
                 true
             }
@@ -267,8 +313,8 @@ fun OfflinePlayerScreen(downloadId: String, onExit: () -> Unit, vm: tv.plurx.app
                 }
                 true
             }
-            // SUBTITLE-REPLAY: not built for this player yet (docs/clients/SUBTITLE-REPLAY.md §5)
-            PlayerInputOutcome.Replay -> false
+            // The held Select, or its button; a refused one stays the ordinary tap.
+            PlayerInputOutcome.Replay -> startSubtitleReplay()
             PlayerInputOutcome.FocusMarkerOrIgnore -> true
             PlayerInputOutcome.CancelThenFocusMarkerOrIgnore -> {
                 pendingMs = null
@@ -364,6 +410,7 @@ fun OfflinePlayerScreen(downloadId: String, onExit: () -> Unit, vm: tv.plurx.app
     LaunchedEffect(player, record?.id) {
         while (true) {
             if (pendingMs == null) positionMs = player.currentPosition.coerceAtLeast(0L)
+            observeReplay()
             durationMs = player.duration.takeIf { it > 0 } ?: durationMs
             delay(250)
         }
@@ -453,7 +500,7 @@ fun OfflinePlayerScreen(downloadId: String, onExit: () -> Unit, vm: tv.plurx.app
         if (controlsVisible && !infoOpen && failure == null && !nightCovers(coverWindow)) {
             Controls(
                 encoreBounds = encoreBounds,
-                about = PlayerAbout(aboutOpen, { aboutOpen = it }, onStartOver = { player.seekTo(0L); poke() }, onTouched = ::poke, onHeld = { aboutHeld = it }),
+                about = PlayerAbout(aboutOpen, { aboutOpen = it }, onStartOver = { seekTo(0L); poke() }, onTouched = ::poke, onHeld = { aboutHeld = it }),
                 stage = stage,
                 foldOptions = nightPlayerOptions(nightOptions(night.hinge, coverWindow, stage.docked && stage !is PlayerStage.Cover), night.propped) { vm?.setBedsideOnTent(it) },
                 window = stageNode?.let { DpSize(it.width, it.height) } ?: DpSize.Zero,
@@ -476,12 +523,12 @@ fun OfflinePlayerScreen(downloadId: String, onExit: () -> Unit, vm: tv.plurx.app
                     }
                 },
                 onPlayPause = { if (player.isPlaying) player.pause() else player.play(); poke() },
-                onSeekBack30 = { player.seekTo(clampToKnownDuration(player.currentPosition - 30_000, durationMs)); poke() },
-                onSeekBack = { player.seekTo((player.currentPosition - PlayerInputPolicy.SKIP_STEP_MS).coerceAtLeast(0)); poke() },
-                onSeekForward30 = { player.seekTo(clampToKnownDuration(player.currentPosition + 30_000, durationMs)); poke() },
-                onSeekForward = { player.seekTo(clampToKnownDuration(player.currentPosition + PlayerInputPolicy.SKIP_STEP_MS, durationMs)); poke() },
+                onSeekBack30 = { seekTo(clampToKnownDuration(player.currentPosition - 30_000, durationMs)); skipped(-30_000); poke() },
+                onSeekBack = { seekTo((player.currentPosition - PlayerInputPolicy.SKIP_STEP_MS).coerceAtLeast(0)); skipped(-PlayerInputPolicy.SKIP_STEP_MS); poke() },
+                onSeekForward30 = { seekTo(clampToKnownDuration(player.currentPosition + 30_000, durationMs)); poke() },
+                onSeekForward = { seekTo(clampToKnownDuration(player.currentPosition + PlayerInputPolicy.SKIP_STEP_MS, durationMs)); poke() },
                 onScrub = { pendingMs = it },
-                onScrubEnd = { pendingMs?.let(player::seekTo); pendingMs = null; poke() },
+                onScrubEnd = { pendingMs?.let(::seekTo); pendingMs = null; poke() },
                 onTracks = null,
                 // The sleep timer and the foldable's choices; a television has neither.
                 onSettings = if (television) null else ({ settingsOpen = true }),
@@ -491,8 +538,21 @@ fun OfflinePlayerScreen(downloadId: String, onExit: () -> Unit, vm: tv.plurx.app
                 },
                 onPip = null,
                 touchpad = touchpad,
+                replayHint = television && replayHintOnScreen(
+                    skippedBack, controlsVisible, null, markerOffered = false, enhancementOffered = false, replay.state != null, pendingMs != null,
+                ),
+                replaySpan = replay.state?.let { it.startMs..it.originMs },
+                onReplay = if (television) { { startSubtitleReplay() } } else null,
             )
         }
+        // Under the title while the controls are up, and in its place while they are not.
+        if (television && failure == null) ReplayPill(
+            replay.state,
+            Modifier.align(Alignment.TopStart).padding(
+                start = tv.plurx.app.ui.EncoreTvEdge,
+                top = tv.plurx.app.ui.EncoreTvBottom + if (controlsVisible) 100.dp else 0.dp,
+            ),
+        )
         DockDimLayer(
             dimmer,
             armed = dockDimArmed(
@@ -511,7 +571,7 @@ fun OfflinePlayerScreen(downloadId: String, onExit: () -> Unit, vm: tv.plurx.app
                 title = record?.title ?: "Downloaded video", series = record?.context, artwork = null, item = "video",
                 positionMs = positionMs, durationMs = durationMs, isPlaying = isPlaying,
                 onPlayPause = { if (player.isPlaying) player.pause() else player.play() },
-                onSeekBy = { player.seekTo(clampToKnownDuration(player.currentPosition + it, durationMs)) },
+                onSeekBy = { seekTo(clampToKnownDuration(player.currentPosition + it, durationMs)) },
             ),
             onRememberBedside = { vm?.setBedsideOnTent(it) },
         )

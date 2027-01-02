@@ -416,7 +416,7 @@ internal enum class RemoteTrackMenuKind(val wireName: String) {
 }
 
 internal enum class PlayerControlId {
-    /** "What was that?", the subtitle replay; a television's library player only. */
+    /** "What was that?", the subtitle replay; televisions only. */
     Replay,
     SkipBack30,
     SkipBack,
