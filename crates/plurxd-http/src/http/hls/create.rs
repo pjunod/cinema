@@ -10204,16 +10204,22 @@ async fn plan_source_playback(
             .remove(plurx_core::store::keys::DV_HDR_PROCESSING);
     }
     let mut planning = file.clone();
+    // Infer legacy Auto from the caller's fields. A policy-imposed
+    // transcode must not look like an explicit manual encode.
+    let requested_auto = body.wants_shared_auto();
     let mut force = body.overrides.as_ref().and_then(|o| o.force.clone());
     policy.narrow(caps, &mut force, &mut planning);
     body.caps = Some(caps.clone());
     if let Some(overrides) = body.overrides.as_mut() {
-        // An Original successor also carries explicit copy and quality
-        // flags. Normalize the planning copy before deriving the Auto
-        // link budget. Leave the authenticated recipe and manual picks alone.
-        if overrides.force.as_deref() == Some("original") && overrides.force != force {
-            body.quality_auto = Some(true);
-            body.copy = None;
+        if overrides.force != force {
+            let original = overrides.force.as_deref() == Some("original");
+            if original || requested_auto {
+                body.quality_auto = Some(true);
+            }
+            // A downgraded Original can no longer insist on a copy.
+            if original {
+                body.copy = None;
+            }
         }
         overrides.force = force.clone();
     }

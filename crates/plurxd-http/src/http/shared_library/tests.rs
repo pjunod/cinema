@@ -4173,11 +4173,52 @@ async fn check_link_under_policy(video: PolicyVideo, limits: Value) {
         age_ms: 100,
     });
     headers.insert("x-plurx-receiver-link", "v1".parse().unwrap());
-    // The Receiver sends no height for Auto and Original. A manual
-    // successor uses an explicit encode at the chosen height.
-    for force in [None, Some("auto"), Some("original"), Some("transcode")] {
+    // Decision carries only the quality force. Compare it to actual
+    // legacy and explicit Start bodies, including omitted JSON fields.
+    for (force, starts) in [
+        (
+            None,
+            vec![
+                json!({}),
+                json!({"overrides":null}),
+                json!({"overrides":{}}),
+                json!({"overrides":{"force":null}}),
+                json!({"quality_auto":true}),
+                json!({"quality_auto":true,"height":720,"copy":false}),
+            ],
+        ),
+        (
+            Some("auto"),
+            vec![
+                json!({"overrides":{"force":"auto"}}),
+                json!({"overrides":{"force":"auto"},"copy":true}),
+                json!({"overrides":{"force":"auto"},"copy":false}),
+                json!({"overrides":{"force":"auto"},"quality_auto":true}),
+            ],
+        ),
+        (
+            Some("original"),
+            vec![
+                json!({"overrides":{"force":"original"},"copy":true}),
+                json!({"overrides":{"force":"original"},"copy":true,"quality_auto":false}),
+            ],
+        ),
+        (
+            Some("transcode"),
+            vec![
+                json!({"overrides":{"force":"transcode"}}),
+                json!({"overrides":{"force":"transcode"},"height":720,"copy":false}),
+                json!({"overrides":{"force":"transcode"},"height":720,"copy":false,"quality_auto":false}),
+                // Old clients can express a manual pick with just a height.
+                json!({"height":720}),
+                json!({"height":720,"overrides":{}}),
+                json!({"height":720,"overrides":{"force":"auto"}}),
+                json!({"height":720,"quality_auto":false}),
+                json!({"quality_auto":false,"overrides":{"force":"auto"}}),
+            ],
+        ),
+    ] {
         let manual = force == Some("transcode");
-        let original = force == Some("original");
         let input = SourceDecisionRequest {
             reference: target.clone(),
             caps: serde_json::from_value(caps.clone()).unwrap(),
@@ -4201,29 +4242,42 @@ async fn check_link_under_policy(video: PolicyVideo, limits: Value) {
             preview["decision"]["fit"]["link_bound"], !manual,
             "force={force:?}"
         );
-        let mut session: CreateSession = serde_json::from_value(json!({
-            "playback_id":"bounded-original","request_id":uuid::Uuid::new_v4(),
-            "presentation":"vod","caps":caps,"quality_auto":!manual && !original,
-            "overrides":{"force":force}
-        }))
-        .unwrap();
-        session.copy = (original || manual).then_some(original);
-        session.height = manual.then_some(720);
-        session.shared_link = link;
-        let start = prepare_source_playback(&fixture.state, &headers, target.clone(), session)
-            .await
-            .unwrap();
-        let (height, peak) = if manual { (720, 6000) } else { (480, 3000) };
-        assert_eq!(start.resolved_height(), height, "force={force:?}");
-        assert!(matches!(
-            start.request().kind,
-            crate::transcode::SessionKind::Transcode { .. }
-        ));
-        let rung = start.decision().shared_rung.expect("required encode");
-        assert_eq!(rung.peak_kbps, peak, "force={force:?}");
-        assert_eq!(top["height"], start.resolved_height(), "force={force:?}");
-        assert_eq!(top["peak_kbps"], rung.peak_kbps, "force={force:?}");
-        assert_eq!(start.start_ladder(1080)[0], rung);
+        for fields in starts {
+            let mut wire = json!({
+                "playback_id":"bounded-original","request_id":uuid::Uuid::new_v4(),
+                "presentation":"vod","caps":caps
+            });
+            wire.as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            let mut session: CreateSession = serde_json::from_value(wire).unwrap();
+            session.shared_link = link;
+            let start = prepare_source_playback(&fixture.state, &headers, target.clone(), session)
+                .await
+                .unwrap();
+            let (height, peak) = if manual { (720, 6000) } else { (480, 3000) };
+            assert_eq!(
+                start.resolved_height(),
+                height,
+                "force={force:?}, Start={fields}"
+            );
+            assert!(matches!(
+                start.request().kind,
+                crate::transcode::SessionKind::Transcode { .. }
+            ));
+            let rung = start.decision().shared_rung.expect("required encode");
+            assert_eq!(rung.peak_kbps, peak, "force={force:?}, Start={fields}");
+            assert_eq!(
+                top["height"],
+                start.resolved_height(),
+                "force={force:?}, Start={fields}"
+            );
+            assert_eq!(
+                top["peak_kbps"], rung.peak_kbps,
+                "force={force:?}, Start={fields}"
+            );
+            assert_eq!(start.start_ladder(1080)[0], rung);
+        }
     }
 }
 
