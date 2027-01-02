@@ -68,6 +68,17 @@ async fn intent_hash(
     name: &str,
     hash: String,
 ) -> SourceSessionIntent {
+    intent_for_viewer(store, grant, credential, key, name, hash, &"c".repeat(64)).await
+}
+async fn intent_for_viewer(
+    store: &HiqliteAuthStore,
+    grant: Uuid,
+    credential: &CredentialKey,
+    key: &CatalogueRevisionKey,
+    name: &str,
+    hash: String,
+    viewer: &str,
+) -> SourceSessionIntent {
     let witness = match store
         .source_item_file_witness(
             &hash,
@@ -88,7 +99,7 @@ async fn intent_hash(
     match store
         .prepare_source_session_intent(
             SourceSessionRequest {
-                principal: PlaybackPrincipal::sharing(grant, &"c".repeat(64))
+                principal: PlaybackPrincipal::sharing(grant, viewer)
                     .expect("Source candidate fixture operation"),
                 request_id: name.into(),
                 request_fingerprint: "d".repeat(64),
@@ -405,7 +416,17 @@ async fn sharing_source_reservations_three_voters_atomic_claim_caps_replay_and_r
             .expect("second distinct request"),
         SourceClaimOutcome::Acquired(_)
     ));
-    let third = intent(&store, grant, &credential, &key, "third").await;
+    // Two distinct viewers on the first grant and each additional grant.
+    let third = intent_for_viewer(
+        &store,
+        grant,
+        &credential,
+        &key,
+        "third",
+        "b".repeat(64),
+        &"a".repeat(64),
+    )
+    .await;
     assert!(matches!(
         store
             .claim_source_media_session(
@@ -618,13 +639,14 @@ async fn sharing_source_reservations_three_voters_atomic_claim_caps_replay_and_r
                 hash.clone(),
             )
             .await;
-            let y = intent_hash(
+            let y = intent_for_viewer(
                 &store,
                 other,
                 &credential,
                 &key,
                 &format!("g-{index}-b"),
                 hash,
+                &"a".repeat(64),
             )
             .await;
             let proof = observation(&client, &credential, local_raft_id).await;

@@ -66,7 +66,7 @@ waits for its children to retire. The same run is `POST`/`GET
 | `head` | What the copy head's sample entry declares (codec, profile, size, bit depth, transfer, Dolby Vision record), once it was read |
 | `census`, `census_wall_ms` | `stored`, `measured` (for this run only), `inconclusive`, `unavailable` or `not_needed`, and what measuring cost |
 | `parameter_sets` | Only for a title whose sampled keyframes redefine a parameter set. One entry per VPS, SPS and PPS id: `definitions` (how many distinct ones), `sample_entry` (which one the `hvcC` holds), `samples` (`[seconds, definition]` for each of the seven census keyframes) and `changes_at_s` (the samples whose definition differs from the sample before). It is a sample, not the whole film: a change lies in the gap before the sample that shows it |
-| `first_window_needed_ms` | The media this client's transport needs before Start answers (48,000 native HLS, 16,000 hls.js) |
+| `first_window_needed_ms` | The measured first-window target in media ms, capped at 48,000 for native HLS and 16,000 for hls.js. Before a first segment exists only the transport cap is known. |
 | `case_wall_ms`, `eligible_wall_ms` | Total case time and time from planning to eligibility, before producer cleanup |
 | `first_window_origin_ms`, `first_window_media_ms` | Film time of the range origin and how much media it produced by eligibility |
 | `first_window_wall_ms`, `first_window_rate` | How long the copy took to produce it, and media seconds per wall second |

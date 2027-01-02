@@ -36,6 +36,7 @@ pub(crate) struct StartWindowRehearsal<'a> {
     pub(crate) start_seconds: f64,
     /// The transport's forward window (`RollingStartupPolicy::bootstrap_ms`).
     pub(crate) forward_ms: u64,
+    pub(crate) link_kbps: Option<u32>,
     pub(crate) runtime_cache: &'a Path,
     pub(crate) stop: &'a CancellationToken,
     /// The start's own deadline. A window not produced by then is the
@@ -46,6 +47,7 @@ pub(crate) struct StartWindowRehearsal<'a> {
 /// What the primary generation produced before the start would have answered.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct StartWindow {
+    pub(crate) needed_ms: u64,
     pub(crate) media_origin_ms: i64,
     /// Media produced from the origin when the window was reached.
     pub(crate) produced_ms: u64,
@@ -73,7 +75,8 @@ pub(crate) async fn rehearse_start_window(
         hdr10plus,
         memory,
         start_seconds,
-        forward_ms,
+        mut forward_ms,
+        link_kbps,
         runtime_cache,
         stop,
         deadline,
@@ -120,6 +123,10 @@ pub(crate) async fn rehearse_start_window(
         Arc::new(ProducerSlot::new()),
     )
     .await?;
+    let supply = super::production::CopySupply::new(
+        file.bitrate.unwrap_or_default().max(0) as u64,
+        link_kbps,
+    );
     let mut origin = None;
     let mut produced_ms = 0.0_f64;
     let mut segments = 0_usize;
@@ -159,6 +166,12 @@ pub(crate) async fn rehearse_start_window(
                     // The kernel verified this segment against its canonical
                     // rows before emitting it; only its span is kept.
                     CopyMuxEvent::Segment(output) => {
+                        if segments == 0 {
+                            forward_ms = forward_ms.min(supply.first_window_ms(
+                                output.segment.media.bytes.len() as u64,
+                                output.segment.seconds,
+                            ));
+                        }
                         produced_ms += output.segment.seconds * 1000.0;
                         segments += 1;
                     }
@@ -258,6 +271,7 @@ pub(crate) async fn rehearse_start_window(
         Eligibility::Eligible => {
             let eligible_at = reached.unwrap_or_else(Instant::now);
             Ok(StartWindow {
+                needed_ms: forward_ms,
                 media_origin_ms: range.expect("an eligible range has an origin").origin_ms,
                 produced_ms: produced_ms.round().max(0.0) as u64,
                 segments,

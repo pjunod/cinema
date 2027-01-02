@@ -192,6 +192,7 @@ impl PreparedSourceDirect {
 /// preparation. Only the HTTP preparation constructs it; nothing on the wire
 /// can. Every open re-proves the same object without following links.
 pub(crate) struct SourceDirectFile {
+    transfer: std::sync::OnceLock<Option<Arc<crate::source_custody::SharedDirectSession>>>,
     file: plurx_core::domain::MediaFile,
     #[cfg(not(target_os = "linux"))]
     object_version: Option<String>,
@@ -229,6 +230,7 @@ impl SourceDirectFile {
             recipe_json,
             #[cfg(target_os = "linux")]
             admitted: std::sync::OnceLock::new(),
+            transfer: Default::default(),
         }
     }
     #[cfg(target_os = "linux")]
@@ -469,23 +471,6 @@ impl SourceViewerActor {
             .clone()
             .ok_or(SourceWorkerError::Unavailable)??;
         let mut guard = self.reserve_direct_body(&start)?;
-        guard.source_request = self.0.manager.upgrade().and_then(|manager| {
-            let request = manager.foreground_source_request(
-                &direct.file,
-                &self.0.assignment.binding().incarnation_id().to_string(),
-                self.0.assignment.binding().incarnation_id(),
-                plurx_core::store::background_jobs_resources::ForegroundSourcePolicy::Transfer,
-            )?;
-            #[cfg(not(target_os = "linux"))]
-            let request = match direct.object_version.as_deref() {
-                Some(version) => request.object_version(version),
-                None => request,
-            };
-            // The Linux transfer binds the exact S1 version from the admitted
-            // owner when the body range is known.
-            Some(request)
-        });
-
         let initial = self.0.gate.current_owned(&self.0.assignment).await?;
         initial
             .validate_observation_freshness(crate::fragment_index_cluster::unix_ms())
@@ -549,6 +534,33 @@ impl SourceViewerActor {
             .lock()
             .expect("Source worker state")
             .direct_activity = Some(Instant::now());
+        #[cfg(target_os = "linux")]
+        let version = admitted
+            .object_version()
+            .map_err(|_| SourceWorkerError::Unavailable)?;
+        guard.source_request = direct
+            .transfer
+            .get_or_init(|| {
+                let manager = self.0.manager.upgrade()?;
+                let request = manager.foreground_source_request(
+                    &direct.file,
+                    &self.0.assignment.binding().incarnation_id().to_string(),
+                    self.0.assignment.binding().incarnation_id(),
+                    plurx_core::store::background_jobs_resources::ForegroundSourcePolicy::Transfer,
+                )?;
+                #[cfg(not(target_os = "linux"))]
+                let request = match direct.object_version.as_deref() {
+                    Some(version) => request.object_version(version),
+                    None => request,
+                };
+                #[cfg(target_os = "linux")]
+                let request = request.object_version(&version);
+                Some(Arc::new(crate::source_custody::SharedDirectSession::new(
+                    request,
+                )))
+            })
+            .clone();
+
         guard.direct_bytes = true;
         Ok(SourceDirectOpened {
             payload: {
@@ -796,6 +808,12 @@ impl TranscodeManager {
             .checked_add(arc_layout::<SourceProducerAuthority>()?)?
             .checked_add(arc_layout::<resource::SourceResourceHookOwner>()?)?
             .checked_add(arc_layout::<SourceResponseGuard>()?)?
+            // The shared transfer keeps one request (including its file)
+            // and a custody handle for the lifetime of this direct owner.
+            .checked_add(arc_layout::<crate::source_custody::SharedDirectSession>()?)?
+            .checked_add(arc_layout::<crate::source_custody::SharedDirectLease>()?)?
+            .checked_add(arc_layout::<crate::source_custody::SourceCustody>()?)?
+            .checked_add(prepared.file.requested_heap_bytes()?)?
             .checked_add(assignment_heap)?
             .checked_add(direct_heap)?
             .checked_add(start_strings)?
@@ -1443,6 +1461,14 @@ impl TranscodeManager {
                 SourcePreparationSettlements::default(),
             )
             .await;
+            // A settled replay receipt must not retain the file's foreground
+            // lease. Outstanding physical reads still hold their own Arc.
+            owner
+                .state
+                .lock()
+                .expect("Source worker state")
+                .direct
+                .take();
         }
     }
 }

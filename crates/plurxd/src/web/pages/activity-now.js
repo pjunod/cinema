@@ -10,7 +10,7 @@ function activityGroupLabel(id){return (ACTIVITY_GROUPS.find(g=>g[0]===id)||[id,
 
 function activityStripHtml(d){
   const w=activityWatchers(d),rec=ACTIVITY_DVR.rows||[],o=ACTIVITY_DATA.overview;
-  const titles=w.filter(x=>!x.live).length,live=w.filter(x=>x.live).length;
+  const titles=new Set(w.filter(x=>!x.live).map(x=>x.de.shared?`shared:${x.de.shared.viewer}:${x.de.shared.item_id||x.de.shared.title}`:x.key)).size,live=w.filter(x=>x.live).length;
   const reconnecting=rec.filter(r=>dvrRowPresentation(r).tone==="warning").length;
   const {pending:attn,seen}=activityAttentionState(d);
   const newest=attn.reduce((n,a)=>Math.max(n,a.at||0),0);
@@ -19,7 +19,7 @@ function activityStripHtml(d){
   const cell=(k,v,s)=>`<div><div class="act-k">${esc(k)}</div><div class="v">${v}</div><div class="s">${esc(s)}</div></div>`;
   const nextRec=DVR_SHARED.overview&&DVR_SHARED.overview.next,recUnknown=activityDvrUnknown();
   return `<div class="act-strip" data-key="strip">
-    ${cell("Watching",String(w.length),w.length?[titles?actPlural(titles,"title"):"",live?actPlural(live,"live channel"):"",activitySharesLabel(w)].filter(Boolean).join(" · "):"nobody right now")}
+    ${cell("Watching",String(activityViewerCount(w)),w.length?[titles?actPlural(titles,"title"):"",live?actPlural(live,"live channel"):"",activitySharesLabel(w)].filter(Boolean).join(" · "):"nobody right now")}
     ${cell("Recording",recUnknown&&!rec.length?"—":String(rec.length),recUnknown?"status unavailable":rec.length?(reconnecting?`${reconnecting} reconnecting`:"all writing"):(nextRec?`next at ${liveTvClock(nextRec.capture_start||nextRec.airing_start)}`:"nothing now"))}
     ${cell("Background work",running==null?"—":running?`${running} <span class="s">running</span>`:(queued?"0 <span class=\"s\">running</span>":"Idle"),running==null?(ACTIVITY_DATA.overviewError?"unknown: "+ACTIVITY_DATA.overviewError:activityAdmin()?"reading the queue…":"—"):`${actNum(queued)} queued${blocked?` · ${blocked} blocked`:""}`)}
     ${cell("Needs attention",attn.length?`<span class="act-dot warn"></span>${attn.length}`:seen?'<button class="act-restore" type="button" onclick="activityAcknowledge(null)">Restore acknowledged</button>':`<span class="act-dot good"></span>Nothing`,attn.length?(newest?`newest ${actAgo(newest)}`:"see below"):seen?`${seen} acknowledged`:"all clear")}
@@ -83,9 +83,15 @@ function activityWatchers(d,everyNode=false){
   return out.filter(x=>everyNode||activityInScope(x.live?x.live.owner_node_id:(x.de.worker_node_id||x.de.node_id)));
 }
 // How many of these viewers are on another server, reached through a share.
+function activitySharedViewers(watchers){
+  return new Set(watchers.filter(x=>x.de&&x.de.shared).map(x=>JSON.stringify([x.de.shared.recipient_name,x.de.shared.viewer,x.de.file_id||x.de.shared.item_id||x.de.shared.title]))).size;
+}
+function activityViewerCount(watchers){
+  return watchers.filter(x=>!x.de?.shared).length+activitySharedViewers(watchers);
+}
 function activitySharesLabel(watchers){
-  const n=watchers.filter(x=>x.de&&x.de.shared).length;
-  return n?`${n} on shares`:"";
+  const n=activitySharedViewers(watchers);
+  return n?`${n}/8 shared slots`:"";
 }
 function activityWatchRow(x,d){
   const admin=activityAdmin(),names=activityNames();
@@ -504,7 +510,7 @@ function activityNowHtml(){
   const attnLane=activityAttentionLane(activityAttentionState(d));
   const watchers=activityWatchers(d);
   const nodes=new Set(watchers.map(x=>x.live?x.live.owner_node_id:(activityRoute(x.de)?.worker||x.de.node_id)).filter(Boolean));
-  const watching=actLane("lane:watch","Watching",watchers.length?`${[actPlural(watchers.length,"viewer"),activitySharesLabel(watchers)].filter(Boolean).join(" · ")}${activityClustered(d)&&nodes.size?` on ${actPlural(nodes.size,"node")}`:""}`:"nobody",watchers.length?watchers.map(x=>activityWatchRow(x,d)).join(""):'<div class="act-idle">Nothing is playing.</div>');
+  const watching=actLane("lane:watch","Watching",watchers.length?`${[actPlural(activityViewerCount(watchers),"viewer"),activitySharesLabel(watchers)].filter(Boolean).join(" · ")}${activityClustered(d)&&nodes.size?` on ${actPlural(nodes.size,"node")}`:""}`:"nobody",watchers.length?watchers.map(x=>activityWatchRow(x,d)).join(""):'<div class="act-idle">Nothing is playing.</div>');
   const rec=(ACTIVITY_DVR.rows||[]).filter(r=>activityInScope(r.observation&&r.observation.owner_node_id));
   const next=DVR_SHARED.overview&&DVR_SHARED.overview.next;
   const unknown=activityDvrUnknown();

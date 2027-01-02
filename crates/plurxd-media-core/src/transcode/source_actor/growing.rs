@@ -299,6 +299,7 @@ impl SourceViewerActor {
             let (id, init) = layout.ids(role);
             (resource.rendition()? == (role.as_str(), id)).then_some(init)
         };
+        let mut served_end = None;
         let payload = match kind {
             SharingHlsResourceKind::ChildPlaylist { role } => {
                 verifies(role).ok_or(unsupported)?;
@@ -383,6 +384,17 @@ impl SourceViewerActor {
                         && files.canonical_init().is_some())
                         || segment.is_some()
                     {
+                        if let Some(segment) = segment {
+                            let seconds: f64 = files
+                                .segments()
+                                .iter()
+                                .take_while(|row| row.index <= segment.index)
+                                .map(|row| row.seconds)
+                                .sum();
+                            served_end = files.media_origin_ms().map(|origin| {
+                                origin.saturating_add((seconds * 1000.0).round() as i64)
+                            });
+                        }
                         let etag = segment
                             .map(|segment| segment.sha256.clone())
                             .unwrap_or_else(|| format!("{}-init", backing.session_id));
@@ -649,6 +661,9 @@ impl SourceViewerActor {
                     role: SharingHlsRole::Video
                 }
         ) {
+            if let Some(end) = served_end {
+                backing.production.served(end).await.map_err(|_| pending)?;
+            }
             backing.note_media_served().await;
         }
         drop(custody);
@@ -1085,6 +1100,8 @@ impl TranscodeManager {
             0,
             observer,
             (prepared.request().start_seconds * 1000.0).round().max(0.0) as i64,
+            file.bitrate.unwrap_or_default().max(0) as u64,
+            prepared.link_down_kbps,
             rolling_source_watermarks(1.0),
             seek_bootstrap,
         );

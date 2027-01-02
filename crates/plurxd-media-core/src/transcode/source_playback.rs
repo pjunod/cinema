@@ -108,6 +108,8 @@ pub struct PreparedSourcePlayback {
     /// The receiver affirmed Dolby Vision relay, and with it that its Start
     /// decoder relays the enhancement rows.
     pub relays_enhancement: bool,
+    /// Receiver's negotiated C4 Start estimate, absent for older peers.
+    pub link_down_kbps: Option<u32>,
 }
 #[allow(dead_code)]
 impl PreparedSourcePlayback {
@@ -143,6 +145,7 @@ impl PreparedSourcePlayback {
             processed_upgrade_ask,
             decision,
             relays_enhancement: false,
+            link_down_kbps: None,
         }
     }
 

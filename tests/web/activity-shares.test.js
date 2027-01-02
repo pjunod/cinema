@@ -70,9 +70,9 @@ test("an upgrade still being prepared keeps its own row", () => {
 
 test("the strip counts viewers on shares, and says nothing without any", () => {
   const with_shares = page({deliveries: [delivery(shared()), delivery(undefined, {user: "paul", title: "Own", stop_id: "direct-1"})]});
-  assert.match(with_shares.run("activityStripHtml(ACTIVITY_DATA.detail)"), /2 titles · 1 on shares/);
+  assert.match(with_shares.run("activityStripHtml(ACTIVITY_DATA.detail)"), /2 titles · 1\/8 shared slots/);
   const without = page({deliveries: [delivery(undefined, {user: "paul", title: "Own"})]});
-  assert.doesNotMatch(without.run("activityStripHtml(ACTIVITY_DATA.detail)"), /on shares/);
+  assert.doesNotMatch(without.run("activityStripHtml(ACTIVITY_DATA.detail)"), /shared slots/);
 });
 
 test("an opened shared row lists the share's facts", () => {
@@ -88,4 +88,15 @@ test("a household reader's shared row has no link to the title and no Stop", () 
   const html = rows(h) + h.run("activityStreamDetailHtml(ACTIVITY_DATA.detail.deliveries[0],null,'',{})");
   assert.match(html, /Shared playback/);
   assert.doesNotMatch(html, /#\/item\/|>Stop/);
+});
+
+test("shared occupancy counts unrelated files from the same account separately", () => {
+  const h = page({deliveries: [delivery(shared()), delivery(shared({title:"Another film"}), {file_id: 2, item_id: 8})]});
+  assert.match(h.run("activityStripHtml(ACTIVITY_DATA.detail)"), /2 titles · 2\/8 shared slots/);
+});
+
+test("shared occupancy counts a predecessor and successor once", () => {
+  const h = page({deliveries: [delivery(shared()), delivery(shared({stop_id: STOP + "2"})), delivery(shared({viewer:"7654"}))]});
+  assert.equal(h.run("activityViewerCount(activityWatchers(ACTIVITY_DATA.detail))"), 2);
+  assert.match(h.run("activityStripHtml(ACTIVITY_DATA.detail)"), /2 titles · 2\/8 shared slots/);
 });

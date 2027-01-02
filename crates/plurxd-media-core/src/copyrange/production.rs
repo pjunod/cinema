@@ -14,7 +14,71 @@ use std::{
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio_util::sync::CancellationToken;
 
+/// Bound the bytes we wait for by what both hops can move. Sample at
+/// the first committed fragment, before any intentional bank hold. Counting
+/// held time as production time would progressively shrink a healthy bank.
+#[derive(Clone, Copy)]
+pub(super) struct CopySupply {
+    title_bps: u64,
+    link_kbps: Option<u32>,
+    started: Instant,
+}
+
+impl CopySupply {
+    pub(super) fn new(title_bps: u64, link_kbps: Option<u32>) -> Self {
+        Self {
+            title_bps,
+            link_kbps,
+            started: Instant::now(),
+        }
+    }
+
+    pub(super) fn first_window_ms(self, bytes: u64, seconds: f64) -> u64 {
+        self.window_ms(bytes, seconds * 1000.0, self.started.elapsed(), 12_000)
+    }
+
+    fn window_ms(
+        self,
+        bytes: u64,
+        media_ms: f64,
+        elapsed: std::time::Duration,
+        budget_ms: u64,
+    ) -> u64 {
+        let title = if self.title_bps > 0 {
+            self.title_bps as f64 / 8000.0
+        } else {
+            bytes as f64 / media_ms.max(1.0)
+        }
+        .max(1.0); // bytes per millisecond
+        let production = bytes as f64 / (elapsed.as_secs_f64() * 1000.0).max(1.0);
+        let link = self
+            .link_kbps
+            .filter(|v| *v > 0)
+            .map_or(production, |v| f64::from(v) / 8.0);
+        // Leave headroom inside the 35 s Source preparation deadline for
+        // census, admission and rounding up to a complete fragment. A fast
+        // remux must not bank an unbounded number of bytes on a fast LAN.
+        let byte_budget = production.min(link).min(8_000.0) * budget_ms as f64;
+        (byte_budget / title).floor().max(1.0) as u64
+    }
+}
+
+#[derive(Default)]
+struct DeliveryAnchor(i64);
+
+impl DeliveryAnchor {
+    fn served(&mut self, end_ms: i64) {
+        self.0 = self.0.max(end_ms);
+    }
+
+    fn hold(&self, end: f64, estimated: i64, held: bool, low: u64, high: u64) -> (u64, bool) {
+        let lead = (end - estimated.max(self.0) as f64).floor().max(0.0) as u64;
+        (lead, if held { lead > low } else { lead >= high })
+    }
+}
+
 struct ReadBank {
+    delivery: DeliveryAnchor,
     observer: crate::source_custody::SourceObserver,
     anchor_ms: i64,
     snapshot: Option<crate::playback_control::PlaybackDemandSnapshot>,
@@ -361,6 +425,10 @@ pub(crate) struct CopyRangeProduction {
     stall: ProductionStall,
     seek_bootstrap: crate::source_input::SourceSeekBootstrap,
     wanted_ms: i64,
+    supply: CopySupply,
+    // Start and production use the same sample. The bank can never
+    // stop a producer short of the window Start is waiting for.
+    window_ms: std::sync::OnceLock<u64>,
     /// The playback output's decode clock at the playlist's start (its first
     /// fragment's earliest decode time, as ticks and timescale), set with the
     /// origin. A player places captions against this clock.
@@ -394,6 +462,8 @@ impl CopyRangeProduction {
         canonical_title_start: u64,
         observer: crate::source_custody::SourceObserver,
         initial_anchor_ms: i64,
+        title_bps: u64,
+        link_kbps: Option<u32>,
         watermarks: (u64, u64),
         seek_bootstrap: crate::source_input::SourceSeekBootstrap,
     ) -> Arc<Self> {
@@ -412,10 +482,13 @@ impl CopyRangeProduction {
             outcome: Mutex::new(None),
             seek_bootstrap,
             wanted_ms: initial_anchor_ms,
+            supply: CopySupply::new(title_bps, link_kbps),
+            window_ms: Default::default(),
             output_zero: std::sync::OnceLock::new(),
             bank: AsyncMutex::new(ReadBank {
                 observer,
                 anchor_ms: initial_anchor_ms,
+                delivery: DeliveryAnchor::default(),
                 snapshot: None,
                 observed_at: Instant::now(),
                 low_ms: watermarks.0,
@@ -430,6 +503,13 @@ impl CopyRangeProduction {
         });
         production
     }
+    /// A served immutable fragment is demand even without control.
+    /// Never project each fetch into the replicated store.
+    pub(crate) async fn served(&self, end_ms: i64) -> Result<(), String> {
+        self.bank.lock().await.delivery.served(end_ms);
+        self.refresh_read_bank_inner(false).await
+    }
+
     pub(crate) async fn observe_demand(
         &self,
         demand: crate::playback_control::PlaybackDemandSnapshot,
@@ -476,24 +556,20 @@ impl CopyRangeProduction {
                 && demand.render_state == crate::playback_control::RenderState::Rendering
         });
         let files = self.files.lock().await;
-        let lead = ProducedRange::of(&files).map(|range| {
-            ((range.end_ms() - position as f64)
-                .floor()
-                .max(0.0)
-                .min(u64::MAX as f64)) as u64
+        let window = self.window_ms.get().copied().unwrap_or(bank.low_ms);
+        let low = bank.low_ms.min(window.saturating_mul(2));
+        let high = bank.high_ms.min(window.saturating_mul(4)).max(low + 1);
+        let (lead, hold) = ProducedRange::of(&files).map_or((None, false), |range| {
+            let (lead, hold) = bank
+                .delivery
+                .hold(range.end_ms(), position, bank.held, low, high);
+            (Some(lead), hold)
         });
         let complete = files.complete();
         drop(files);
         if complete {
             return Ok(());
         }
-        let hold = lead.is_some_and(|lead| {
-            if bank.held {
-                lead > bank.low_ms
-            } else {
-                lead >= bank.high_ms
-            }
-        });
         if bank.held && !hold {
             bank.observer.refill().await?;
             bank.held = false;
@@ -508,11 +584,7 @@ impl CopyRangeProduction {
         // The mirror shows the decided hold while the observer records it,
         // so a wait judged meanwhile sees production pausing, not stuck.
         self.stall.holding().set(hold);
-        if let Err(error) = bank
-            .observer
-            .rolling(lead, bank.low_ms, bank.high_ms, hold, fresh)
-            .await
-        {
+        if let Err(error) = bank.observer.rolling(lead, low, high, hold, fresh).await {
             self.stall.holding().set(bank.held);
             return Err(error);
         }
@@ -637,7 +709,11 @@ impl CopyRangeProduction {
             changed.as_mut().enable();
             {
                 let range = ProducedRange::of(&*self.files.lock().await);
-                match start_window(range, requested_ms, forward_ms) {
+                let window = self
+                    .window_ms
+                    .get()
+                    .map_or(forward_ms, |ms| forward_ms.min(*ms));
+                match start_window(range, requested_ms, window) {
                     StartWindow::Eligible => {
                         return Ok(range.expect("an eligible range has an origin").origin_ms)
                     }
@@ -702,6 +778,8 @@ impl CopyRangeProduction {
                     let media_start_ms =
                         ProducedRange::of(&files).map_or(0.0, |range| range.end_ms());
                     files.commit_segment(output, &self.stop).await?;
+                    self.window_ms
+                        .get_or_init(|| self.supply.first_window_ms(bytes, seconds));
                     published = Some((
                         index,
                         media_start_ms,
@@ -1035,5 +1113,55 @@ mod commit_wait_tests {
         assert!(!stall.stalled_since(mark, 4, true, true));
         assert!(!stall.stalled_since(mark, 4, false, false));
         assert!(!stall.stalled_since(mark, 5, false, true));
+    }
+}
+
+#[cfg(test)]
+mod delivery_tests {
+    use super::*;
+
+    #[test]
+    fn published_segments_alone_feed_ten_minutes_without_control() {
+        let mut anchor = DeliveryAnchor::default();
+        let mut produced = 0;
+        let mut held = false;
+        let mut holds = 0;
+        for served in (4000..=600_000).step_by(4000) {
+            while !held && produced < 600_000 {
+                produced += 4000;
+                held = anchor.hold(produced as f64, 0, held, 48000, 80000).1;
+                holds += usize::from(held);
+            }
+            assert!(produced >= served, "cannot ask for an unpublished segment");
+            anchor.served(served);
+            anchor.served(4000); // a stale parallel fetch
+            held = anchor.hold(produced as f64, 0, held, 48000, 80000).1;
+        }
+        assert!(holds > 1);
+        assert_eq!((produced, anchor.0), (600_000, 600_000));
+    }
+
+    #[test]
+    fn high_bitrate_copy_starts_within_source_budget_and_obeys_slower_link() {
+        let mut supply = CopySupply::new(80_000_000, None);
+        let window = |s: CopySupply| {
+            s.window_ms(30_000_000, 3000.0, std::time::Duration::from_secs(4), 12000)
+        };
+        let native = window(supply);
+        assert_eq!(native, 9000);
+        let range = ProducedRange {
+            origin_ms: 90_000,
+            produced_ms: 12_000.0,
+            segments: 4,
+            complete: false,
+        };
+        assert_eq!(
+            start_window(Some(range), 93_000, native),
+            StartWindow::Eligible
+        );
+        supply.link_kbps = Some(40_000);
+        assert_eq!(window(supply), 6000);
+        supply.title_bps = 0;
+        assert_eq!(window(supply), 6000);
     }
 }

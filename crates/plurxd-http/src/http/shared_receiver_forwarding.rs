@@ -111,6 +111,8 @@ pub(super) struct ReceiverForwardContext {
 pub(super) enum ReceiverForwardOperation {
     Resource {
         relative: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        range: Option<plurxd_app::sharing_client::ResourceRange>,
     },
     Status,
     Control {
@@ -126,8 +128,15 @@ pub(super) enum ReceiverForwardOperation {
 impl ReceiverForwardOperation {
     fn valid(&self) -> bool {
         match self {
-            Self::Resource { relative } => {
-                plurx_core::sharing_resources::SharingHlsResource::parse(relative).is_ok()
+            Self::Resource { relative, range } => {
+                plurx_core::sharing_resources::SharingHlsResource::parse(relative).is_ok_and(
+                    |resource| {
+                        range.is_none_or(|range| {
+                            range.valid()
+                                && plurxd_app::sharing_client::ResourceRange::allowed(&resource)
+                        })
+                    },
+                )
             }
             Self::Status | Self::End => true,
             Self::Control { canonical_body } => {
@@ -272,45 +281,24 @@ fn end_to_end(input: &HeaderMap) -> HeaderMap {
 fn stream_response(
     response: reqwest::Response,
     custody: Arc<dyn Send + Sync>,
-    began: Instant,
+    deadline: Instant,
 ) -> Result<axum::response::Response, super::super::error::ApiError> {
-    use futures_util::StreamExt;
+    use plurxd_app::sharing_client::{owned_body, relay_body, BodyBounds};
     let status = StatusCode::from_u16(response.status().as_u16()).map_err(|_| unavailable())?;
     let headers = end_to_end(response.headers());
-    let deadline = tokio::time::Instant::from_std(
-        began + crate::media_sessions::MAX_ADMITTED_MEDIA_BODY_LIFETIME,
+    let body = owned_body(
+        custody,
+        axum::body::Body::from_stream(response.bytes_stream()),
+        None,
     );
-    let stream = futures_util::stream::unfold(
-        (Box::pin(response.bytes_stream()), custody, false),
-        move |(mut source, custody, finished)| async move {
-            if finished {
-                return None;
-            }
-            let next = tokio::time::timeout_at(
-                deadline.min(
-                    tokio::time::Instant::now()
-                        + crate::media_sessions::MEDIA_BODY_NO_PROGRESS_TIMEOUT,
-                ),
-                source.next(),
-            )
-            .await;
-            match next {
-                Ok(Some(Ok(bytes))) => Some((Ok(bytes), (source, custody, false))),
-                Ok(Some(Err(error))) => {
-                    Some((Err(std::io::Error::other(error)), (source, custody, true)))
-                }
-                Err(_) => Some((
-                    Err(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "receiver forward body deadline",
-                    )),
-                    (source, custody, true),
-                )),
-                Ok(None) => None,
-            }
+    let mut response = axum::response::Response::new(relay_body(
+        body,
+        BodyBounds {
+            head_deadline: deadline.into(),
+            idle: crate::media_sessions::MEDIA_BODY_NO_PROGRESS_TIMEOUT,
         },
-    );
-    let mut response = axum::response::Response::new(axum::body::Body::from_stream(stream));
+        |_| {},
+    ));
     *response.status_mut() = status;
     *response.headers_mut() = headers;
     Ok(response)
@@ -557,6 +545,7 @@ pub(super) async fn relay_public(
             };
             ReceiverForwardOperation::Resource {
                 relative: resource.as_str().to_owned(),
+                range: super::client_resource_range(request.headers(), &resource),
             }
         }
         _ => return StatusCode::METHOD_NOT_ALLOWED.into_response(),
@@ -694,7 +683,7 @@ async fn relay_operation_to_owner(
             )
             .await
             .map_err(|_| unavailable())?;
-        stream_response(response, guard.ok_or_else(unavailable)?, began)
+        stream_response(response, guard.ok_or_else(unavailable)?, deadline)
     } else {
         let response = state
             .media_sessions
@@ -853,8 +842,16 @@ async fn receive_operation(
                 .await
             }
             operation => {
+                let mut builder = axum::http::Request::builder();
                 let (suffix, method, bytes) = match operation {
-                    ReceiverForwardOperation::Resource { relative } => {
+                    ReceiverForwardOperation::Resource { relative, range } => {
+                        if let Some(range) = range {
+                            let end = range.end.map(|end| end.to_string()).unwrap_or_default();
+                            builder = builder.header(
+                                axum::http::header::RANGE,
+                                format!("bytes={}-{end}", range.start),
+                            );
+                        }
                         (relative, axum::http::Method::GET, Vec::new())
                     }
                     ReceiverForwardOperation::Status => {
@@ -871,7 +868,7 @@ async fn receive_operation(
                     ReceiverForwardOperation::Direct { .. } => return Err(unavailable()),
                 };
                 let uri = format!("/api/v1/hls/{}/{}", wire.authority.session_id, suffix);
-                let mut request = axum::http::Request::builder()
+                let mut request = builder
                     .method(method)
                     .uri(uri)
                     .body(axum::body::Body::from(bytes))
@@ -1058,9 +1055,73 @@ mod tests {
         wire.operation = ReceiverForwardOperation::Status;
         assert!(!wire.valid());
     }
+    #[tokio::test(start_paused = true)]
+    async fn shared_receiver_forwarding_keeps_custody_past_five_minutes() {
+        let owner = Arc::new(());
+        let stream = futures_util::stream::unfold(0, |sent| async move {
+            if sent == 17 {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            Some((Ok::<_, std::io::Error>("a"), sent + 1))
+        });
+        let upstream = reqwest::Response::from(axum::http::Response::new(
+            reqwest::Body::wrap_stream(stream),
+        ));
+        let response =
+            stream_response(upstream, owner.clone(), Instant::now() + MEDIA_BUDGET).expect("head");
+        assert_eq!(Arc::strong_count(&owner), 2);
+        let bytes = axum::body::to_bytes(response.into_body(), 32)
+            .await
+            .expect("steady stream");
+        assert_eq!(bytes.len(), 17);
+        assert_eq!(Arc::strong_count(&owner), 1);
+    }
+
+    #[test]
+    fn shared_receiver_forwarding_preserves_only_valid_segment_ranges() {
+        use plurxd_app::sharing_client::ResourceRange;
+        let mut headers = HeaderMap::new();
+        let resource = plurx_core::sharing_resources::SharingHlsResource::parse("seg00001.m4s")
+            .expect("segment");
+        headers.insert(
+            axum::http::header::RANGE,
+            "bytes=12-".parse().expect("range"),
+        );
+        let range = super::super::client_resource_range(&headers, &resource);
+        assert_eq!(
+            range,
+            Some(ResourceRange {
+                start: 12,
+                end: None
+            })
+        );
+        let op = ReceiverForwardOperation::Resource {
+            relative: resource.as_str().to_owned(),
+            range,
+        };
+        let encoded = serde_json::to_vec(&op).expect("wire");
+        let decoded: ReceiverForwardOperation = serde_json::from_slice(&encoded).expect("decode");
+        assert!(decoded.valid());
+        assert!(
+            matches!(decoded, ReceiverForwardOperation::Resource {range: got, ..} if got == range)
+        );
+        assert!(!ReceiverForwardOperation::Resource {
+            relative: "index.m3u8".into(),
+            range
+        }
+        .valid());
+        headers.append(
+            axum::http::header::RANGE,
+            "bytes=15-".parse().expect("duplicate"),
+        );
+        assert!(super::super::client_resource_range(&headers, &resource).is_none());
+    }
+
     #[test]
     fn receiver_forward_resource_refuses_arbitrary_paths() {
         assert!(ReceiverForwardOperation::Resource {
+            range: None,
             relative: "index.m3u8".to_owned()
         }
         .valid());
@@ -1070,6 +1131,7 @@ mod tests {
             "/api/v1/files/1/direct",
         ] {
             assert!(!ReceiverForwardOperation::Resource {
+                range: None,
                 relative: relative.to_owned()
             }
             .valid());

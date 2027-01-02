@@ -10,6 +10,7 @@ pub const DIRECT_BODY_IDLE: Duration = Duration::from_secs(30);
 /// Connect-to-head bound for one direct exchange (the resource RPC's).
 const DIRECT_HEAD_DEADLINE: Duration = Duration::from_secs(30);
 /// Hyper may coalesce several Source writes; B hands the viewer at most this.
+#[cfg(test)]
 const DIRECT_CHUNK: usize = 64 * 1024;
 
 /// A verified Source direct answer: the exact Local status/header set for
@@ -114,14 +115,16 @@ impl PeerConnection {
             &expected.mime,
         )
         .map_err(|_| PeerError::InvalidResponse)?;
+        let bounds = BodyBounds {
+            head_deadline,
+            idle: DIRECT_BODY_IDLE,
+        };
+        let incoming = Body::new(response.into_body());
         let body = if head.body_length == 0 {
-            let bytes = tokio::time::timeout(
-                DIRECT_BODY_IDLE,
-                axum::body::to_bytes(Body::new(response.into_body()), 0),
-            )
-            .await
-            .map_err(|_| PeerError::Unavailable)?
-            .map_err(|_| PeerError::InvalidResponse)?;
+            let body = relay_body(owned_body((), incoming, Some(0)), bounds, |_| {});
+            let bytes = axum::body::to_bytes(body, 0)
+                .await
+                .map_err(|_| PeerError::InvalidResponse)?;
             if !bytes.is_empty() {
                 return Err(PeerError::InvalidResponse);
             }
@@ -131,16 +134,8 @@ impl PeerConnection {
             Body::empty()
         } else {
             relay_body(
-                bounded_direct_body(
-                    self,
-                    Body::new(response.into_body()),
-                    head.body_length,
-                    DIRECT_BODY_IDLE,
-                ),
-                BodyBounds {
-                    head_deadline,
-                    idle: DIRECT_BODY_IDLE,
-                },
+                owned_body(self, incoming, Some(head.body_length)),
+                bounds,
                 |_| {},
             )
         };
@@ -148,72 +143,21 @@ impl PeerConnection {
     }
 }
 
-struct DirectStreamState<O> {
-    _owner: O,
-    incoming: Body,
-    remaining: u64,
-    pending: axum::body::Bytes,
-    idle: Duration,
-}
-/// Relay exactly `remaining` bytes. Each poll pulls at most one upstream
-/// frame and only when the previous one has been handed on, so application
-/// buffering is one transport frame; Hyper's own read buffer bounds that.
-/// The retained owner (the upstream connection) drops with the stream.
-fn bounded_direct_body<O: Send + 'static>(
+#[cfg(test)]
+fn bounded_direct_body<O: Send + Unpin + 'static>(
     owner: O,
     incoming: Body,
-    remaining: u64,
+    length: u64,
     idle: Duration,
 ) -> Body {
-    let stream = futures_util::stream::unfold(
-        Some(DirectStreamState {
-            _owner: owner,
-            incoming,
-            remaining,
-            pending: axum::body::Bytes::new(),
+    relay_body(
+        owned_body(owner, incoming, Some(length)),
+        BodyBounds {
+            head_deadline: tokio::time::Instant::now() + DIRECT_HEAD_DEADLINE,
             idle,
-        }),
-        |state| async move {
-            let mut state = state?;
-            loop {
-                if !state.pending.is_empty() {
-                    let bytes = state
-                        .pending
-                        .split_to(state.pending.len().min(DIRECT_CHUNK));
-                    return Some((Ok(bytes), Some(state)));
-                }
-                match tokio::time::timeout(state.idle, state.incoming.frame()).await {
-                    Ok(Some(Ok(frame))) => {
-                        let Ok(bytes) = frame.into_data() else {
-                            return Some((
-                                Err(std::io::Error::other("sharing direct trailers")),
-                                None,
-                            ));
-                        };
-                        if bytes.len() as u64 > state.remaining {
-                            return Some((
-                                Err(std::io::Error::other("sharing direct length")),
-                                None,
-                            ));
-                        }
-                        state.remaining -= bytes.len() as u64;
-                        state.pending = bytes;
-                    }
-                    Ok(None) if state.remaining == 0 => return None,
-                    Err(_) => {
-                        return Some((Err(std::io::Error::other("sharing direct body idle")), None))
-                    }
-                    _ => {
-                        return Some((
-                            Err(std::io::Error::other("sharing direct body incomplete")),
-                            None,
-                        ))
-                    }
-                }
-            }
         },
-    );
-    Body::from_stream(stream)
+        |_| {},
+    )
 }
 
 #[cfg(test)]
@@ -226,8 +170,8 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn sharing_receiver_direct_body_outlives_resource_deadline() {
-        // Six chunks 20 s apart: 100 s of body, past the resource RPC's fixed
-        // 30 s total, is fine while the Source keeps sending.
+        // Six chunks 20 s apart outlive the head deadline. Each arrives
+        // within the idle bound.
         let paced = futures_util::stream::unfold(0_u32, |sent| async move {
             if sent == 6 {
                 return None;

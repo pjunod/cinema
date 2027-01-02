@@ -970,9 +970,27 @@ impl ReceiverStartRegistry {
             }
             return Ok((entry.clone(), false));
         }
-        // Every retirement owner is bounded and retires its entry on every
-        // exit, so this counts live attempts, never stuck settlements.
-        if entries.len() >= 8 {
+        // B knows the original player identity as well as the file.
+        // Unrelated tabs and titles need their own slots.
+        let incoming = (
+            intent.scope.import_id,
+            intent.user_id,
+            intent.recipe.file_id.as_str(),
+            playback_id,
+        );
+        let mut viewers = std::collections::HashMap::new();
+        for entry in entries.iter() {
+            let key = (
+                entry.intent.scope.import_id,
+                entry.intent.user_id,
+                entry.intent.recipe.file_id.as_str(),
+                entry.playback_id.as_str(),
+            );
+            *viewers.entry(key).or_insert(0) += 1;
+        }
+        if viewers.get(&incoming).is_some_and(|owners| *owners >= 2)
+            || (viewers.len() >= 8 && !viewers.contains_key(&incoming))
+        {
             return Err(ReceiverStartError::Capacity);
         }
         let direct = peer_session.is_direct();
@@ -1635,7 +1653,8 @@ impl ReceiverStartActor {
         &self,
         state: &AppState,
         resource: &plurx_core::sharing_resources::SharingHlsResource,
-    ) -> Result<crate::sharing_client::SourcePeerResource, ReceiverStartError> {
+        range: Option<plurxd_app::sharing_client::ResourceRange>,
+    ) -> Result<(crate::sharing_client::SourcePeerResource, bool), ReceiverStartError> {
         let lifetime: Arc<dyn Send + Sync> = self.0.bodies.reserve()?;
         let actor = self.clone();
         let state = state.clone();
@@ -1647,7 +1666,7 @@ impl ReceiverStartActor {
         tokio::spawn(async move {
             let custody = lifetime.clone();
             let result = actor
-                .open_source_resource_owned(&state, &resource, lifetime)
+                .open_source_resource_owned(&state, &resource, range, lifetime)
                 .await;
             drop(custody);
             result
@@ -1659,8 +1678,9 @@ impl ReceiverStartActor {
         &self,
         state: &AppState,
         resource: &plurx_core::sharing_resources::SharingHlsResource,
+        range: Option<plurxd_app::sharing_client::ResourceRange>,
         lifetime: Arc<dyn Send + Sync>,
-    ) -> Result<crate::sharing_client::SourcePeerResource, ReceiverStartError> {
+    ) -> Result<(crate::sharing_client::SourcePeerResource, bool), ReceiverStartError> {
         let (_, _, received) = self.current_delivery_attachment(state).await?;
         self.current_source_status_owned(state, lifetime.clone())
             .await?;
@@ -1669,7 +1689,7 @@ impl ReceiverStartActor {
             catalogue_epoch: self.0.intent.scope.catalogue_epoch,
             created_at_ms: 0,
         };
-        let (peer, _) = crate::sharing_client::PeerConnection::verified_with_lifetime(
+        let (peer, identity) = crate::sharing_client::PeerConnection::verified_with_lifetime(
             &state.sharing,
             std::slice::from_ref(&received.endpoint),
             &expected,
@@ -1680,19 +1700,22 @@ impl ReceiverStartActor {
         let known = received
             .lineage()
             .map_err(|_| ReceiverStartError::Unresolved)?;
+        let supports_range = identity.supports(plurxd_app::sharing_client::RESOURCE_RANGE_FEATURE)
+            && plurxd_app::sharing_client::ResourceRange::allowed(resource);
         let opened = peer
-            .file_resource(
+            .file_resource_range(
                 &received.credential,
                 &received.viewer_hash,
                 &self.0.peer_session,
                 &known,
                 resource,
+                range.filter(|_| supports_range),
             )
             .await;
         // Source IO can park. Reobserve the original B login, exact route,
         // current binding and delivery grant before returning bytes or retry.
         self.current_delivery_attachment(state).await?;
-        opened.map_err(|error| match error {
+        opened.map(|opened| (opened, supports_range)).map_err(|error| match error {
             crate::sharing_client::PeerError::Busy { retry_after_secs } => {
                 ReceiverStartError::ResourceBusy { retry_after_secs }
             }
@@ -2177,7 +2200,8 @@ async fn run_owner(
             // The Source keeps its entry for this request alive; so does B.
             // The waiters present now take this answer, typed, and the owner
             // re-posts an ordinary Start unless stopped. A processed
-            // successor spends its Source offer on this first typed answer.
+            // successor returns this answer to the predecessor's capacity
+            // wait, so its next trial uses the viewer's current position.
             let mut owned = retry_entry.state.lock().expect("receiver owner");
             let count = owned.source_retry.map_or(0, |(count, _)| count) + 1;
             owned.source_retry = Some((count, retry));
@@ -2792,6 +2816,40 @@ pub(super) fn unsupported_resource(
     )
     .into_response()
 }
+fn client_resource_range(
+    headers: &axum::http::HeaderMap,
+    resource: &plurx_core::sharing_resources::SharingHlsResource,
+) -> Option<plurxd_app::sharing_client::ResourceRange> {
+    use axum::http::header;
+    use plurxd_app::sharing_client::ResourceRange;
+    // C2 represents a single absolute interval. Ignore conditional, suffix
+    // and multipart requests rather than applying an unverified offset.
+    if !ResourceRange::allowed(resource)
+        || headers.contains_key(header::IF_RANGE)
+        || headers.get_all(header::RANGE).iter().count() != 1
+    {
+        return None;
+    }
+    let raw = headers.get(header::RANGE)?.to_str().ok()?;
+    let (unit, interval) = raw.split_once('=')?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let (start, end) = interval.trim().split_once('-')?;
+    if !start.bytes().chain(end.bytes()).all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let range = ResourceRange {
+        start: start.parse().ok()?,
+        end: if end.is_empty() {
+            None
+        } else {
+            Some(end.parse().ok()?)
+        },
+    };
+    range.valid().then_some(range)
+}
+
 pub(super) async fn receiver_media_actor(
     state: AppState,
     actor: ReceiverStartActor,
@@ -2938,8 +2996,9 @@ pub(super) async fn receiver_media_actor(
         .get(axum::http::header::RANGE)
         .and_then(|value| value.to_str().ok())
         .map(relay_log::bounded_range);
-    let opened = match actor
-        .open_source_resource(&state, &resource)
+    let requested = client_resource_range(request.headers(), &resource);
+    let (opened, supports_range) = match actor
+        .open_source_resource(&state, &resource, requested)
         .await
         .inspect_err(|error| {
             relay_log::refused(suffix, range.as_deref(), relay_started.elapsed(), error);
@@ -2978,29 +3037,47 @@ pub(super) async fn receiver_media_actor(
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
     };
+    let opened = if supports_range {
+        opened.with_resume(move |range| {
+            let actor = actor.clone();
+            let state = state.clone();
+            let resource = resource.clone();
+            async move {
+                actor
+                    .open_source_resource(&state, &resource, Some(range))
+                    .await
+                    .map(|(opened, _)| opened)
+            }
+        })
+    } else {
+        opened
+    };
+    let status = if opened.subtitle_absent {
+        StatusCode::NO_CONTENT
+    } else {
+        opened
+            .content_range
+            .map_or(StatusCode::OK, |range| range.status())
+    };
     let subtitle_complete = opened.subtitle_complete;
-    let subtitle_absent = opened.subtitle_absent;
-    let mut relayed = relay_log::Relayed::new(
-        suffix,
-        range,
-        if subtitle_absent { 204 } else { 200 },
-        opened.length,
-        relay_started,
-    );
+    let mut relayed =
+        relay_log::Relayed::new(suffix, range, status.as_u16(), opened.length, relay_started);
     let stream = opened.body.into_data_stream().map(move |frame| {
         let _writer_ownership = &guard;
         relayed.frame(&frame);
         frame
     });
     let mut builder = axum::http::Response::builder()
-        .status(if subtitle_absent {
-            StatusCode::NO_CONTENT
-        } else {
-            StatusCode::OK
-        })
+        .status(status)
         .header(axum::http::header::CONTENT_TYPE, opened.mime)
         .header(axum::http::header::CONTENT_LENGTH, opened.length)
         .header(axum::http::header::CACHE_CONTROL, "no-store");
+    if supports_range {
+        builder = builder.header(axum::http::header::ACCEPT_RANGES, "bytes");
+    }
+    if let Some(content_range) = opened.content_range {
+        builder = builder.header(axum::http::header::CONTENT_RANGE, content_range.header());
+    }
     if let Some(complete) = subtitle_complete {
         builder = builder.header(
             "x-plurx-subtitle-complete",
@@ -3725,6 +3802,30 @@ mod tests {
             registry.register(ninth.clone(), "ninth".into(), "player", &wrapper(&ninth)),
             Err(ReceiverStartError::Capacity)
         ));
+        let mut replacement = intent("replacement");
+        replacement.scope = owners[1].1.scope.clone();
+        replacement.recipe.reference = owners[1].1.recipe.reference.clone();
+        assert!(registry
+            .register(
+                replacement.clone(),
+                "replacement".into(),
+                "player",
+                &wrapper(&replacement)
+            )
+            .is_ok());
+        for player in ["player", "another-tab"] {
+            let mut extra = intent("extra");
+            let mut request: serde_json::Value =
+                serde_json::from_str(&extra.recipe.request_json).unwrap();
+            request["playback_id"] = player.into();
+            extra.recipe.request_json = request.to_string();
+            extra.scope = owners[1].1.scope.clone();
+            extra.recipe.reference = owners[1].1.recipe.reference.clone();
+            assert!(matches!(
+                registry.register(extra.clone(), "extra".into(), player, &wrapper(&extra)),
+                Err(ReceiverStartError::Capacity)
+            ));
+        }
         // The Start task was cancelled, so no join receipt and therefore no
         // retirement witness can exist. The owner still ends.
         let (entry, first) = owners.swap_remove(0);

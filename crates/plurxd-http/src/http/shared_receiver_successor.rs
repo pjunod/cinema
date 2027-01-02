@@ -8,7 +8,7 @@
 //! successor is instead an ordinary second B session for the same viewer and
 //! player playback, started through the same owner, claim, Source Start,
 //! attachment, publication and delivery grant as any shared Start. That one
-//! path already counts both slots on both sides, replays a lost Start by its
+//! path counts one viewer across the two incarnations, replays a lost Start by its
 //! request id and retires through the single retirement owner.
 //!
 //! What makes it *prepared* is local to B: until the client commits, the
@@ -65,7 +65,8 @@ pub(super) struct HandoffState {
     dispatched_digest: Option<String>,
     /// An accepted Source Start offered one server-owned processed successor.
     processed_offer: bool,
-    /// Dispatch is one-shot even if Source refuses or the viewer aborts.
+    /// Only a typed temporary refusal makes the offer eligible again.
+    processed_wait: Option<Box<crate::http::hls::processed_upgrade::SharedCapacityWait>>,
     processed_spent: bool,
     /// B's bounded explanation for a declined optional upgrade, retained for
     /// accepted control responses on this predecessor generation only.
@@ -98,6 +99,24 @@ struct SuccessorSlot {
 }
 
 impl SuccessorSlot {
+    fn capacity_delay(&self) -> Option<std::time::Duration> {
+        if !self.processed_upgrade || self.committed {
+            return None;
+        }
+        let state = self
+            .successor
+            .state
+            .lock()
+            .expect("receiver successor owner");
+        match state.start.as_ref()?.as_ref().err()? {
+            ReceiverStartError::NotYet(retry) => {
+                Some(std::time::Duration::from_secs(retry.retry_after_secs))
+            }
+            ReceiverStartError::Capacity => Some(std::time::Duration::ZERO),
+            _ => None,
+        }
+    }
+
     fn processed_failure_reason(&self) -> Option<&'static str> {
         if !self.processed_upgrade || self.committed {
             return None;
@@ -112,11 +131,11 @@ impl SuccessorSlot {
             ReceiverStartError::Deadline => "Optional processed upgrade did not complete in time.",
             ReceiverStartError::NotYet(retry) => match retry.code {
                 crate::sharing_client::StartRetryCode::Overloaded => {
-                    "Source is busy; optional processed upgrade was not started."
+                    "Source is busy. Waiting for capacity for the optional processed upgrade."
                 }
                 crate::sharing_client::StartRetryCode::SourceNotPrepared
                 | crate::sharing_client::StartRetryCode::StartupTimeout => {
-                    "Source has not prepared the optional processed upgrade."
+                    "Source has not prepared the optional processed upgrade yet."
                 }
             },
             ReceiverStartError::DolbyVisionUnsupported
@@ -605,7 +624,20 @@ impl ReceiverStartActor {
                     .as_ref()
                     .is_some_and(|slot| !slot.committed && !slot.successor.live())
                 {
-                    handoff.slot = None;
+                    if let Some(after) = handoff
+                        .slot
+                        .as_ref()
+                        .and_then(SuccessorSlot::capacity_delay)
+                    {
+                        handoff
+                            .processed_wait
+                            .get_or_insert_with(Default::default)
+                            .refused(std::time::Instant::now(), after);
+                        handoff.processed_spent = false;
+                        handoff.withdrawing = handoff.take_uncommitted();
+                    } else {
+                        handoff.slot = None;
+                    }
                 }
                 if handoff.withdrawing.as_ref().is_some_and(|successor| {
                     successor.state.lock().expect("receiver owner").retired
@@ -654,9 +686,14 @@ impl ReceiverStartActor {
                             && handoff.withdrawing.is_none()
                             && handoff.dual_player
                             && enabled
-                            && accepts_shared_successor(request) =>
+                            && accepts_shared_successor(request)
+                            && handoff
+                                .processed_wait
+                                .as_mut()
+                                .is_none_or(|wait| wait.ready(std::time::Instant::now())) =>
                     {
                         handoff.processed_spent = true;
+                        handoff.processed_skip = None;
                         handoff.dispatched_digest = Some(digest.clone());
                         Some(SuccessorDispatch {
                             digest,
@@ -738,14 +775,25 @@ impl ReceiverStartActor {
             return;
         };
         let deadline_ms = clock_ms().saturating_add(SUCCESSOR_DEADLINE_MS);
-        let Ok(successor) = state.sharing.receiver_starts.begin_successor(
+        let successor = state.sharing.receiver_starts.begin_successor(
             state.clone(),
             self,
             request_json,
             &digest,
             deadline_ms,
-        ) else {
-            if processed_upgrade {
+        );
+        let Ok(successor) = successor else {
+            if processed_upgrade && matches!(successor, Err(ReceiverStartError::Capacity)) {
+                let mut owned = self.0.state.lock().expect("receiver owner");
+                if owned.handoff.dispatched_digest.as_deref() == Some(&digest) {
+                    owned
+                        .handoff
+                        .processed_wait
+                        .get_or_insert_with(Default::default)
+                        .refused(std::time::Instant::now(), std::time::Duration::ZERO);
+                    owned.handoff.processed_spent = false;
+                }
+            } else if processed_upgrade {
                 self.record_processed_skip(
                     "Receiver could not stage the optional processed upgrade.",
                 );

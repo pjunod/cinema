@@ -118,6 +118,7 @@ async fn rehearse(
             memory,
             start_seconds,
             forward_ms,
+            link_kbps: None,
             runtime_cache: cache.path(),
             stop: &stop,
             deadline: Instant::now() + Duration::from_secs(180),

@@ -1032,7 +1032,7 @@ impl SourceViewerState {
 pub struct SourceResponseGuard {
     owner: Arc<SourceViewerInner>,
     source: Option<crate::fragment_index_cluster::SourceFence>,
-    pub source_request: Option<crate::source_custody::SourceRequest>,
+    pub source_request: Option<Arc<crate::source_custody::SharedDirectSession>>,
     /// Set once the body has ended and this guard stands for its connection's
     /// writer instead ([`Self::hold_writer`]).
     writer: std::sync::OnceLock<ConnectionKey>,

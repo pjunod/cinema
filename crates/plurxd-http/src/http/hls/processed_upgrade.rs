@@ -246,6 +246,34 @@ fn capacity_retry_delay(refusals: u32) -> std::time::Duration {
         .min(CAPACITY_RETRY_LONGEST)
 }
 
+/// A shared Source has no local pool advertisement on the Receiver.
+/// Treat its typed capacity answer as a refused trial at one place.
+/// Existing rendering exchanges supply the next look and current position.
+#[derive(Default)]
+pub(in crate::http) struct SharedCapacityWait {
+    memory: CapacityMemory,
+    last_seen: Option<std::time::Instant>,
+}
+
+impl SharedCapacityWait {
+    pub(in crate::http) fn refused(&mut self, now: std::time::Instant, after: std::time::Duration) {
+        let local = self.memory.refused_here(now);
+        self.memory.next_trial = now.checked_add(local.max(after.min(CAPACITY_WAIT_RETENTION)));
+        self.last_seen = Some(now);
+    }
+
+    pub(in crate::http) fn ready(&mut self, now: std::time::Instant) -> bool {
+        if self
+            .last_seen
+            .is_some_and(|last| now.duration_since(last) >= CAPACITY_WAIT_RETENTION)
+        {
+            return false;
+        }
+        self.last_seen = Some(now);
+        self.memory.next_trial.is_none_or(|at| now >= at)
+    }
+}
+
 /// A request a peer may still be working on.
 #[derive(Clone)]
 struct PeerRequest {

@@ -30,7 +30,7 @@ fn admitted_source_body(
     guard: std::sync::Arc<crate::transcode::source_actor::SourceResponseGuard>,
     start: u64,
     length: u64,
-    transfer: Option<crate::source_custody::DirectTransfer>,
+    transfer: Option<std::sync::Arc<crate::source_custody::SharedDirectLease>>,
 ) -> axum::body::Body {
     let stream = futures_util::stream::try_unfold(
         (owner, body, guard, start, length, transfer),
@@ -585,20 +585,9 @@ pub(super) async fn direct_bytes(
         Some(start) => match payload {
             #[cfg(target_os = "linux")]
             SourceDirectPayload::Admitted { owner, body } => {
-                let transfer = if let Some(request) = guard.source_request.clone() {
-                    let version = owner.object_version().map_err(|_| unavailable())?;
-                    Some(
-                        crate::source_custody::DirectTransfer::start(
-                            request,
-                            &version,
-                            start,
-                            body_length,
-                        )
-                        .await
-                        .map_err(|_| unavailable())?,
-                    )
-                } else {
-                    None
+                let transfer = match &guard.source_request {
+                    Some(session) => Some(session.ready().await.map_err(|_| unavailable())?),
+                    None => None,
                 };
                 admitted_source_body(
                     owner,
