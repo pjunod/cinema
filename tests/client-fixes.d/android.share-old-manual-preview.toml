@@ -1,0 +1,8 @@
+# A manual request on a legacy sharer omitted the missing-limits disclosure.
+[[fixes]]
+id = "android.share-old-manual-preview"
+commits = ["bc9b9c15ec4bc085be7801bba6cd77d488a3e635"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/SharedPlayPreview.kt"
+source_anchor = 'if (limits == null) "$note $LegacyLimits" else note'
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/SharedLimitsScreenshotTest.kt"
+test_anchor = "fun manualQualityDisclosesUnknownLimitsInEveryPreviewLayout()"
