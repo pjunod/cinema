@@ -6,6 +6,7 @@ docs/playback-control/SHARED-LINK-MATRIX.md for the lab topology and verdicts.
 """
 import argparse
 from contextlib import ExitStack, contextmanager
+import hashlib
 import itertools
 import json
 import os
@@ -304,15 +305,82 @@ def run_cell(browser, config, token, title, rate, row):
             context.close()
 
 
+def fingerprint(value):
+    encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(encoded.encode()).hexdigest()
+
+
+def selection(config, title):
+    titles = config["titles"]
+    if title is None:
+        if set(titles) != set(TITLES):
+            raise ValueError("the full matrix requires all three titles")
+        return CASES
+    if title not in TITLES or set(titles) != {title} or not re.fullmatch("[0-9a-f]{64}", config.get("series", "")):
+        raise ValueError("provide only the selected title and a pinned series digest")
+    return [(title, rate) for rate in RATES]
+
+
+def read_title(path):
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    if len(rows) != len(RATES) or not all(isinstance(row, dict) for row in rows):
+        raise ValueError("expected one three-rate title receipt")
+    title = rows[0].get("title")
+    if title not in TITLES:
+        raise ValueError("unknown title")
+    for row, rate in zip(rows, RATES):
+        if (row.get("title") != title or type(row.get("mbps")) is not int or row["mbps"] != rate
+                or row.get("delay_ms") != 80 or row.get("loss_percent") != 1
+                or row.get("result") not in ("pass", "fail", "invalid")
+                or not re.fullmatch("[0-9a-f]{40}", row.get("head", ""))
+                or not re.fullmatch("[0-9a-f]{64}", row.get("config_sha256", ""))
+                or not isinstance(row.get("client"), str) or not row["client"].strip()
+                or row.get("stage") not in ("setup", "cold", "play", "seek", "quality", "outage")
+                or type(row.get("at")) is not int or row["at"] <= 0):
+            raise ValueError("invalid title receipt or rate sequence")
+        if row["result"] == "pass":
+            wire = row.get("wire")
+            if (row["stage"] != "outage" or not isinstance(wire, list) or len(wire) != 2
+                    or not all(isinstance(d, dict) and type(d.get("bytes")) is int and d["bytes"] > 0 for d in wire)
+                    or not all(field in row for field in ("first_s", "played_s", "seek_s", "quality_s",
+                                                          "outage_s", "outage_drops", "recovery_s", "advance_s"))):
+                raise ValueError("incomplete passing receipt")
+    return title, rows
+
+
+def merge(paths, output):
+    # Validate the whole set before creating the receipt. Preserve failed cells
+    # for triage and never qualify a partial, duplicate or mixed deployment.
+    by_title = {}
+    for path in paths:
+        title, rows = read_title(path)
+        if title in by_title:
+            raise ValueError("duplicate title receipt")
+        by_title[title] = rows
+    if set(by_title) != set(TITLES):
+        raise ValueError("expected one receipt per title")
+    rows = [row for title in TITLES for row in by_title[title]]
+    if len({(r["head"], r["client"], r["config_sha256"]) for r in rows}) != 1:
+        raise ValueError("mixed builds, clients or lab configuration")
+    with output.open("x") as receipt:
+        for row in rows:
+            print(json.dumps(row, sort_keys=True), file=receipt)
+    return int(any(row["result"] != "pass" for row in rows))
+
+
 def run(args):
     from playwright.sync_api import sync_playwright
 
     config = json.loads(args.lab.read_text())
+    cases = selection(config, args.title)
+    # Catalogue references are assigned afresh when staging one file at a time.
+    # The shared series pins the approved media and environment across scans.
+    digest = fingerprint({k: v for k, v in config.items() if k != "titles"})
     token = os.environ.pop("PLURX_MATRIX_VIEWER_TOKEN")
     url = urlparse(config["origin"])
     if url.scheme != "https" and not (url.scheme == "http" and url.hostname in ("127.0.0.1", "localhost", "::1")):
         raise ValueError("use trusted HTTPS or a local Receiver tunnel")
-    if not token or url.username or url.password or set(config["titles"]) != set(TITLES):
+    if not token or url.username or url.password:
         raise ValueError("check viewer and lab configuration")
     for title in config["titles"].values():
         reference = title["reference"]
@@ -325,8 +393,8 @@ def run(args):
         raise ValueError("run the viewer as the booked lab user")
     with args.output.open("x") as receipt, sync_playwright() as pw:
         browser = pw.chromium.launch(chromium_sandbox=True, args=["--autoplay-policy=no-user-gesture-required", "--mute-audio"])
-        for title, rate in CASES:
-            row = dict(head=args.head, title=title, mbps=rate, delay_ms=80, loss_percent=1,
+        for title, rate in cases:
+            row = dict(head=args.head, config_sha256=digest, title=title, mbps=rate, delay_ms=80, loss_percent=1,
                        client=browser.version, at=int(time.time()), stage="setup")
             try:
                 run_cell(browser, config, token, title, rate, row)
@@ -345,7 +413,17 @@ def main():
     parser.add_argument("--lab", type=Path, help="private approved lab descriptor")
     parser.add_argument("--head", help="deployed full effort SHA")
     parser.add_argument("--output", type=Path, help="new receipt JSONL")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--title", choices=TITLES, help="stage one title for all three rates")
+    mode.add_argument("--merge", type=Path, nargs=3, metavar="RECEIPT", help="combine three title receipts offline")
     args = parser.parse_args()
+    if args.merge:
+        if args.lab or args.head or not args.output:
+            parser.error("merging needs only --merge and --output")
+        try:
+            return merge(args.merge, args.output)
+        except (OSError, ValueError, TypeError) as error:
+            parser.error(f"cannot merge receipts: {error}")
     if not any(vars(args).values()):
         for title, rate in CASES:
             print(title, rate, "Mb/s 80ms 1% cold play-600s seek quality outage-20s")

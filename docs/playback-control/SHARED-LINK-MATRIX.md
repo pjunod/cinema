@@ -145,6 +145,37 @@ head. Record the confirmed finding or new report ID beside the receipt.
 scripts/shared-link-matrix --lab "$LAB_DESCRIPTOR" --head "$DEPLOYED_SHA" --output "$RECEIPT"
 ```
 
+### Staging one title at a time
+
+Use one private series manifest per build and window. Pin the three approved
+file identities, both deployed builds, viewer capabilities, preparation state,
+GPU, and lab settings there. Keep credentials out of the manifest. Put its
+lowercase SHA-256 in a top-level `series` field in each lab descriptor.
+Use identical shared fields and include only the staged title under `titles`.
+Resolve its current catalogue reference after each scan. Verify that it
+matches the pinned file before starting the browser.
+
+Run the following once per title with a fresh output path. Each invocation
+runs 20, 50 and 100 Mb/s in order. Close sessions, verify cleanup and remove
+that temporary copy before staging the next file. Keep the receipts.
+
+```sh
+scripts/shared-link-matrix --title dv80 --lab "$LAB_DESCRIPTOR" --head "$DEPLOYED_SHA" --output "$DV_RECEIPT"
+scripts/shared-link-matrix --title hdr50 --lab "$HDR_DESCRIPTOR" --head "$DEPLOYED_SHA" --output "$HDR_RECEIPT"
+scripts/shared-link-matrix --title sdr9 --lab "$SDR_DESCRIPTOR" --head "$DEPLOYED_SHA" --output "$SDR_RECEIPT"
+scripts/shared-link-matrix --merge "$DV_RECEIPT" "$HDR_RECEIPT" "$SDR_RECEIPT" --output "$RECEIPT"
+```
+
+The offline merge checks each rate sequence and requires one receipt per
+title with a common head, browser version and shared descriptor digest.
+The digest covers the series and all fields outside `titles`, so temporary
+catalogue IDs can change between scans. Verify actual file identity against
+the private manifest at staging. The merge writes nine rows in plan order
+only after validation. A failed or invalid cell keeps its verdict and causes
+exit 1. A malformed set creates no merged receipt.
+
+### Queue cleanup
+
 The runner adds a root netem queue with handle `9a:` only on default
 `noqueue` veth peers in distinct non-host namespaces. It changes both queues
 to 100% loss, restores the rate and 1% loss, then deletes only the queues
@@ -161,7 +192,8 @@ sudo -n ip netns exec "$NS" tc qdisc del dev "$DEV" root handle 9a:
 
 ## Receipts
 
-Exit 0 requires all nine cells. Exit 1 includes failures. A setup or teardown
+Exit 0 requires all selected cells to pass. Qualification requires all nine
+cells on each build. A setup or teardown
 exception stops the run and leaves any partial rows for investigation. Keep
 the per-direction byte, packet and drop counts, first-frame and change times,
 ten-minute progress, maximum frame gap and outage recovery alongside the
