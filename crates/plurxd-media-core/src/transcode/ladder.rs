@@ -262,6 +262,18 @@ pub fn shared_encode_rung(max_height: i64, max_kbps: u32) -> Option<Rung> {
 }
 
 pub fn shared_encode_rung_with_audio(max_height: i64, max_kbps: u32, audio: u32) -> Option<Rung> {
+    shared_encode_rung_with_width(max_height, max_kbps, audio, |_| None)
+}
+
+/// Scope films retain the width of their resolution class after black bars
+/// are removed. Classify each candidate at its actual output width, including
+/// on a step down, without padding it back to the nominal height.
+pub fn shared_encode_rung_with_width(
+    max_height: i64,
+    max_kbps: u32,
+    audio: u32,
+    width_at: impl Fn(i64) -> Option<i64>,
+) -> Option<Rung> {
     if audio > max_kbps || audio > u32::MAX - 96_000 {
         return None;
     }
@@ -270,15 +282,22 @@ pub fn shared_encode_rung_with_audio(max_height: i64, max_kbps: u32, audio: u32)
         .chain(LADDER_HEIGHTS.into_iter().rev().filter(|h| *h < ceiling))
         .filter(|h| *h >= MIN_HEIGHT)
         .find_map(|height| {
-            let steps: &[u32] = match height {
-                2160 => &[64_000, 56_000, 48_000, 40_000, 32_000, 28_000, 24_000],
-                1080.. => &[20_000, 16_000, 12_000, 10_000],
-                _ => &[],
+            let base = bitrate_for_height(height);
+            let width = width_at(height).unwrap_or_default();
+            let steps: &[u32] = if height >= 2160 || width >= 3840 {
+                &[
+                    64_000, 56_000, 48_000, 40_000, 32_000, 28_000, 24_000, 20_000,
+                ]
+            } else if height >= 1080 || width >= 1920 {
+                &[20_000, 16_000, 12_000, 10_000, 8_000]
+            } else {
+                &[]
             };
             steps
                 .iter()
                 .copied()
-                .chain(std::iter::once(bitrate_for_height(height)))
+                .filter(|video| *video > base)
+                .chain(std::iter::once(base))
                 .map(|video| shared_rung(height, video, audio))
                 .find(|rung| rung.peak_kbps <= max_kbps)
         })
@@ -454,19 +473,22 @@ mod shared_tests {
     #[test]
     fn shared_link_rate_steps_reach_encoder_with_peak_headroom() {
         use plurx_core::transcode::{TranscodeOptions, AUDIO_BITRATE_KBPS_DEFAULT as AUDIO};
-        for (height, link, video) in [(2160, 60_000, 28_000), (1080, 24_000, 12_000)] {
+        for (width, height, link, video) in [
+            (3840, 2160, 60_000, 28_000),
+            (3840, 1600, 60_000, 28_000),
+            (1920, 1080, 24_000, 12_000),
+            (1920, 800, 30_000, 12_000),
+        ] {
+            let select = |budget| {
+                shared_encode_rung_with_width(height, budget, AUDIO, |h| Some(width * h / height))
+            };
             let budget = shared_link_budget(link);
-            let rung = shared_encode_rung(height, budget).unwrap();
+            let rung = select(budget).unwrap();
             assert_eq!(rung.height, height);
             assert_eq!(rung.total_kbps, video + AUDIO);
             assert!(rung.peak_kbps <= budget);
-            assert_eq!(shared_encode_rung(height, rung.peak_kbps), Some(rung));
-            assert!(
-                shared_encode_rung(height, rung.peak_kbps - 1)
-                    .unwrap()
-                    .total_kbps
-                    < rung.total_kbps
-            );
+            assert_eq!(select(rung.peak_kbps), Some(rung));
+            assert!(select(rung.peak_kbps - 1).unwrap().total_kbps < rung.total_kbps);
             let mut options = TranscodeOptions {
                 target_height: height,
                 ..Default::default()

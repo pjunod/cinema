@@ -1640,7 +1640,9 @@ fn shared_auto_encode(
     audio: u32,
     hdr: bool,
 ) -> Option<crate::transcode::Rung> {
-    use crate::transcode::{shared_encode_rung_with_audio, LADDER_HEIGHTS, MIN_HEIGHT};
+    use crate::transcode::{
+        shared_encode_rung_with_audio, shared_encode_rung_with_width, LADDER_HEIGHTS, MIN_HEIGHT,
+    };
     let caps = q.caps_v2.as_ref()?;
     let floor = shared_encode_rung_with_audio(MIN_HEIGHT, u32::MAX, audio)?;
     let budget = budget
@@ -1656,7 +1658,10 @@ fn shared_auto_encode(
             });
             let mut height = ceiling;
             loop {
-                let rung = shared_encode_rung_with_audio(height, budget.min(rate_limit), audio)?;
+                let rung =
+                    shared_encode_rung_with_width(height, budget.min(rate_limit), audio, |h| {
+                        plurx_core::transcode::output_size(file, h).map(|(width, _)| width)
+                    })?;
                 let (width, height_px) = plurx_core::transcode::output_size(file, rung.height)?;
                 if caps.video_geometry_admission(
                     entry,
