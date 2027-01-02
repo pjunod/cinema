@@ -4134,6 +4134,59 @@ async fn sharing_source_preparation_uses_complete_live_file_and_real_principal_e
         preview["decision"]["ladder"][0]["peak_kbps"],
         limited.decision().shared_rung.expect("peak").peak_kbps
     );
+    // The selected audio may change between preview and execution. For
+    // the same video target, account for the final layout exactly once.
+    {
+        use plurx_core::playback::audio::{AudioAction, AudioDelivery};
+        use plurx_core::sharing_limits::SharedPlaybackLimits;
+        let height = limited.resolved_height();
+        let rung = crate::transcode::shared_encode_rung_with_audio(height, 20_000, 192)
+            .expect("AAC stereo preview");
+        let policy_for = |peak| {
+            super::super::shared_source_limits::SourcePolicy::plan(
+                &fixture.state,
+                SharedPlaybackLimits {
+                    max_bitrate_kbps: Some(peak),
+                    ..Default::default()
+                },
+                limited.file(),
+            )
+            .expect("convert")
+        };
+        let mut request = limited.request().clone();
+        let audio = |action| {
+            Some(AudioDelivery {
+                action,
+                downmix: None,
+                reason: "final track".into(),
+                source_index: None,
+            })
+        };
+        request.audio_delivery = audio(AudioAction::Encode {
+            codec: "aac".into(),
+            channels: 2,
+            layout: None,
+            bitrate_kbps: 192,
+            sample_rate: 48_000,
+        });
+        let check = |cap, request: &crate::transcode::SessionRequest| {
+            policy_for(cap).check_request(limited.file(), request, Some(rung))
+        };
+        check(rung.peak_kbps, &request).expect("preview fits exactly");
+        request.audio_delivery = audio(AudioAction::Copy {
+            codec: "ac3".into(),
+            channels: 6,
+        });
+        let final_peak = rung.peak_kbps - 192 + 640;
+        assert!(matches!(
+            check(final_peak - 1, &request),
+            Err(ApiError::Typed {
+                code: "sharing_limits_unsatisfiable",
+                ..
+            })
+        ));
+        check(final_peak, &request).expect("video plus copied audio fits exactly");
+    }
     let mut upgrade = original();
     upgrade.processed_upgrade = Some(true);
     assert!(matches!(
