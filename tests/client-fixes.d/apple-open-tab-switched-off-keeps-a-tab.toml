@@ -1,0 +1,9 @@
+# Encore hides every tab but the selected one, so switching the open tab off
+# left no tab for one update, and iOS 27.3 ended the app.
+[[fixes]]
+id = "apple.open-tab-switched-off-keeps-a-tab"
+commits = ["24010524fc72ffec95252ce5d9b0ac9429d3f2ff"]
+source = "clients/apple/Sources/HomeView.swift"
+source_anchor = "return tabs.contains(tab) ? tab : .home"
+test = "clients/apple/Tests/EncoreTouchScreensTests.swift"
+test_anchor = "func testFullScreenGoesWithItsPage() throws {"
