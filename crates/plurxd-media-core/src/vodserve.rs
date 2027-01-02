@@ -974,7 +974,8 @@ pub(crate) struct RetainedCandidateBinding {
     pub(crate) file_id: i64,
     pub(crate) audio_index: Option<i64>,
     pub(crate) audio_offset_ms: i64,
-    pub(crate) subtitle_burn: Option<i64>,
+    /// [`SessionRequest::burn_identity`]: the track and how its palette is read.
+    pub(crate) subtitle_burn: Option<(i64, bool)>,
     pub(crate) grade: plurx_core::transcode::OutputGrade,
     pub(crate) route: plurx_core::playback::candidate::CandidateRoute,
 }

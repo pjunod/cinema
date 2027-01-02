@@ -4,6 +4,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.*
+import tv.plurx.app.player.AcknowledgementState
 import tv.plurx.app.player.ActionAcknowledgement
 import tv.plurx.app.player.CodecPolicy
 import tv.plurx.app.player.ControlAction
@@ -225,6 +226,7 @@ internal class SharedControlChannel(
     var sequence = 0L; private set
     /** The last request sent, kept so an uncertain answer can be asked again exactly. */
     private var last: String? = null
+    private var lastWasCommit = false
     init {
         require(PlaybackControl.isUuid(clientInstanceId) && capabilities.isValid)
         require(bootstrap.url == "/api/v1/hls/${playback.sessionId}/control")
@@ -262,6 +264,7 @@ internal class SharedControlChannel(
         val text = body(sent, state, selection, acknowledgement)
         require(text.toByteArray().size <= 65_536)
         sequence = sent; last = text
+        lastWasCommit = acknowledgement?.state == AcknowledgementState.COMMITTED
         send(text, sent)
     }
     /**
@@ -292,7 +295,9 @@ internal class SharedControlChannel(
                     val after = answer.retryAfterMs ?: 500L
                     // A long deferral belongs to the next cadence sample. Never
                     // park the controller behind a remote retry interval.
-                    if (answer.reconnecting && after >= bootstrap.nextExchangeMs)
+                    // Commit deferrals are always scheduled by the owner:
+                    // its command lock must be free even for a short wait.
+                    if (answer.reconnecting && (lastWasCommit || after >= bootstrap.nextExchangeMs))
                         return SharedControlOutcome.Unavailable(reply.status, code)
                     delay(if (answer.reconnecting) after else after.coerceIn(250L, 5_000L))
                 }

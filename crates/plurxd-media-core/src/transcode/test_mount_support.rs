@@ -162,6 +162,7 @@ pub async fn with_full_scratch_budget_for_test(work: PathBuf, check_http: impl F
 
 pub(super) fn snapshot_probe_request() -> SessionRequest {
     SessionRequest {
+        subtitle_burn_pq: false,
         split_audio: false,
         vod_copy_layout: None,
         rolling_hls_layout: None,

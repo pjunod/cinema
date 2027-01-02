@@ -547,8 +547,8 @@ scope's explicitly tagged `observation_owner` progress faults can be withdrawn.
 Eligible sources are `client_preparing`, `media_waiting`, `owner_recovery_step`
 and `readiness_deadline_rungs_left`, in `preparing`/`buffering`/`recovering`, with
 `player_stopped=false`. Permission/server authority, stopped faults and other
-owners or intents remain. The native owner offers a nonblocking notice with
-explicit Try again / Close actions; the reducer supplies no transport effects
+owners or intents remain. The native owner raises a nonblocking notice with
+no actions, because the stream it is about goes on; the reducer supplies no transport effects
 or presentation/seek proof. The shared fixture exercises this event on all
 three clients.
 

@@ -198,6 +198,7 @@ pub(super) fn recently_added(item_columns: &str, ranked_columns: &str) -> Stmt {
              ), ranked AS ( \
                  SELECT {item_columns}, show.title AS rail_show_title, \
                         season.poster_path AS rail_season_poster, \
+                        show.backdrop_path AS rail_show_backdrop, \
                         ROW_NUMBER() OVER (PARTITION BY CASE \
                             WHEN i.kind = 'episode' AND show.id IS NOT NULL \
                             THEN 'show:' || show.id ELSE 'item:' || i.id END \
@@ -210,6 +211,7 @@ pub(super) fn recently_added(item_columns: &str, ranked_columns: &str) -> Stmt {
                    AND i.added_at >= COALESCE((SELECT added_at FROM cut), -9223372036854775808) \
              ) \
              SELECT {ranked_columns}, r.rail_show_title, r.rail_season_poster, \
+                    r.rail_show_backdrop, \
                     EXISTS (SELECT 1 FROM cut) AS rail_window_cut \
              FROM ranked r WHERE r.rail_rank = 1 \
              ORDER BY r.added_at DESC, r.id DESC LIMIT @limit@"
@@ -223,6 +225,7 @@ pub(super) fn next_up(item_columns: &str) -> Stmt {
         format!(
             "SELECT {item_columns}, show.title AS rail_show_title, \
                     season.poster_path AS rail_season_poster, \
+                    show.backdrop_path AS rail_show_backdrop, \
                     MIN(season.season_number*100000 + e.episode_number) AS ord \
              {NEXT_UP_FROM}"
         ),
@@ -276,9 +279,9 @@ pub(super) fn jellyfin_next_up_ids() -> String {
 /// continue-watching, `rail_key_text` (show sort title) for next-up. Rows
 /// that tie on a rail's key were in no defined order before this statement
 /// and are in none now. Columns: `rail`, `rail_key_int`, `rail_key_text`,
-/// then the item columns, `rail_show_title`, `rail_season_poster`, the four
-/// `watch_*` columns (NULL on next-up rows) and `ord` (NULL on
-/// continue-watching rows).
+/// then the item columns, `rail_show_title`, `rail_season_poster`,
+/// `rail_show_backdrop`, the four `watch_*` columns (NULL on next-up rows) and
+/// `ord` (NULL on continue-watching rows).
 pub(super) fn progress_rails(in_progress_columns: &str, next_up_columns: &str) -> Stmt {
     Stmt::new(
         format!(
@@ -286,6 +289,7 @@ pub(super) fn progress_rails(in_progress_columns: &str, next_up_columns: &str) -
                  SELECT 0 AS rail, w.updated_at AS rail_key_int, NULL AS rail_key_text, \
                         {in_progress_columns}, show.title AS rail_show_title, \
                         season.poster_path AS rail_season_poster, \
+                        show.backdrop_path AS rail_show_backdrop, \
                         w.position_ms AS watch_position_ms, \
                         w.duration_ms AS watch_duration_ms, \
                         w.watched AS watch_watched, w.updated_at AS watch_updated_at, \
@@ -303,6 +307,7 @@ pub(super) fn progress_rails(in_progress_columns: &str, next_up_columns: &str) -
                  SELECT 1 AS rail, NULL AS rail_key_int, show.sort_title AS rail_key_text, \
                         {next_up_columns}, show.title AS rail_show_title, \
                         season.poster_path AS rail_season_poster, \
+                        show.backdrop_path AS rail_show_backdrop, \
                         NULL AS watch_position_ms, NULL AS watch_duration_ms, \
                         NULL AS watch_watched, NULL AS watch_updated_at, \
                         MIN(season.season_number*100000 + e.episode_number) AS ord \
@@ -337,7 +342,7 @@ mod tests {
         db.execute_batch(
             "CREATE TABLE items(id INTEGER PRIMARY KEY, kind TEXT, parent_id INTEGER,
                                 season_number INTEGER, episode_number INTEGER, title TEXT,
-                                sort_title TEXT, poster_path TEXT);
+                                sort_title TEXT, poster_path TEXT, backdrop_path TEXT);
              CREATE TABLE watch_state(user_id INTEGER, item_id INTEGER, watched INTEGER,
                                       position_ms INTEGER, PRIMARY KEY(user_id, item_id));
              INSERT INTO items(id, kind, parent_id, season_number, episode_number, sort_title) VALUES
@@ -379,7 +384,7 @@ mod tests {
         let mut next = |user| {
             statement
                 .query_map([user, 20], |row| {
-                    Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(4)?))
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(5)?))
                 })
                 .expect("next up rows")
                 .collect::<Result<Vec<_>, _>>()

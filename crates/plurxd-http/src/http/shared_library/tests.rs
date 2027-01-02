@@ -772,6 +772,51 @@ async fn sharing_source_artwork_outlasts_the_short_peer_deadline() {
     }
 }
 
+/// The first viewer of a poster is the one who orders it. The Source used to
+/// send that viewer away at once with "ask again in two seconds"; the page asks
+/// once more and then leaves the space blank.
+#[tokio::test]
+async fn sharing_source_answers_the_viewer_who_ordered_a_poster_with_that_poster() {
+    use plurx_core::sharing_artwork::{ArtVariant, SourceArtReference};
+    let _serial = BODY_FIXTURES.lock().await;
+    let _art_serial = super::super::shared_artwork::ART_FIXTURES.lock().await;
+    let (fixture, key, resource) = art_fixture().await;
+    super::super::images::write_test_image(
+        &fixture.state.artwork_dir.join("fixture.png"),
+        "color=c=blue:s=640x960",
+        &["-frames:v", "1"],
+    );
+    let poster = SourceArtReference {
+        variant: ArtVariant::W300,
+        ..resource.reference_unverified().expect("closed reference")
+    };
+    let poster = key.issue_art(&poster, clock_ms()).expect("poster");
+    let request = Request::builder()
+        .uri(format!("/sharing/v1/art/{}", poster.as_str()))
+        .header(
+            "authorization",
+            format!("CinemaShare {}", fixture.secret.expose()),
+        )
+        .body(Body::empty())
+        .expect("art request");
+    let answer = sharing::peer_router(fixture.state.clone()).oneshot(request);
+    let worker = async {
+        while !super::super::images::run_artwork_worker(&fixture.state)
+            .await
+            .expect("worker pass")
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    let (response, ()) = tokio::join!(answer, worker);
+    let response = response.expect("art answer");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(!to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("poster bytes")
+        .is_empty());
+}
+
 #[tokio::test]
 async fn sharing_artwork_blocked_http1_http2_bytes_own_their_lease_without_a_monitor() {
     use plurx_core::sharing_artwork::ArtVariant;
@@ -797,15 +842,18 @@ async fn sharing_artwork_blocked_http1_http2_bytes_own_their_lease_without_a_mon
             panic!("current source artwork snapshot absent");
         };
         assert_eq!(snapshot.filename(), "fixture.png");
-        let asset = super::super::images::shared_artwork_asset(
-            &fixture.state,
-            &snapshot,
-            &secret_hash(SecretDomain::Grant, &fixture.secret),
-            super::super::shared_artwork::ArtBodyLease::source(false).expect("lease"),
-        )
-        .await
-        .expect("opened image")
-        .expect("original exists");
+        let super::super::images::SharedArtwork::Ready(asset) =
+            super::super::images::shared_artwork_asset(
+                &fixture.state,
+                &snapshot,
+                &secret_hash(SecretDomain::Grant, &fixture.secret),
+                super::super::shared_artwork::ArtBodyLease::source(false).expect("lease"),
+            )
+            .await
+            .expect("opened image")
+        else {
+            panic!("original exists");
+        };
         assert!(asset.still_current().await);
         drop(asset);
         assert!(
@@ -3113,6 +3161,74 @@ async fn sharing_continue_http_keeps_offline_groups_separate_without_stale_title
         .expect("logout");
     let (status, _) = call("/api/v1/shared/continue-watching".into()).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+/// A Source that does not answer in time was not found to refuse anything: the
+/// body is withheld, and the page is told to ask again. A lost assignment is a
+/// refusal and says no such thing.
+#[tokio::test]
+async fn sharing_receiver_tells_a_late_source_proof_from_a_refused_one() {
+    let _serial = BODY_FIXTURES.lock().await;
+    let (state, user, imports) = two_offline_sources().await;
+    let summary = state
+        .store
+        .sharing_imports()
+        .await
+        .expect("imports")
+        .into_iter()
+        .find(|import| import.id == imports[0])
+        .expect("import");
+    let source = receiver_scope(
+        &summary,
+        vec![source_id("12").expect("ID")],
+        Vec::new(),
+        Vec::new(),
+    )
+    .expect("scope");
+    let authority = ReceiverContentAuthority {
+        access: ReceiverAccess::Viewer,
+        hash: plurx_core::auth::hash_token(OFFLINE_VIEWER_TOKEN),
+        user,
+        scopes: vec![source.scope.clone()],
+        sources: vec![source],
+    };
+    let retry_after = |failure: ContentProofFailure| {
+        let response = failure.refusal().into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        response
+            .headers()
+            .get(axum::http::header::RETRY_AFTER)
+            .cloned()
+    };
+    let late = receiver_content_current(&state, &authority)
+        .await
+        .expect_err("nobody answers for this Source");
+    assert_eq!(late, ContentProofFailure::Outage("source_scope"));
+    assert_eq!(retry_after(late).expect("asks again"), "1");
+    // Every scope check is in use: that says nothing about this grant either.
+    let mut held = Vec::new();
+    while let Some(permit) = state
+        .sharing
+        .scope_permit_within(std::time::Duration::ZERO)
+        .await
+    {
+        held.push(permit);
+    }
+    assert_eq!(
+        receiver_content_current(&state, &authority).await,
+        Err(ContentProofFailure::Outage("source_scope_busy"))
+    );
+    drop(held);
+    state
+        .store
+        .assign_share_viewers(imports[0], 2, Vec::new(), 2000)
+        .await
+        .expect("remove assignment");
+    let refused = receiver_content_current(&state, &authority)
+        .await
+        .expect_err("the assignment is gone");
+    assert_eq!(refused, ContentProofFailure::Refused);
+    assert_eq!(retry_after(refused), None);
 }
 
 /// The Source's own batch route, without the pinned connection in between.

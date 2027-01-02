@@ -10,11 +10,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 LEDGERS = (
-    (ROOT / "vendor/hiqlite/PLURX-PATCH.md", 48),
+    (ROOT / "vendor/hiqlite/PLURX-PATCH.md", 49),
     (ROOT / "vendor/hiqlite-wal/PLURX-PATCH.md", 8),
 )
 
-NUMBER_WORDS = {8: "eight", 48: "forty-eight"}
+NUMBER_WORDS = {8: "eight", 49: "forty-nine"}
 
 # A path a row bullet names, relative to the vendored crate root, written in
 # backticks: `src/writer.rs`, `Cargo.toml`. A repository path such as

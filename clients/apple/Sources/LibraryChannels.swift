@@ -1113,6 +1113,9 @@ struct LibraryChannelsView: View {
                     #endif
                 }
                 .diagnosticReportHost(owner: "channel-player")
+                #if os(tvOS)
+                .ownsCoverFocus()
+                #endif
                 #if os(iOS)
                 // Channels switched off on the server. A tab that goes keeps
                 // its page for as long as full screen covers it.
@@ -1126,7 +1129,7 @@ struct LibraryChannelsView: View {
         }
         .onAppear { channelNavigation.setOrder(scope: "library-channels", keys: encoreLayout ? [] : ["channel:layout"], columns: 1) }
         .remoteScope("library-channels")
-        .background(RemoteOwnedPresentationProbe(navigation: channelNavigation, token: channelOwner, scope: "library-channels"))
+        .background(RemoteOwnedPresentationProbe(navigation: channelNavigation, token: channelOwner, scope: "library-channels", isTabPage: true))
         .remoteChoicePresentation(isPresented: $showingLayout, scope: "library-channels:layout") {
             RemoteChoicePanel(scope: "library-channels:layout", title: "Layout",
                               choices: LibraryChannelLayout.choices(current: tvLayout) { tvLayout = $0 })

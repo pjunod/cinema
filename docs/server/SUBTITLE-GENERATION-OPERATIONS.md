@@ -98,8 +98,14 @@ the recording was the cause and the GPU stays in use. The node log names the
 reason:
 
 ```
+speech engine did not finish  device=vulkan status=signal: 6 (SIGABRT) last=…
 GPU speech engine failed; retrying on the CPU engine  device=vulkan model=small reason=accelerator_inference_failed
 ```
+
+`accelerator_inference_killed` means something else ended it with SIGKILL: most
+likely the system, because the server ran out of memory, or an admin from
+Activity. The GPU is then tried again after 10 minutes. After the third kill
+since the last successful verification or restart it stays out of use, as above.
 
 **Seeing the choice.** No settings page shows it yet. As an admin, read the
 `subtitle_speech_engine` item of `GET /api/v1/developer/readiness`: both
@@ -111,7 +117,7 @@ cannot be used, or is not proved yet, has one of these reasons:
 | `gpu_verification_pending`, `interrupted` | The proof has not finished; it runs by itself |
 | `hardware_session_unavailable` | Playback holds every hardware session; the proof is tried again later |
 | `hardware_sessions_disabled` | The node allows no hardware sessions |
-| `gpu_self_test_failed` | The engine or driver failed the proof; the log line `GPU speech engine failed its self-test` says how |
+| `gpu_self_test_failed` | The engine or driver failed the proof; the log lines `speech engine did not finish` and `GPU speech engine failed its self-test` say how |
 | `gpu_write_confinement_unavailable` | The kernel, or the container's seccomp profile, does not offer Landlock ABI 3 |
 
 Design, measurements and open work:

@@ -691,7 +691,6 @@ struct SwiftUIViewerDestinationHost: View {
                     .frame(width: max(0, geometry.size.width - railWidth),
                            height: max(0, geometry.size.height - headerHeight - bottomHeight))
                     .offset(x: railWidth, y: headerHeight)
-                    .disabled(expanded)
                     .allowsHitTesting(!expanded)
                     .accessibilityHidden(expanded)
                     #if os(tvOS)
@@ -771,6 +770,11 @@ struct SwiftUIViewerDestinationHost: View {
                 Tab(tabTitle(tab), systemImage: tab.symbol, value: tab) {
                     root(tab)
                         .id(tab)
+                        // On the page, never around the tab view. UIKit reports
+                        // the tab that took focus from a timer, and SwiftUI then
+                        // reads the tab list's environment outside an update. It
+                        // traps there if `disabled` is still waiting to be read.
+                        .disabled(expanded)
                         #if os(tvOS)
                         .padding(.top, barInset(tab))
                         #endif

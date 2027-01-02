@@ -1960,6 +1960,7 @@ mod tests {
             &user.password_hash,
         ));
         let mut request = SessionRequest {
+            subtitle_burn_pq: false,
             split_audio: false,
             vod_copy_layout: None,
             rolling_hls_layout: None,

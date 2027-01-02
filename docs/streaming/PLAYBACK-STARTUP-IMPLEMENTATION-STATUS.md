@@ -178,8 +178,8 @@ without speculative read-ahead and retains its cumulative 128 MiB bound.
 Finite quota pacing uses the existing verified group-pause owner; actual reads
 and Store failures continue spending active time. The native observer's original deadline now concludes `observation_unavailable`
 when fresh decode/clock progress conflicts with silent callbacks. It withdraws
-only exact owner/generation/intent observational claims and offers a nonblocking
-Try again / Close notice. It neither pauses playback nor certifies presentation
+only exact owner/generation/intent observational claims and raises a
+nonblocking notice. It neither pauses playback nor certifies presentation
 or seek landing; genuine freezes and authoritative failures retain their owners.
 Web syntax and Swift model type-checks passed; regression execution remains
 pending. The final source review closed all seven findings on the bound commit

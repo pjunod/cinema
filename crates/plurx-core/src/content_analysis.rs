@@ -10,9 +10,10 @@ use serde::{Deserialize, Serialize};
 pub const INDEX_RETRY_BASE_MS: i64 = 30 * 60 * 1_000;
 pub const INDEX_RETRY_MAX_MS: i64 = 24 * 60 * 60 * 1_000;
 pub const INDEX_RETRY_WINDOW_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
-/// 2: a retry after `index_budget_exceeded` is budgeted from what the failed
-/// attempt measured, and a retryable row past its window is terminal. Budget
-/// failures recorded under 1 are due once more, in a fresh window.
+/// 2: a retry after `index_budget_exceeded` was budgeted from what the failed
+/// attempt measured (a pass is now extended while it progresses instead), and
+/// a retryable row past its window is terminal. Budget failures recorded under
+/// 1 are due once more, in a fresh window.
 /// 3: an index pipe killed from outside (SIGKILL) is transient.
 /// 4: so is a metadata or packet probe killed from outside. Revision 3
 /// recorded those as terminal process failures; they are due once more.

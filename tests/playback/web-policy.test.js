@@ -3671,6 +3671,7 @@ test("the stall-recovery prompt stops the player before it raises", () => {
     "PLAYER", "document", "pausePlaybackInternally", "stopPlayerTimers",
     "retireHlsTerminalAttempt", "raisePlaybackSurface", "clientLog",
     [
+      "function playbackSurfaceStep(){} function playbackSurfaceGeneration(){return null;}",
       shippedSource("playbackStallActions"),
       shippedSource("playbackExhaustedActions"),
       shippedSource("finishPlaybackSeekTelemetry"),
@@ -4738,7 +4739,7 @@ asyncTest("a burn session-open refusal reaches the surface as a refused change",
       "function cancelPendingSeek(){}",
       "function notifyPlaybackControl(){}",
       shippedSource("playbackChangeRecipeKey"),
-      shippedSource("requestPlaybackMediaChange"),shippedSource("executePlaybackMediaChange"),
+      shippedSource("returnToAttachedAttempt"),shippedSource("requestPlaybackMediaChange"),shippedSource("executePlaybackMediaChange"),
       shippedSource("beginPlaybackPreparation"),
       shippedSource("burnSub"),
       "return {burnSub};",
@@ -6191,6 +6192,15 @@ test("every web transcode reopen preserves the decision's HDR10 request", () => 
 
   player.requestHdr10 = false;
   assert.equal("hdr10" in transcodeOpts(30, 3), false);
+});
+
+test("the choice of HDR-authored image subtitles is off until saved and rides every session", () => {
+  const saved = (value) => new PlaybackContextFunction(
+    "localStorage", [shippedSource("imageSubtitlesForHdr"), "return imageSubtitlesForHdr();"].join("\n"),
+  )({ getItem: (key) => (key === "plurx.pgsHdrColors" ? value : null) });
+  assert.equal(saved("1"), true);
+  assert.equal(saved(null), false);
+  assert.match(SHIPPED_UI, /imageSubtitlesForHdr\(\)\) body\.subtitle_burn_pq=true;/);
 });
 
 test("HDR10 Auto leaves the cold-start height to the grade-aware server", () => {

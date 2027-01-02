@@ -128,11 +128,12 @@ internal fun readPGSOverlayManifestResponse(response: Response<ResponseBody>): P
 internal class RetrofitPGSOverlaySource(
     private val api: () -> PlurxApi,
     private val fileContext: PlaybackFileContext? = null,
+    private val hdrColors: () -> Boolean = { false },
 ) : PGSOverlaySource<Bitmap> {
     override suspend fun manifest(fileId: Long, index: Long): PGSOverlayManifestFetch {
         val context = fileContext ?: PlaybackFileContext.local(fileId)
         context.localId(fileId)
-        return readPGSOverlayManifestResponse(api().pgsOverlayManifestForContext(context, index))
+        return readPGSOverlayManifestResponse(api().pgsOverlayManifestForContext(context, index, hdrColors()))
     }
 
     override suspend fun image(
@@ -206,6 +207,7 @@ internal fun AndroidPGSOverlayController(
     scope: CoroutineScope,
     fileId: Long,
     fileContext: PlaybackFileContext = PlaybackFileContext.local(fileId),
+    hdrColors: () -> Boolean = { false },
     sourcePositionMs: () -> Long,
     isPlaying: () -> Boolean,
     playbackSpeed: () -> Float,
@@ -213,7 +215,7 @@ internal fun AndroidPGSOverlayController(
     onStatus: (PGSOverlayStatus) -> Unit,
     onFailure: (String) -> Unit,
 ): PGSOverlayController<Bitmap> = PGSOverlayController(
-    source = RetrofitPGSOverlaySource(api, fileContext),
+    source = RetrofitPGSOverlaySource(api, fileContext, hdrColors),
     scope = scope,
     fileId = fileId,
     sourcePositionMs = sourcePositionMs,

@@ -140,6 +140,10 @@ pub(crate) struct SharingManager {
     wake: SharingWake,
     pub(crate) receiver_recovery: Mutex<ReceiverRecoveryStatus>,
 }
+/// How long the Source has to prove one scope: its handler's own second
+/// (`http::shared_library::current_scope`) plus dialling it. A bound equal to
+/// the handler's would call every slow answer an unreachable Source.
+pub(crate) const SCOPE_PROOF_BOUND: Duration = Duration::from_secs(3);
 /// How long the listener loop waits between looks while sharing is off,
 /// unqualified or failed. A local enable cuts it short; the bound is for an
 /// enable written on another node and for retrying a failed bind or TLS open.
@@ -2567,13 +2571,15 @@ impl SharingManager {
     }
 
     /// The peer dial for an artwork read already authorized by
-    /// [`Self::artwork_authority`].
-    pub async fn fetch_artwork(
+    /// [`Self::artwork_authority`]. `room` reserves the bytes of the picture
+    /// once the Source has it ([`crate::sharing_client::PeerConnection::artwork`]).
+    pub async fn fetch_artwork<T>(
         &self,
         state: &AppState,
         reference: &plurx_core::sharing_artwork::ReceiverArtReference,
         import: &plurx_core::sharing::StoredImport,
-    ) -> Result<crate::sharing_client::PeerArtwork, crate::sharing_client::PeerError> {
+        room: impl std::future::Future<Output = T>,
+    ) -> Result<(crate::sharing_client::PeerArtwork, T), crate::sharing_client::PeerError> {
         use crate::sharing_client::{PeerConnection, PeerError};
         tokio::time::timeout(Duration::from_secs(5), async {
             let summary = &import.summary;
@@ -2592,7 +2598,7 @@ impl SharingManager {
             let (mut peer, _) =
                 PeerConnection::verified(self, &summary.endpoints, &expected).await?;
             self.ensure_current(state, summary).await?;
-            peer.artwork(&credentials.credential, &reference.source)
+            peer.artwork(&credentials.credential, &reference.source, room)
                 .await
         })
         .await
@@ -2606,15 +2612,16 @@ impl SharingManager {
         captured: &plurx_core::store::sharing_catalogue::ReceiverCatalogueScope,
         items: Vec<plurx_core::sharing_catalogue_details::SourceScopeItem>,
         files: Vec<plurx_core::sharing_catalogue_details::SourceScopeFile>,
-    ) -> bool {
-        let Ok(permit) = self.scope_control.clone().try_acquire_owned() else {
-            return false;
-        };
-        matches!(
-            self.scope_proof(state, permit, captured, items, files)
-                .await,
-            Ok(true)
-        )
+    ) -> Result<bool, crate::sharing_client::PeerError> {
+        let permit = self
+            .scope_control
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| crate::sharing_client::PeerError::Busy {
+                retry_after_secs: 1,
+            })?;
+        self.scope_proof(state, permit, captured, items, files)
+            .await
     }
     /// Waits up to `wait` for scope-control capacity. `None` means the Source
     /// scope checks are saturated, which says nothing about the grant.
@@ -2640,7 +2647,7 @@ impl SharingManager {
     ) -> Result<bool, crate::sharing_client::PeerError> {
         use crate::sharing_client::{PeerConnection, PeerError};
         use plurx_core::{sharing::SharingIdentity, sharing_catalogue_details::SourceScopeRequest};
-        tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::time::timeout(SCOPE_PROOF_BOUND, async {
             let import = state
                 .store
                 .sharing_import(captured.import_id)

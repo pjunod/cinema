@@ -11,7 +11,7 @@ struct SharedPlaybackContinuation {
     let fileId: String
     let revision: String?
     let positionMs: Int
-    let ask: SharedPlaybackAsk
+    var ask: SharedPlaybackAsk
 
     /// A start that failed, asked for again exactly as it was.
     init(retrying plan: SharedPlaybackPlan) {
@@ -328,6 +328,9 @@ final class EncoreSharedIntents: ObservableObject {
     private var transport: Task<Void, Never>?
     private var change: Task<Void, Never>?
 
+    /// Forgets the presses not yet made: something newer is moving the player.
+    func dropTransport() { seekTarget = nil; playTarget = nil }
+
     func seek(to positionMs: Int) { seekTarget = max(0, positionMs); run() }
     func play(_ playing: Bool) { playTarget = playing; run() }
 
@@ -454,6 +457,9 @@ struct EncoreSharedPlayerScreen: View {
     @State private var repeatCount = 0
     @State private var lastMoveAt = 0.0
     @StateObject private var timelineHold = PlayerTimelineHoldRepeater()
+    @StateObject private var selectHold = PlayerSelectHold()
+    /// A skip back made by hand offers the replay hint.
+    @State private var skippedBackAt: Date?
     @FocusState private var focused: PlayerControl?
     #endif
 
@@ -468,7 +474,7 @@ struct EncoreSharedPlayerScreen: View {
                  planned: controller.plan != nil, started: started, attached: controller.playback != nil, lost: lost)
     }
     private var playing: Bool { intents.playTarget ?? controller.playing }
-    private var shownMs: Int { intents.seekTarget ?? positionMs }
+    private var shownMs: Int { intents.seekTarget ?? controller.subtitleReplaySeekMs ?? positionMs }
     private var placeMs: Int { started ? positionMs : Int(opened.subject.resumeMs) }
 
     var body: some View {
@@ -533,12 +539,21 @@ struct EncoreSharedPlayerScreen: View {
         }
         .task(id: controller.notice) { await showNotice() }
         .task(id: hideGeneration) { await hideWhenIdle() }
-        .onChange(of: controller.playing) { _, _ in reveal() }
+        .onChange(of: controller.playing) { _, _ in
+            // A replay hid the chrome to show the picture, then resumed.
+            if controller.subtitleReplay.isActive && !chromeVisible { return }
+            reveal()
+        }
+        .onChange(of: controller.subtitleReplaySeekMs) { _, target in
+            if target == nil, controller.playback != nil { positionMs = controller.currentPositionMs() }
+        }
         .onChange(of: panel) { _, _ in hideGeneration &+= 1 }
         .onChange(of: scrubbing) { _, _ in hideGeneration &+= 1 }
         .onChange(of: phase) { _, phase in phaseChanged(phase) }
         #if os(tvOS)
-        .playerRemoteAdapter(.root, state: inputState, apply: apply, timelineHold: timelineHold)
+        .playerRemoteAdapter(.root, state: inputState, apply: apply, timelineHold: timelineHold, selectHold: selectHold,
+                             // Chrome that hid in mid-press would take the pressed button, and the hold with it.
+                             selectHoldBegan: { if chromeVisible { hideGeneration &+= 1 } })
         .defaultFocus($focused, phase == .playing ? .playPause : .retry, priority: .userInitiated)
         .onChange(of: focused) { old, control in
             if let opener = EncorePlayerAbout.returning(from: old, to: control, opener: lastControl) {
@@ -597,7 +612,17 @@ struct EncoreSharedPlayerScreen: View {
         // title must remain visible when the viewer brings the controls up.
         VStack(spacing: 0) {
             if controller.reconnecting { EncoreSharedReconnectBanner(server: facts.server) }
+            #if os(tvOS)
+            ZStack {
+                if chromeVisible { chrome.transition(.opacity) }
+                GeometryReader { frame in
+                    SubtitleReplayOverlay(label: controller.subtitleReplay.pillLabel, concealed: false,
+                                          topInset: chromeVisible ? headerBottom - frame.frame(in: .global).minY : 0)
+                }
+            }
+            #else
             if chromeVisible { chrome.transition(.opacity) }
+            #endif
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         if !controller.reconnecting, let message = passingMessage {
@@ -724,12 +749,16 @@ struct EncoreSharedPlayerScreen: View {
             }
             Spacer()
             VStack(alignment: .leading, spacing: 8) {
+                if let since = skippedBackAt, !controller.subtitleReplay.isActive {
+                    SubtitleReplayHint(since: since) { skippedBackAt = nil }
+                }
                 if durationMs > 0 {
                     HStack(spacing: 28) {
                         PlayerTVTime(milliseconds: pendingMs ?? shownMs).accessibilityIdentifier("player-position")
                         PlayerTVTimeline(positionMs: shownMs, pendingMs: pendingMs, durationMs: durationMs, previews: previews.none,
                                          focusedControl: $focused, timelineHold: timelineHold,
-                                         inputState: inputState, applyPlayerInputOutcome: apply)
+                                         inputState: inputState, applyPlayerInputOutcome: apply,
+                                         replayRange: controller.subtitleReplay.state.map { $0.startMs...max($0.startMs, $0.originMs) })
                             .layoutPriority(1)
                         PlayerTVTime(milliseconds: max(durationMs - (pendingMs ?? shownMs), 0), remaining: true)
                     }
@@ -737,6 +766,7 @@ struct EncoreSharedPlayerScreen: View {
                 }
                 HStack(spacing: 12) {
                     HStack(spacing: 8) {
+                        SubtitleReplayButton(replay: { _ = startSubtitleReplay() }, focus: $focused)
                         transport(.back30); transport(.back10); transport(.playPause); transport(.forward10); transport(.forward30)
                     }
                     Spacer(minLength: 8)
@@ -842,7 +872,31 @@ struct EncoreSharedPlayerScreen: View {
         reveal()
     }
 
-    private func skip(_ seconds: Double) { seek(to: shownMs + Int(seconds * 1000)) }
+    private func skip(_ seconds: Double) {
+        seek(to: shownMs + Int(seconds * 1000))
+        #if os(tvOS)
+        skippedBackAt = seconds < 0 ? Date() : nil
+        #endif
+    }
+
+    #if os(tvOS)
+    /// "What was that?": the transport button and a held Select. False when
+    /// there was nothing to replay.
+    private func startSubtitleReplay() -> Bool {
+        guard phase == .playing,
+              controller.startSubtitleReplay(positionMs: shownMs, preferredLanguage: model.subLang,
+                                             choosingSubtitles: intents.changing == Self.changingSubtitles)
+        else { return false }
+        intents.dropTransport()
+        timelineHold.cancel()
+        pendingMs = nil
+        scrubbing = false
+        hide()
+        return true
+    }
+    #endif
+
+    private static let changingSubtitles = "Changing the subtitles"
 
     private func seek(to target: Int) {
         let limit = durationMs > 0 ? durationMs : Int.max
@@ -857,15 +911,22 @@ struct EncoreSharedPlayerScreen: View {
 
     private func choose(_ choice: EncoreSharedChoices.Subtitle) {
         switch choice {
-        case .off: change("Changing the subtitles", SharedDirectedChange(subtitleIndex: .some(nil)))
-        case .track(let index): change("Changing the subtitles", SharedDirectedChange(subtitleIndex: .some(index)))
+        case .off:
+            controller.viewerChoseSubtitles()
+            change(Self.changingSubtitles, SharedDirectedChange(subtitleIndex: .some(nil)))
+        case .track(let index):
+            controller.viewerChoseSubtitles()
+            change(Self.changingSubtitles, SharedDirectedChange(subtitleIndex: .some(index)))
         case .made(let asset):
             guard !controller.player.isExternalPlaybackActive else {
                 asked = asset
                 afterPanel = { confirmingLocal = true }
                 return
             }
-            intents.change("Changing the subtitles") { [controller] in await controller.selectCaption(asset) }
+            intents.change(Self.changingSubtitles) { [controller] in
+                await controller.viewerChoseMadeCaptions()
+                await controller.selectCaption(asset)
+            }
         case .more: captions.more()
         case .shift(let step): captions.offsetMs = min(10_000, max(-10_000, captions.offsetMs + step))
         }
@@ -996,6 +1057,7 @@ struct EncoreSharedPlayerScreen: View {
         withAnimation(.easeOut(duration: 0.2)) { chromeVisible = false }
         #if os(tvOS)
         focused = nil
+        skippedBackAt = nil
         Task { @MainActor in
             await Task.yield()
             if !chromeVisible, phase == .playing { focused = .reveal }
@@ -1032,6 +1094,7 @@ struct EncoreSharedPlayerScreen: View {
             #if os(tvOS)
             pendingMs = nil
             timelineHold.cancel()
+            skippedBackAt = nil
             #endif
         }
         reveal()
@@ -1084,8 +1147,12 @@ struct EncoreSharedPlayerScreen: View {
         case .reveal: revealFromRemote()
         case .focusRow, .activate, .menuFocus, .ignore: return false
         case .focusMarkerOrIgnore: break
-        // SUBTITLE-REPLAY: not built for the shared-library player yet (docs/clients/SUBTITLE-REPLAY.md §5)
-        case .replay: return false
+        case .replay:
+            #if os(tvOS)
+            return startSubtitleReplay()
+            #else
+            return false
+            #endif
         case .focusTransport: focusTransport()
         case .togglePlay: togglePlay()
         case .skip:

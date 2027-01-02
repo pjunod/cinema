@@ -1464,6 +1464,11 @@ data class CreateSessionReq(
      */
     val subtitle_burn: Int? = null,
     /**
+     * The viewer says image tracks are authored for HDR. Sent without a burn
+     * too: the server can switch this playback to one later.
+     */
+    val subtitle_burn_pq: Boolean? = null,
+    /**
      * Acknowledge that the plan selected before this request already delivers
      * SDR. This lets an HDR source keep its forced bitmap subtitle when the
      * base transcode was already tone-mapping; it is never sent for an HDR

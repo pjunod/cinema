@@ -115,7 +115,7 @@ private let customizeHomeShortcutHelp = "A shortcut can be a library, Live TV, R
 extension View {
     func customizeHomePresentation(isPresented: Binding<Bool>, model: AppModel) -> some View {
         #if os(tvOS)
-        fullScreenCover(isPresented: isPresented) { CustomizeHomeView().environmentObject(model) }
+        fullScreenCover(isPresented: isPresented) { CustomizeHomeView().environmentObject(model).ownsCoverFocus() }
         #else
         sheet(isPresented: isPresented) {
             CustomizeHomeView()

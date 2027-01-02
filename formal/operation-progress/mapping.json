@@ -227,7 +227,7 @@
         "anchor": "Query::Transaction(req) => {",
         "scope": "arm",
         "item": "fn spawn_writer > arm",
-        "item_sha256": "0338c602549f05cbcad347ee0cd0c88677d923aec446b5dc7799ad748304f3d6"
+        "item_sha256": "1de8967489d7617b6d7861828c6040cb606341feabaed12ef4801a283c6cd252"
       },
       {
         "table": "28 library completion conditional update",

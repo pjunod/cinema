@@ -442,9 +442,22 @@ impl ChildPauseGuard {
         active_budget: Duration,
         work: impl std::future::Future<Output = io::Result<T>>,
     ) -> io::Result<T> {
+        self.run_group_while(process_id, active_budget, || None, work)
+            .await
+    }
+
+    /// [`Self::run_group`], asking `more` whenever the active budget is spent:
+    /// what it grants extends the budget, and `None` ends the group.
+    pub async fn run_group_while<T>(
+        &self,
+        process_id: u32,
+        active_budget: Duration,
+        more: impl FnMut() -> Option<Duration>,
+        work: impl std::future::Future<Output = io::Result<T>>,
+    ) -> io::Result<T> {
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (process_id, active_budget, work);
+            let _ = (process_id, active_budget, more, work);
             Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "source pause needs Linux group verification",
@@ -457,7 +470,8 @@ impl ChildPauseGuard {
             let mut changes = controller.subscribe();
             let mut ticks = tokio::time::interval(Duration::from_millis(100));
             let started = controller.credit_snapshot();
-            let wall = controller.hard_deadline(active_budget);
+            let mut wall = controller.hard_deadline(active_budget);
+            let (mut active_budget, mut more) = (active_budget, more);
             let mut stop_sent = false;
             let mut stop_revision = None;
             let mut acknowledged_revision = None;
@@ -508,6 +522,12 @@ impl ChildPauseGuard {
                 // was not polled. A later finite hold cannot erase that spent
                 // active time merely because credit is active now.
                 if observed.at >= active_deadline {
+                    if let Some(granted) = more().filter(|granted| !granted.is_zero()) {
+                        active_budget = active_budget.saturating_add(granted);
+                        wall += granted;
+                        inspect_group = true;
+                        continue;
+                    }
                     #[cfg(any(test, feature = "fixtures"))]
                     controller.record_child_active_timeout(
                         self.child,
@@ -527,7 +547,15 @@ impl ChildPauseGuard {
                     // A timer built with older credit can wake after a hold
                     // begins. Check fresh accounting before any group I/O.
                     ()=tokio::time::sleep_until(active_deadline),if !observed.accruing=>false,
-                    ()=tokio::time::sleep_until(wall)=>return Err(io::Error::new(io::ErrorKind::TimedOut,"source child paused wall age exhausted")),
+                    ()=tokio::time::sleep_until(wall)=>{
+                        // With no pause left both deadlines fall together, and
+                        // a spent active budget is the one `more` may extend.
+                        let now = controller.credit_snapshot();
+                        if now.at < now.active_deadline(started, active_budget) {
+                            return Err(io::Error::new(io::ErrorKind::TimedOut,"source child paused wall age exhausted"));
+                        }
+                        false
+                    }
                     result=changes.changed()=>{result.map_err(io::Error::other)?; true},
                     _=ticks.tick()=>true,
                 };
@@ -1017,6 +1045,42 @@ mod tests {
                 .kind(),
             io::ErrorKind::TimedOut
         );
+        child.start_kill().expect("stop fixture child");
+        child.wait().await.expect("reap fixture child");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_granted_extension_lengthens_the_active_budget() {
+        let control = SourcePauseController::new(Duration::ZERO);
+        let guard = control
+            .enlist(&CancellationToken::new())
+            .await
+            .expect("enlist owned child");
+        let mut command = tokio::process::Command::new("sleep");
+        command.arg("30").process_group(0).kill_on_drop(true);
+        let mut child = command.spawn().expect("spawn isolated child group");
+        let process_id = child.id().expect("child process identity");
+        let step = Duration::from_millis(100);
+        let mut asked = 0;
+        let started = Instant::now();
+        let result = guard
+            .run_group_while(
+                process_id,
+                step,
+                || {
+                    asked += 1;
+                    (asked <= 2).then_some(step)
+                },
+                std::future::pending::<io::Result<()>>(),
+            )
+            .await;
+        assert_eq!(
+            result.expect_err("no more is granted").kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert_eq!(asked, 3);
+        assert!(started.elapsed() >= 3 * step);
         child.start_kill().expect("stop fixture child");
         child.wait().await.expect("reap fixture child");
     }

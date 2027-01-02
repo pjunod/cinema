@@ -174,16 +174,20 @@ function theaterHeroHtml(pick){
   // reach for `poster` first, which is a 2:3 image and the WRONG picture for a
   // 21:9 band — and on the cards below it is already being loaded at card
   // size, so using it here would be a second full-resolution decode of an
-  // image the page has in another size. One URL, one request, and it is the
-  // same URL the item's own detail page uses, so clicking through is a cache
-  // hit rather than a fresh load.
+  // image the page has in another size. One URL, one request, and the item's
+  // own backdrop is the same URL its detail page uses, so clicking through is
+  // a cache hit rather than a fresh load.
   //
-  // No backdrop — which is most home media, most episodes, and every photo —
-  // degrades to the token-mixed wash painted by .th-hero itself. Nothing to
-  // load, nothing to wait for, and it is a --bg/--accent mix so it is on-theme
-  // in all twenty-two palettes rather than a grey rectangle.
-  const bg=it.backdrop
-    ? `<div class="th-bg" style="background-image:url(${esc(tok(it.backdrop))})" aria-hidden="true"></div>` : "";
+  // An episode has no backdrop of its own, so the server sends its show's
+  // beside it, as it sends the season's poster for the cards below.
+  //
+  // No backdrop — which is most home media and every photo — degrades to the
+  // token-mixed wash painted by .th-hero itself. Nothing to load, nothing to
+  // wait for, and it is a --bg/--accent mix so it is on-theme in all
+  // twenty-two palettes rather than a grey rectangle.
+  const art=it.backdrop||it.show_backdrop;
+  const bg=art
+    ? `<div class="th-bg" style="background-image:url(${esc(tok(art))})" aria-hidden="true"></div>` : "";
   // The kicker carries the show name for an episode, so the headline can be
   // the episode's own title without card()'s show-title swap being copied
   // here — see NOTES §5.6.

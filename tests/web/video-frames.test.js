@@ -25,7 +25,7 @@ class Video extends EventTarget{
  listenerCount(){return [...this.listeners.values()].reduce((count,set)=>count+set.size,0);}
 }
 function fixture(options){
- const video=new Video(options),context=vm.createContext({});
+ const video=new Video(options),context=vm.createContext({performance});
  vm.runInContext(source,context,{filename:'video-frames.js'});
  return {video,request:(callback)=>context.requestPlaybackVideoFrame(video,callback),
   cancel:(token)=>context.cancelPlaybackVideoFrame(video,token)};
