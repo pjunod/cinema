@@ -1,8 +1,0 @@
-# A continuous start answered with 503 media_session_handoff_pending.
-[[fixes]]
-id = "android.pending-handoff-is-collected-or-ended"
-commits = ["2c7c72fb314f7e4063420cdeab4aab9ea3c77f21"]
-source = "clients/android/app/src/main/java/tv/plurx/app/player/StallReopen.kt"
-source_anchor = "owed.forEach(releaseSession)"
-test = "clients/android/app/src/test/java/tv/plurx/app/player/ContinuousEnrollmentTest.kt"
-test_anchor = "fun aFamilyNeverHandedOverIsEndedWhenTheStartGivesUp()"

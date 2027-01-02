@@ -1245,7 +1245,7 @@ fn a_worker_is_excluded_for_good_only_by_its_second_unproduced_recipe() {
 }
 
 /// A pause or a seek away from the prepared switch is not a verdict: the
-/// upgrade waits for playback again. A renderer that was too slow is one.
+/// upgrade waits for playback again. A runway that cannot be had is one.
 #[test]
 fn a_viewer_who_left_the_prepared_switch_is_offered_another() {
     use super::super::preparation::{PreparationStageOutcome, PreparationStageRefusal};
@@ -1271,6 +1271,33 @@ fn a_viewer_who_left_the_prepared_switch_is_offered_another() {
     ));
     assert_eq!(finish_upgrade_run(intent, run, outcome), "not_staged");
     assert!(!is_waiting(&session));
+}
+
+/// A switch missed because rendering was slow is prepared again from further
+/// ahead, twice. A renderer late even then is a verdict.
+#[test]
+fn a_late_runway_is_prepared_again_with_a_longer_head_start() {
+    use super::super::preparation::{PreparationStageOutcome, PreparationStageRefusal};
+    let late = PreparationStageOutcome::Refused(PreparationStageRefusal::FelRunwayLate);
+    let (_, session, incarnation) = waiting(75);
+    for lead_ms in [12_000, 20_000] {
+        let (intent, run) = take_on_rendering(75, &session, &incarnation).expect("playing");
+        assert_eq!(run.private_runway_lead_ms(), lead_ms);
+        let outcome = run.finish_staging(late);
+        assert_eq!(finish_upgrade_run(intent, run, outcome), "displaced");
+        assert!(is_waiting(&session));
+        assert!(processing_skip(&session, &incarnation).is_none());
+    }
+    let (intent, run) = take_on_rendering(75, &session, &incarnation).expect("the last attempt");
+    let longest = run.private_runway_lead_ms();
+    assert_eq!(longest, 28_000);
+    assert!(
+        u128::try_from(longest).expect("a positive lead")
+            < super::super::preparation::PREPARATION_PRIME_BUDGET.as_millis()
+    );
+    let outcome = run.finish_staging(late);
+    assert_eq!(finish_upgrade_run(intent, run, outcome), "not_staged");
+    assert!(processing_skip(&session, &incarnation).is_some());
 }
 
 #[test]

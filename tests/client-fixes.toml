@@ -1,6 +1,321 @@
 version = 1
 enforce_after = "e8a910f"
 
+# A press waiting when a cover finishes opening left focus on the page behind.
+[[fixes]]
+id = "apple.tvos-cover-reclaims-focus-from-the-page"
+commits = ["f21e6d88b44f73ef2796dde465f4c0c313897833"]
+source = "clients/apple/Sources/RemoteNavigationViews.swift"
+source_anchor = "page.setNeedsFocusUpdate()"
+test = "clients/apple/UITests/TVDvrNavigationTests.swift"
+test_anchor = "func testRuleOptionsTakeFocusFromAPressMadeWhileTheyOpen() throws"
+
+# Live TV adopted every saved guide size, so the first of two quick choices
+# could come back after the second and undo it.
+[[fixes]]
+id = "android.live-tv-guide-size-keeps-the-newest-choice"
+commits = ["994ca970d5bc486eaffd476664d47eb70db4ae0b"]
+source = "clients/android/app/src/main/java/tv/plurx/app/livetv/EncoreLiveTvPage.kt"
+source_anchor = "fun adopt(kept: Boolean) { if (!chosen) expanded = kept }"
+test = "clients/android/app/src/test/java/tv/plurx/app/livetv/EncoreTouchTest.kt"
+test_anchor = "@Test fun anEarlierGuideChoiceThatArrivesLateChangesNothing() {"
+
+# A bitstream the output advertises and refuses to play (AM9 Pro and receivers).
+[[fixes]]
+id = "android.refused-bitstream-converts-sound"
+commits = ["63c83cc96ab67274bfd14745c139dcf468ad0b9e"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlaybackPolicy.kt"
+source_anchor = "bitstreamRefused: () -> Boolean"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/AudioSinkPolicyTest.kt"
+test_anchor = "fun aRefusedBitstreamCostsTheSoundFormatAndNotThePicture()"
+
+[[fixes]]
+id = "android.busy-server-keeps-the-ordinary-start"
+commits = ["6d21f752ebc73af5ebfa2f19d62e872d3db80e08", "16a73f43f073c61f0bc3e8b60195405c297faace", "2121fb71e23901b5bf3612c6d9cbbe30bea586c0"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/ContinuousEnrollment.kt"
+source_anchor = "internal class OrdinaryInstead("
+test = "clients/android/app/src/test/java/tv/plurx/app/player/ContinuousEnrollmentTest.kt"
+test_anchor = "fun aServerWithNoRoomForAFamilyLeavesTheStartToTheOrdinaryCreate()"
+
+# DataStore runs an edit on its caller's dispatcher, so a stopped screen held
+# every later settings save in the process.
+[[fixes]]
+id = "android.settings-save-outlives-its-caller"
+commits = ["ac63324ad90faed539e0e07a3bcfa572eebb6505"]
+source = "clients/android/app/src/main/java/tv/plurx/app/data/SettingsStore.kt"
+source_anchor = "withContext(settingsEdits) { context.dataStore.edit(change) }"
+test = "clients/android/app/src/test/java/tv/plurx/app/data/SettingsStoreEditTest.kt"
+test_anchor = "@Test fun anEditWhoseCallerStoppedDoesNotHoldTheNextOne() = runBlocking {"
+
+# The Decoder row showed the stream's codec when no decoder was known.
+[[fixes]]
+id = "android.decoder-row-needs-a-decoder"
+commits = ["eb00905f24be9cd2847d12aabb2fdbd9cea7b1f0"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlaybackOutputReadings.kt"
+source_anchor = "internal fun decoderReading(name: String?, hardwareAccelerated: Boolean?, codec: String?): String? ="
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackInfoModelTest.kt"
+test_anchor = "aCodecAloneIsNotADecoder"
+
+# Full screen showed no way back to the page, and Stop was in a menu.
+[[fixes]]
+id = "android.live-tv-full-screen-exit"
+commits = ["e8671e60a64abd2eeac4d557b61fcf5ee113d63f"]
+source = "clients/android/app/src/main/java/tv/plurx/app/livetv/EncoreLiveTv.kt"
+source_anchor = '"Exit full screen"'
+test = "clients/android/app/src/test/java/tv/plurx/app/livetv/EncoreTouchTest.kt"
+test_anchor = "fun fullScreenNamesItsWayOutAndBackIsTheSame()"
+
+# A voice "rewind 30 seconds" found no seek action, position or length on a film's media session.
+[[fixes]]
+id = "android.media-session-film-seek"
+commits = ["4dbca0f22518b51ca5b332b89dc1c7a7098472e6", "4d306dc757f98ff3af4b45ed7301f7c22a0d2305"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt"
+source_anchor = "override fun seekTo(positionMs: Long) { if (isCurrent()) film.seekTo(positionMs) }"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackControlReporterTest.kt"
+test_anchor = "a session seek never reaches the delegate's own timeline"
+
+# A continuous start answered with 503 media_session_handoff_pending.
+[[fixes]]
+id = "android.pending-handoff-is-collected-or-ended"
+commits = ["2c7c72fb314f7e4063420cdeab4aab9ea3c77f21"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/StallReopen.kt"
+source_anchor = "owed.forEach(releaseSession)"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/ContinuousEnrollmentTest.kt"
+test_anchor = "fun aFamilyNeverHandedOverIsEndedWhenTheStartGivesUp()"
+
+# Opening a player on a tablet slid the page under it and widened the picture as the rail left.
+[[fixes]]
+id = "android.player-opens-over-the-rail"
+commits = ["1fbb697bf49750439a2b3a1bf2c5f91c13e509e0"]
+source = "clients/android/app/src/main/java/tv/plurx/app/MainActivity.kt"
+source_anchor = "val shown = placement.showsOn(entry.destination.route)"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/EncoreNavigationTest.kt"
+test_anchor = "fun aPlayerOpeningLeavesThePageUnderItBesideTheRail"
+
+# A tablet's top bar took the first of every scroll on pages it does not show on (a player's panels, a reader).
+[[fixes]]
+id = "android.top-bar-scroll-only-where-shown"
+commits = ["a08128e487cb5713296b91cd755b98967d81d25a"]
+source = "clients/android/app/src/main/java/tv/plurx/app/MainActivity.kt"
+source_anchor = "val topBarRoom = if (marquee && chromeVisible && container == FormFactor.Expanded)"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/MarqueeShellTest.kt"
+test_anchor = "without a bar the page keeps all of its scroll"
+
+# A width with no height was read as the short edge, so 1920 wide said 4K.
+[[fixes]]
+id = "android.resolution-needs-a-height"
+commits = ["9d65fe4ec05795f4633a02694c182d24152c300e"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/components/MediaFacts.kt"
+source_anchor = "val h = height?.takeIf { it > 0 } ?: return null"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/components/PosterResolutionBadgeTest.kt"
+test_anchor = "assertEquals(null, resolutionLabel(1920, 0))"
+
+# A keyframe group larger than the buffer target froze a remux at the same spot on every retry.
+[[fixes]]
+id = "android.starved-buffer-loads-past-target"
+commits = ["7dfb5698a8171541ee70ed17ba8327050ea16f3a", "2bc9fb4899e16bab9eff76d63c618037031eba37"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlaybackLoadControl.kt"
+source_anchor = "(parameters.playWhenReady && parameters.bufferedDurationUs < floorUs &&"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/StarvedLoadControlTest.kt"
+test_anchor = "fun aPlayerShortOfItsRunwayLoadsPastTheTargetUntilTheCeiling()"
+
+# Make channel told a page that did not exist yet, and its editor never opened. The same
+# commit keeps a pause made during a channel join: testAPauseDuringAJoinHoldsWhenThePictureArrives.
+[[fixes]]
+id = "apple.make-channel-waits-for-its-page"
+commits = ["c54591148b703f07a8bc75a468cbc9f5381832a7"]
+source = "clients/apple/Sources/HomeView.swift"
+source_anchor = "remoteNavigation.requestedChannelSeed = seed"
+test = "clients/apple/Tests/EncoreTouchScreensTests.swift"
+test_anchor = "func testMakeChannelOpensTheEditorForTheTitle()"
+
+# Picking another library in Meridian's side panel on Apple TV left the remote on the panel's button.
+[[fixes]]
+id = "apple.meridian-panel-source-takes-focus"
+commits = ["c4c0e8a423c2f868742c64a08f821e54f389045c"]
+source = "clients/apple/Sources/HomeView.swift"
+source_anchor = "// Also for the same tab: its first page may have changed, and the side"
+test = "clients/apple/UITests/TVMeridianNavigationTests.swift"
+test_anchor = "Changed source realizes its visible tools instead of a stale category opener"
+
+# A 1440p title's card said 1080p on Apple: the height-only label had no 1440p step.
+[[fixes]]
+id = "apple.height-only-label-has-1440p"
+commits = ["a3c48eedb22051c761ad6d21dba32b110d9924b6"]
+source = "clients/apple/Sources/Components.swift"
+source_anchor = "resolutionLabel(width: nil, height: height)"
+test = "clients/apple/Tests/AppleClientTests.swift"
+test_anchor = "XCTAssertEqual(resolutionLabel(1_440), \"1440p\")"
+
+# A press on a channel that had just failed did nothing until its tuner was released.
+[[fixes]]
+id = "apple.live-tv-failed-channel-can-be-pressed-again"
+commits = ["c8be1e8bd7419a25db10d82b98143d2d9eeaf0a2"]
+source = "clients/apple/Sources/LiveTvView.swift"
+source_anchor = "new press on this channel must start it again meanwhile"
+test = "clients/apple/Tests/LiveTvTests.swift"
+test_anchor = "func testAFailedChannelCanBePressedAgainWhileItsTunerIsStillBeingReleased()"
+
+# "Retry stop" went on saying the tuner might be in use after it had worked.
+[[fixes]]
+id = "apple.live-tv-release-is-the-servers-word"
+commits = ["1f5e95558451ee725d7d19cb35bc3e67bc92fa04"]
+source = "clients/apple/Sources/LiveTvView.swift"
+source_anchor = "enum LiveTvRelease"
+test = "clients/apple/Tests/LiveTvTests.swift"
+test_anchor = "func testTheTunerIsCalledReleasedOnlyOnceTheServerSaysSo()"
+
+# "Small" hid the only menu that could undo it, and no layout had a Stop.
+[[fixes]]
+id = "apple.live-tv-stop-and-exit-everywhere"
+commits = ["2a898fba582fad408878d4a1fcdcb9d3374ed288"]
+source = "clients/apple/Sources/LiveTvView.swift"
+source_anchor = '"live-exit-full-screen"'
+test = "clients/apple/UITests/PhonePlayerTapTests.swift"
+test_anchor = "func testEncoreLiveTvKeepsItsControlsInEveryLayout()"
+
+# A system skip command moved a fixed 10 seconds whatever interval it carried.
+[[fixes]]
+id = "apple.remote-skip-interval"
+commits = ["59704ef729d46500b60df5b6c34e0fdafd3c00c8"]
+source = "clients/apple/Sources/RemoteCommandOwner.swift"
+source_anchor = "static func seconds(requested: TimeInterval?) -> Double {"
+test = "clients/apple/Tests/AppleClientTests.swift"
+test_anchor = "func testASystemSkipMovesByTheIntervalItAskedFor() throws {"
+
+# Select on an Apple TV tab was dropped while its page was still being put up. The journey
+# met it about once in ten runs; holding the page unfocusable for 0.7 s met it every time.
+[[fixes]]
+id = "apple.tv-tab-select-before-page"
+commits = ["c0792da421e8532f9d983f31679545655fe0f26a", "058866ab8fb991b2858ac478e506675d9692e562"]
+source = "clients/apple/Sources/ViewerDestinationHost.swift"
+source_anchor = "private final class TabPageEntry: NSObject, UIGestureRecognizerDelegate {"
+test = "clients/apple/UITests/TVFocusNavigationTests.swift"
+test_anchor = 'Live TV starts on the first channel")'
+
+# Stop during a join left full screen black, with no controls and no way out.
+[[fixes]]
+id = "apple.channel-full-screen-closes-with-nothing-playing"
+commits = ["ecab6527eaa0011580c00c5999b58bd3c2b800c6"]
+source = "clients/apple/Sources/EncoreChannelsTouch.swift"
+source_anchor = "emptyFullScreen"
+test = "clients/apple/Tests/EncoreTouchScreensTests.swift"
+test_anchor = "func testStoppingAJoinInFullScreenClosesIt()"
+
+# An error of the channel being left ended the join to the next one.
+[[fixes]]
+id = "android.channel-join-outlives-the-old-pictures-error"
+commits = ["99bebacbb0ae83498c0e3f15fc10f5d954c1422b"]
+source = "clients/android/app/src/main/java/tv/plurx/app/librarychannels/LibraryChannelPlayer.kt"
+source_anchor = "override fun onPlayerError"
+test = "clients/android/app/src/test/java/tv/plurx/app/librarychannels/LibraryChannelRequestsTest.kt"
+test_anchor = "fun anErrorOfTheOldPictureDoesNotEndTheJoinThatReplacesIt()"
+
+# Stop while a channel change gave back the last session let the new channel start.
+[[fixes]]
+id = "apple.channel-stop-while-the-last-session-ends"
+commits = ["80666c6fcdb5a949af3506a1ab52cc51d4610d36"]
+source = "clients/apple/Sources/LibraryChannels.swift"
+source_anchor = "// Stopped or tuned again meanwhile, and that has the new session to end."
+test = "clients/apple/Tests/EncoreTouchScreensTests.swift"
+test_anchor = "func testAStopWhileTheLastSessionIsGivenBackStartsNothing()"
+
+[[fixes]]
+id = "android.channel-stop-while-the-last-session-ends"
+commits = ["b2a6cdd414576ffbfbbaf73576fa4c79c2ca5184"]
+source = "clients/android/app/src/main/java/tv/plurx/app/librarychannels/LibraryChannelPlayer.kt"
+source_anchor = "// Stopped or tuned again meanwhile, and that has the new session to end."
+test = "clients/android/app/src/test/java/tv/plurx/app/librarychannels/LibraryChannelRequestsTest.kt"
+test_anchor = "fun aStopWhileTheLastSessionIsGivenBackStartsNothing()"
+
+# Polling mpv for its displays held the core while the desktop stalled, and the film lost its sound.
+[[fixes]]
+id = "linux-player.display-names-poll-silences-film"
+commits = ["7bf160fcae2bd5fb07846809cdefd7acebb2659a", "e4fb254139e6cb72ab4612336df500e480293d4c"]
+source = "clients/linux-player/plurx_player/title_controls.py"
+source_anchor = "if not p.displays_known:"
+test = "clients/linux-player/tests/test_cinema_controls.py"
+test_anchor = "def test_title_displays_are_read_once_then_followed_by_notification(self):"
+
+# Playback info called a 1920×800 film "800p": the panel named sizes by height alone.
+[[fixes]]
+id = "apple.playback-info-shared-resolution-label"
+commits = ["9920524c2685c06508d2dd10d98180aa41930c6f"]
+source = "clients/apple/Sources/PlaybackInfoModel.swift"
+source_anchor = "[resolutionLabel(width: width, height: height), range]"
+test = "clients/apple/Tests/PlaybackInfoModelTests.swift"
+test_anchor = "XCTAssertEqual(change((1920, 800), (1280, 534)), \"1080p → 720p\")"
+
+[[fixes]]
+id = "android.playback-info-shared-resolution-label"
+commits = ["5c4d571ecf64b45ff40e2b727e594a7a013bd1b1"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlaybackInfoModel.kt"
+source_anchor = "val size = height?.let { resolutionLabel(width, it) }"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackInfoModelTest.kt"
+test_anchor = "assertEquals(\"1080p → 720p\", summary(1920 to 800, 1280L to 534L))"
+
+[[fixes]]
+id = "web.playback-info-shared-resolution-label"
+commits = ["2d80bf873e6835e64af314e83ab62c59dcafc7d5"]
+source = "crates/plurxd/src/web/player/stats.js"
+source_anchor = "const label=resLabel(width,height);"
+test = "tests/web/playback-info-panel.test.js"
+test_anchor = "assert.equal(change(\"1920×800\", 1280, 534), \"1080p → 720p\");"
+
+# The range row was labelled "Rendered as", though no client observes what the screen renders.
+[[fixes]]
+id = "player.range-row-claims-only-delivery"
+commits = ["80fe879bc58742c6e3cbc384357c6247422b5d15"]
+source = "clients/apple/Sources/PlayerView.swift"
+source_anchor = 'return "\(long) (delivered)"'
+test = "clients/apple/Tests/AppleClientTests.swift"
+test_anchor = "testDynamicRangePanelRowExplainsWhyTheGradeChanged"
+
+# Safari reopened a film without end after its 7.1.4 render failed: the create kept claiming the heights.
+[[fixes]]
+id = "web.height-render-failure-settles"
+commits = ["a1ab042ec423493b1ad2cf1d8f34c71bd2332e9f"]
+source = "crates/plurxd/src/web/core/file-context.js"
+source_anchor = "p.heightRenderFailedFile===playbackFileContext(file).file_base"
+test = "tests/playback/web-policy.test.js"
+test_anchor = "a failed height render settles on the bed through the create itself"
+
+# A continuous start answered with 503 media_session_handoff_pending.
+[[fixes]]
+id = "web.pending-handoff-is-asked-for-again"
+commits = ["2c6acc075e1b6433eaae3b5b6230978594a57df7"]
+source = "crates/plurxd/src/web/playback-policy.js"
+source_anchor = "function createRefusalSource(failure, context) {"
+test = "tests/playback/web-control.test.js"
+test_anchor = "a start the server has not handed over is asked for again, and released when it gives up"
+
+# Safari's MSE quality switches were all refused: WebKit's display times differ by seconds between two players.
+[[fixes]]
+id = "web.prepared-switch-display-clock"
+commits = ["8688dfd82e95396707942dbe82df7c12c96be407"]
+source = "crates/plurxd/src/web/player/prepared-replacement.js"
+source_anchor = "if(preparedFramesShareDisplayClock(incumbent,target)) return offset(\"displayMs\");"
+test = "tests/playback/prepared-frame-rendezvous.test.js"
+test_anchor = "players whose display times are on different clocks still meet and switch"
+
+# A prepared switch was dropped when the hidden player landed more than a frame ahead of the visible one.
+[[fixes]]
+id = "web.prepared-switch-landed-ahead"
+commits = ["f067d5a9194f459fd5df821998a5595fdc29a41c"]
+source = "crates/plurxd/src/web/player/prepared-replacement.js"
+source_anchor = "const behind=offset<0,adjusted=behind?Math.min(4,rate*1.5):rate/2;"
+test = "tests/playback/prepared-frame-rendezvous.test.js"
+test_anchor = "a successor that landed ahead of the incumbent waits for it and switches"
+
+# A prepared switch was dropped when its last corrective seek landed a few milliseconds past one frame.
+[[fixes]]
+id = "web.prepared-switch-seek-just-missed"
+commits = ["3b0606db52d60f6702c18bc5cb54c935ba3c1dcb"]
+source = "crates/plurxd/src/web/player/prepared-replacement.js"
+source_anchor = "if(lastFailure===\"alignment_drift\"&&Math.abs(lastDriftMs)<=PREPARED_ALIGN_SLACK_MS&&streamHasVideo(p,spare)"
+test = "tests/playback/prepared-frame-rendezvous.test.js"
+test_anchor = "a last corrective seek just past one frame is finished by the decoded-frame step"
+
 # A quality picked during a frozen tunnelled start ended the playback (AM9 Pro).
 [[fixes]]
 id = "android.frozen-tunnelled-start-outlives-quality-pick"
