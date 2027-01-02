@@ -227,15 +227,28 @@ struct HomeView: View {
         selectedTab == .recordings || remoteNavigation.paths[selectedTab]?.contains(.page(.recordings)) == true
     }
 
+    /// The tab the host shows: always one of `shellTabs`. When the server
+    /// switches the open tab off, the tabs lose it one update before
+    /// `keepSelectionVisible` moves the selection. Encore hides every tab but
+    /// the selected one, so that update had no tab at all, and iOS 27 ends the
+    /// app when one is then selected.
+    private var shownTab: HomeTab {
+        let tabs = shellTabs
+        if tabs.contains(selectedTab) { return selectedTab }
+        let old = EncoreNavigation.Placement(tab: selectedTab.visibleSelection(model.features), paths: remoteNavigation.paths)
+        let tab = EncoreNavigation.place(old, tabs: model.encoreTabs, collection: model.collection(kind:)).tab
+        return tabs.contains(tab) ? tab : .home
+    }
+
     private var shell: some View {
         ViewerDestinationHost(
-            selection: selectedTab, layout: model.layout, expanded: navigationExpanded,
+            selection: shownTab, layout: model.layout, expanded: navigationExpanded,
             chromeFocusRequested: viewerNavigationFocusRequested,
             accessibilityNavigation: dynamicTypeSize.isAccessibilitySize,
             visibleTabs: shellTabs,
             recordingsAttention: model.features.recordings ? (dvr.overview?.counts.attention ?? 0) : 0,
             selectionChanged: select,
-            standardNavigationIsPushed: !(remoteNavigation.paths[selectedTab] ?? []).isEmpty || destinationRootVisible[selectedTab] == false,
+            standardNavigationIsPushed: !(remoteNavigation.paths[shownTab] ?? []).isEmpty || destinationRootVisible[shownTab] == false,
             panelDismissed: { [identity = navigationPanelIdentity] in remoteNavigation.modalPresentationDismissed(scope: RemoteNavigationCoordinator.viewerNavigationScope, identity: identity) },
             // On iOS 17 a hosting controller of its own holds each root, and
             // takes none of the environment set around this host.

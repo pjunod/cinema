@@ -1860,10 +1860,10 @@ async fn v13_adds_genres_without_shifting_the_positional_readers() {
                  INSERT INTO libraries (id, name, kind, paths, anime)
                      VALUES (1, 'TV', 'shows', '[\"/media/tv\"]', 0);
                  INSERT INTO items (id, library_id, kind, parent_id, title, sort_title,
-                                    tags, metadata_at, poster_path)
-                     VALUES (10, 1, 'show', NULL, 'Severance', 'severance', '[\"x\"]', 1, NULL),
-                            (11, 1, 'season', 10, 'Season 1', 'season 1', '[]', 1, 'season.jpg'),
-                            (12, 1, 'episode', 11, 'Good News', 'good news', '[]', 1, NULL);
+                                    tags, metadata_at, poster_path, backdrop_path)
+                     VALUES (10, 1, 'show', NULL, 'Severance', 'severance', '[\"x\"]', 1, NULL, 'show-wide.jpg'),
+                            (11, 1, 'season', 10, 'Season 1', 'season 1', '[]', 1, 'season.jpg', NULL),
+                            (12, 1, 'episode', 11, 'Good News', 'good news', '[]', 1, NULL, NULL);
                  INSERT INTO files (id, item_id, path, size, mtime)
                      VALUES (100, 12, '/media/tv/s01e01.mkv', 42, 7);
                  INSERT INTO watch_state (user_id, item_id, position_ms, watched)
@@ -1917,6 +1917,7 @@ async fn v13_adds_genres_without_shifting_the_positional_readers() {
         "recently_added must read the show title, not the genres column"
     );
     assert_eq!(episode.season_poster.as_deref(), Some("season.jpg"));
+    assert_eq!(episode.show_backdrop.as_deref(), Some("show-wide.jpg"));
 
     let hits = store.search_items("severance", 10).await.expect("search");
     assert!(!hits.is_empty(), "the show is still findable");
@@ -1951,6 +1952,7 @@ async fn v13_adds_genres_without_shifting_the_positional_readers() {
         "and its watch state after that"
     );
     assert_eq!(entry.season_poster.as_deref(), Some("season.jpg"));
+    assert_eq!(entry.show_backdrop.as_deref(), Some("show-wide.jpg"));
 
     let next = store.next_up(1, 10).await.expect("next up");
     for r in &next {
