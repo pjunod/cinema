@@ -1,0 +1,8 @@
+# A tab taking focus just after a state change could end the app on Apple TV.
+[[fixes]]
+id = "apple.native-tabs-outside-disabled"
+commits = ["bd2b5ffdb65c14d31963e5f47f8138123d9117c6"]
+source = "clients/apple/Sources/ViewerDestinationHost.swift"
+source_anchor = "// On the page, never around the tab view. UIKit reports"
+test = "clients/apple/Tests/NativeTabSelectionTests.swift"
+test_anchor = "func testTheHostPutsNoEnvironmentTransformAroundTheNativeTabs() throws"

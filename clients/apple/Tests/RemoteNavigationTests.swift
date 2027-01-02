@@ -229,6 +229,71 @@ final class RemoteNavigationTests: XCTestCase {
         XCTAssertNil(navigation.focusedKey)
         XCTAssertEqual(navigation.dispatch(.select, context: navigation.context), .unsupported)
     }
+    #if os(tvOS)
+    /// Libraries remembers the collection last opened; Channels then goes on
+    /// screen, and is torn down only after the viewer has moved on.
+    @MainActor
+    private func leaveChannelsForLibraries() -> (RemoteNavigationCoordinator, UUID) {
+        let navigation = RemoteNavigationCoordinator()
+        navigation.presentationBlocked = { false }
+        navigation.selectedTab = .libraries
+        navigation.synchronizeRoute()
+        navigation.setOrder(scope: "libraries", keys: ["collection"], columns: 1)
+        navigation.physicalFocus(scope: "libraries", key: "collection")
+        navigation.selectedTab = .libraryChannels
+        navigation.synchronizeRoute()
+        let channels = UUID()
+        navigation.attachPresentation(channels, scope: "library-channels", controllers: [], isTabPage: true)
+        navigation.selectedTab = .libraries
+        navigation.synchronizeRoute()
+        return (navigation, channels)
+    }
+    @MainActor
+    func testAPageClosingAfterATabChangeLeavesFocusOnTheTabBar() {
+        let (navigation, channels) = leaveChannelsForLibraries()
+        navigation.detachPresentation(channels)
+        XCTAssertEqual(navigation.activeScope, "libraries")
+        XCTAssertNil(navigation.requestedFocus, "Nobody pressed Down, so the page must not take focus")
+    }
+    @MainActor
+    func testAPageClosingAfterASidePanelChoiceStillEntersThePage() {
+        let (navigation, channels) = leaveChannelsForLibraries()
+        navigation.realizeSelectedDestination()
+        navigation.detachPresentation(channels)
+        XCTAssertEqual(navigation.requestedFocus, "collection")
+    }
+    /// "Leave Live TV" in the full-screen player selects Home under the cover.
+    @MainActor
+    func testACoverClosingAfterATabChangeStillRestoresFocus() {
+        let navigation = RemoteNavigationCoordinator()
+        navigation.presentationBlocked = { false }
+        navigation.setOrder(scope: "home", keys: ["card"], columns: 1)
+        navigation.physicalFocus(scope: "home", key: "card")
+        navigation.selectedTab = .liveTv
+        navigation.synchronizeRoute()
+        let player = UUID()
+        navigation.attachPresentation(player, scope: "live-tv:player", controllers: [])
+        navigation.selectedTab = .home
+        navigation.synchronizeRoute()
+        navigation.detachPresentation(player)
+        XCTAssertEqual(navigation.requestedFocus, "card")
+    }
+    @MainActor
+    func testACoverClosingOnItsOwnTabStillRestoresFocus() {
+        let navigation = RemoteNavigationCoordinator()
+        navigation.presentationBlocked = { false }
+        navigation.setOrder(scope: "home", keys: ["play"], columns: 1)
+        navigation.physicalFocus(scope: "home", key: "play")
+        navigation.navigate(to: .item(1))
+        navigation.paths[.home] = []
+        navigation.synchronizeRoute()
+        let player = UUID()
+        navigation.attachPresentation(player, scope: "playback", controllers: [])
+        XCTAssertNil(navigation.requestedFocus)
+        navigation.detachPresentation(player)
+        XCTAssertEqual(navigation.requestedFocus, "play")
+    }
+    #endif
     @MainActor
     func testDismissalCannotOverrideNewPhysicalIntentAndMissingOpenerFallsBack() {
         let navigation = RemoteNavigationCoordinator()

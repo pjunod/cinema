@@ -3,6 +3,49 @@ import Combine
 import Foundation
 import MediaPlayer
 
+/// The subtitle track a replay put on, and what it has to put back. `nil`
+/// for `replaced` is subtitles off.
+struct SharedSubtitleLoan: Equatable {
+    let track: Int
+    let replaced: Int?
+}
+
+/// What a subtitle replay on another server's title decides from the plan.
+@MainActor
+enum SharedSubtitleReplay {
+    /// The subtitle on the picture: a native rendition, or one burned into it.
+    static func selected(_ plan: SharedPlaybackPlan) -> Int? { plan.rawSubtitleIndex ?? plan.request.subtitleBurn }
+
+    /// A forced track translates signs and foreign lines, so what was missed
+    /// is not in it. A track the plan does not describe is taken as dialogue.
+    static func showsDialogue(_ index: Int?, in subtitles: [SubtitleTrack]) -> Bool {
+        guard let index else { return false }
+        return !subtitles.contains { $0.index == index && PlayerController.isForcedSubtitle($0) }
+    }
+
+    /// The tracks the panel offers, which are the ones this player can draw.
+    static func tracks(_ subtitles: [SubtitleTrack]) -> [SubtitleReplayTrack] {
+        subtitles.filter(\.isNativeHLS).map {
+            SubtitleReplayTrack(index: $0.index, language: PlayerController.languageCode($0.language),
+                                forced: PlayerController.isForcedSubtitle($0), kind: .text)
+        }
+    }
+
+    static func candidate(_ plan: SharedPlaybackPlan, preferredLanguage: String?) -> Int? {
+        let facts = plan.decision.presentation
+        let audio = facts.audio ?? []
+        let chosen = plan.rawAudioIndex ?? facts.delivery?.audio
+        let spoken = audio.first { $0.index == chosen } ?? audio.first(where: \.default)
+        return SubtitleReplayRules.pick(tracks: tracks(facts.subtitles ?? []),
+                                        preferred: PlayerController.languageCode(preferredLanguage),
+                                        audio: PlayerController.languageCode(spoken?.language))
+    }
+
+    /// What to ask for when the replay's track goes. If the server will not
+    /// put the old one back, the replay's own still has to go.
+    static func restores(to replaced: Int?) -> [Int?] { replaced == nil ? [nil] : [replaced, nil] }
+}
+
 /// Separate fixed Shared owner: no Local file/history/recovery dispatch is
 /// reachable from this controller. The server retains physical ownership.
 ///
@@ -24,7 +67,7 @@ final class SharedPlayerController: ObservableObject {
         case reopenRange(positionMs: Int)
         case caption(SharedCaptionAsset, Int)
     }
-    let player = AVPlayer()
+    let player: AVPlayer
     private var captionIntentSerial = 0
     let captions = SharedCaptionReadSession()
     /// Timelines read for this player's Source files, for its lifetime.
@@ -40,10 +83,12 @@ final class SharedPlayerController: ObservableObject {
     private var captionObservation: AnyCancellable?
     private func observeCaptions() { captionObservation = captions.objectWillChange.sink { [weak self] in self?.objectWillChange.send() } }
     private let makeClient: () throws -> SharedDecisionClient
-    init() { makeClient = { try SharedDecisionClient() }; observeCaptions() }
+    init() { player = AVPlayer(); makeClient = { try SharedDecisionClient() }; observeCaptions() }
     #if DEBUG
     private var beforeStopCleanup: (() async -> Void)?
-    init(testConfiguration: URLSessionConfiguration, beforeStopCleanup: (() async -> Void)? = nil) {
+    init(testConfiguration: URLSessionConfiguration, player: AVPlayer = AVPlayer(),
+         beforeStopCleanup: (() async -> Void)? = nil) {
+        self.player = player
         makeClient = { try SharedDecisionClient(testConfiguration: testConfiguration) }
         self.beforeStopCleanup = beforeStopCleanup
         observeCaptions()
@@ -128,6 +173,18 @@ final class SharedPlayerController: ObservableObject {
     private var lastExchangeMs = 0
 
     var isDirect: Bool { playback?.isDirect == true }
+
+    /// Held here, not in the view: a replay ends on the position and at the
+    /// title's end whether or not anything is drawing it.
+    @Published private(set) var subtitleReplay = SubtitleReplaySession()
+    /// Where a replay's rewind is going, until the player has been moved.
+    @Published private(set) var subtitleReplaySeekMs: Int?
+    /// Outlives the replay until the track has been taken back.
+    private var subtitleReplayLoan: SharedSubtitleLoan?
+    /// The replay's subtitle changes, one after another.
+    private var subtitleReplayWork: Task<Void, Never>?
+    /// Presses that took the player back from a preparation.
+    private var preemptions = 0
 
     func start(_ plan: SharedPlaybackPlan) async {
         guard self.plan == nil, !closing else { return }
@@ -244,7 +301,7 @@ final class SharedPlayerController: ObservableObject {
             // Only a preparation that has not reached its switch yields, and
             // only to one waiting action: it settles `aborted` and returns.
             guard preparing, !preempting else { return }
-            preempting = true; preemptRequested = true
+            preempting = true; preemptRequested = true; preemptions += 1
             await current.value
             preempting = false
             guard operation == nil, !closing else { return }
@@ -555,6 +612,7 @@ final class SharedPlayerController: ObservableObject {
                 await reopen(at: max(0, ms), change: nil, play: playing)
             }
             lastPositionMs = currentPositionMs()
+            observeSubtitleReplayPosition()
         }
     }
 
@@ -673,6 +731,7 @@ final class SharedPlayerController: ObservableObject {
                 }
                 self.lastPositionMs = Int(position)
                 self.captions.mediaChanged()
+                self.observeSubtitleReplayPosition()
                 self.ticks += 1
                 if self.ticks % 10 == 0 { self.reportProgress() }
             }
@@ -715,6 +774,10 @@ final class SharedPlayerController: ObservableObject {
     func beginStop(watched: Bool = false) -> Task<Void, Never> {
         if let stopCleanup { return stopCleanup }
         closing = true
+        // The session goes with the title. A track still on loan is remembered
+        // so that a retried start does not ask for it.
+        subtitleReplayWork?.cancel()
+        subtitleReplay.reset(); subtitleReplaySeekMs = nil
         captions.retire()
         player.pause(); playing = false
         if let timeObserver { player.removeTimeObserver(timeObserver); self.timeObserver = nil }
@@ -756,6 +819,146 @@ final class SharedPlayerController: ObservableObject {
         if let client { await releaseUnreleased(client) }
         player.replaceCurrentItem(with: nil); historyOutput = nil; playback = nil; channel = nil; statusSummary = nil
         originHold = nil
+    }
+}
+
+// MARK: - Subtitle replay ("What was that?")
+
+extension SharedPlayerController {
+    /// Go back about 30 seconds from `positionMs` and show subtitles until
+    /// playback is back there. False when there is nothing to replay.
+    /// `choosingSubtitles` is a choice of the viewer's that has not landed yet.
+    func startSubtitleReplay(positionMs: Int, preferredLanguage: String?, choosingSubtitles: Bool = false) -> Bool {
+        guard !closing, playback != nil, failure == nil, let plan else { return false }
+        // A track still on loan is not the viewer's: what they have is what it replaced.
+        let theirs: Int? = subtitleReplayLoan.map { $0.replaced } ?? SharedSubtitleReplay.selected(plan)
+        let begin = subtitleReplay.begin(
+            positionMs: positionMs,
+            captionsOn: choosingSubtitles || captions.selected != nil
+                || SharedSubtitleReplay.showsDialogue(theirs, in: plan.decision.presentation.subtitles ?? []),
+            candidate: SharedSubtitleReplay.candidate(plan, preferredLanguage: preferredLanguage),
+            // There is no cue file for another server's track, so no snap.
+            cues: nil)
+        guard let start = begin.seekToMs, let origin = subtitleReplay.state?.originMs else { return false }
+        subtitleReplaySeekMs = start
+        if let track = begin.enableTrack { subtitleReplayLoan = SharedSubtitleLoan(track: track, replaced: theirs) }
+        // The rewind is a press like any other and takes the player back from a
+        // preparation. The subtitle change that follows it does not.
+        let rewind = Task { await self.rewindForSubtitleReplay(to: start, origin: origin) }
+        queueSubtitleReplayWork {
+            await rewind.value
+            await self.lendSubtitleReplayTrack()
+        }
+        return true
+    }
+
+    /// The viewer chose a subtitle setting. Call it as they choose, before the
+    /// change is made: from here on the subtitles are theirs.
+    func viewerChoseSubtitles() {
+        subtitleReplay.userChangedSubtitles()
+        subtitleReplayLoan = nil
+    }
+
+    /// The viewer chose captions made from the soundtrack. Those are drawn over
+    /// the picture and leave the plan as it is, so a track still on loan goes
+    /// first, to Off: left in the plan, the next reopen would put it on again.
+    func viewerChoseMadeCaptions() async {
+        subtitleReplay.userChangedSubtitles()
+        guard let loan = subtitleReplayLoan else { return }
+        subtitleReplayLoan = SharedSubtitleLoan(track: loan.track, replaced: nil)
+        queueSubtitleReplayWork { await self.takeBackSubtitleReplayTrack() }
+        await subtitleReplayWork?.value
+    }
+
+    /// A retried start asks for the plan's tracks, which may include one a
+    /// replay only borrowed.
+    func keepingViewerSubtitles(_ from: SharedPlaybackContinuation) -> SharedPlaybackContinuation {
+        guard let loan = subtitleReplayLoan, let plan, SharedSubtitleReplay.selected(plan) == loan.track else { return from }
+        var kept = from
+        kept.ask = SharedPlaybackAsk(selection: PrePlaySelection(audioIndex: from.ask.selection.audioIndex,
+                                                                 subtitleIndex: loan.replaced ?? PrePlaySelection.subtitleOff),
+                                     quality: from.ask.quality)
+        return kept
+    }
+
+    private func rewindForSubtitleReplay(to start: Int, origin: Int) async {
+        await EncoreSharedIntents.ready(self)
+        guard !closing else { return }
+        await control(.seek(targetMs: start))
+        if subtitleReplaySeekMs == start { subtitleReplaySeekMs = nil }
+        // A rewind the server did not make leaves nothing to replay.
+        if currentPositionMs() >= origin { endSubtitleReplay(); return }
+        if !playing {
+            await EncoreSharedIntents.ready(self)
+            if !closing { await control(.play) }
+        }
+    }
+
+    /// The position moved. While the title plays, that alone ends a replay.
+    private func observeSubtitleReplayPosition() {
+        guard !closing, subtitleReplay.isActive, let position = positionMs() else { return }
+        var session = subtitleReplay
+        let result = session.position(Int(position))
+        if session != subtitleReplay { subtitleReplay = session }
+        if result.disableSubtitles { queueSubtitleReplayWork { await self.takeBackSubtitleReplayTrack() } }
+    }
+
+    private func endSubtitleReplay() {
+        subtitleReplay.reset()
+        queueSubtitleReplayWork { await self.takeBackSubtitleReplayTrack() }
+    }
+
+    private func queueSubtitleReplayWork(_ work: @escaping @MainActor () async -> Void) {
+        let earlier = subtitleReplayWork
+        subtitleReplayWork = Task {
+            await earlier?.value
+            if !Task.isCancelled { await work() }
+        }
+    }
+
+    private func lendSubtitleReplayTrack() async {
+        guard let loan = subtitleReplayLoan else { return }
+        func owed() -> Bool { subtitleReplayLoan == loan && subtitleReplay.state?.subtitles == .temporary }
+        guard owed() else { return }
+        if await changeSubtitlesForReplay(to: loan.track, while: owed) { return }
+        guard owed() else { return }
+        subtitleReplay.enableFailed()
+        subtitleReplayLoan = nil
+    }
+
+    private func takeBackSubtitleReplayTrack() async {
+        guard let loan = subtitleReplayLoan else { return }
+        // A newer replay may want the same track, and the viewer may have chosen.
+        func owed() -> Bool { subtitleReplayLoan == loan && subtitleReplay.state?.subtitles != .temporary }
+        for index in SharedSubtitleReplay.restores(to: loan.replaced) {
+            guard owed(), let plan, SharedSubtitleReplay.selected(plan) == loan.track else { break }
+            if await changeSubtitlesForReplay(to: index, while: owed) { break }
+        }
+        // Still on the picture after all that, it stays on loan: the next
+        // replay must not mistake it for the viewer's.
+        if owed(), let plan, SharedSubtitleReplay.selected(plan) != loan.track { subtitleReplayLoan = nil }
+    }
+
+    /// True when the plan asks for `index`. A change B refused, or a reopen
+    /// that did not start, leaves the plan as it was.
+    private func changeSubtitlesForReplay(to index: Int?, while wanted: () -> Bool) async -> Bool {
+        while true {
+            // Never takes a preparation away from the viewer's own change.
+            while busy, !Task.isCancelled {
+                for await busy in $busy.values where !busy { break }
+            }
+            // A press that waited for the same moment goes first: taking the
+            // player here would drop it.
+            await Task.yield()
+            if busy { continue }
+            guard !closing, !Task.isCancelled, wanted(), let plan else { return false }
+            if SharedSubtitleReplay.selected(plan) == index { return true }
+            let before = preemptions
+            await change(SharedDirectedChange(subtitleIndex: .some(index)))
+            if let now = self.plan, SharedSubtitleReplay.selected(now) == index { return true }
+            // A press took the player back before the change was made.
+            if preemptions == before { return false }
+        }
     }
 }
 
