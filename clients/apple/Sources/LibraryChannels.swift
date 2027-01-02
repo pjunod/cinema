@@ -1113,6 +1113,9 @@ struct LibraryChannelsView: View {
                     #endif
                 }
                 .diagnosticReportHost(owner: "channel-player")
+                #if os(tvOS)
+                .ownsCoverFocus()
+                #endif
                 #if os(iOS)
                 // Channels switched off on the server. A tab that goes keeps
                 // its page for as long as full screen covers it.
