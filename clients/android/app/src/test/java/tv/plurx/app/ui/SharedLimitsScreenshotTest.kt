@@ -39,6 +39,10 @@ class SharedLimitsScreenshotTest {
     private fun id(name: String) = "11111111-1111-4111-8111-11111111111" + names.indexOf(name)
     @Volatile private var savedDefaults: String? = null
     @Volatile private var remoteShare: String? = null
+    private val started = java.util.concurrent.CountDownLatch(1)
+    private val finishRead = java.util.concurrent.CountDownLatch(1)
+    private var workers: java.util.concurrent.ExecutorService? = null
+    @Volatile private var rejectNextRead = false
     private val changes = java.util.concurrent.CopyOnWriteArrayList<JsonObject>()
     private fun endpoint(path: String): String {
         val key = names.firstOrNull { path.endsWith("/${id(it)}/limits") }
@@ -102,11 +106,26 @@ class SharedLimitsScreenshotTest {
         compose.onAllNodesWithText("Requested 480p").assertCountEquals(6)
     }
 
-    private fun management() {
+    private fun management(holdDana: Boolean = false) {
         val calls = java.util.concurrent.CopyOnWriteArrayList<String>()
         val http = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        if (holdDana) {
+            workers = java.util.concurrent.Executors.newFixedThreadPool(3)
+            http.executor = workers
+        }
         http.createContext("/") { exchange ->
             calls += exchange.requestURI.path
+            if (rejectNextRead && exchange.requestMethod == "GET" && exchange.requestURI.path.endsWith("/sharing/limits")) {
+                rejectNextRead = false
+                exchange.sendResponseHeaders(503, -1)
+                exchange.close()
+                return@createContext
+            }
+            if (holdDana && exchange.requestMethod == "GET" && exchange.requestURI.path.endsWith("/${id("dana")}/limits")) {
+                // Capture the old server response here. The local defaults PUT must finish first.
+                started.countDown()
+                check(finishRead.await(30, java.util.concurrent.TimeUnit.SECONDS))
+            }
             if (exchange.requestMethod == "PUT" && exchange.requestURI.path.endsWith("/sharing/limits")) {
                 savedDefaults = exchange.requestBody.bufferedReader().use { it.readText() }
             }
@@ -131,7 +150,7 @@ class SharedLimitsScreenshotTest {
         try {
             compose.waitUntil(12_000) {
                 rig.settle()
-                compose.onAllNodesWithText("Limits").fetchSemanticsNodes().size == 5
+                compose.onAllNodesWithText("Limits").fetchSemanticsNodes().size == (if (holdDana) 4 else 5)
             }
         } catch (timeout: Throwable) {
             val words = compose.onAllNodes(hasText("", substring = true)).fetchSemanticsNodes().map {
@@ -143,7 +162,9 @@ class SharedLimitsScreenshotTest {
     }
 
     @org.junit.After fun close() {
+        finishRead.countDown()
         server?.stop(0)
+        workers?.shutdownNow()
         Session.token = ""
     }
 
@@ -162,6 +183,60 @@ class SharedLimitsScreenshotTest {
                 File(folder, "$name-${theme.name.lowercase()}.png").outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
             }
         }
+    }
+
+    @Test @Config(qualifiers = "sw800dp-w1280dp-h1400dp-port-mdpi")
+    fun delayedShareReadCannotUndoANewerDefaultsSave() {
+        management(holdDana = true)
+        assertTrue(started.await(5, java.util.concurrent.TimeUnit.SECONDS))
+        compose.onAllNodesWithText("1080p  ▾")[0].performScrollTo().performClick()
+        compose.onNodeWithText("720p").performClick()
+        compose.onAllNodesWithText("Save limits")[0].performScrollTo().performClick()
+        rig.await("720p  ▾")
+        compose.waitUntil(12_000) {
+            rig.settle()
+            savedDefaults != null && compose.onAllNodesWithText("Save limits")[0].fetchSemanticsNode().config
+                .contains(androidx.compose.ui.semantics.SemanticsProperties.Disabled)
+        }
+        finishRead.countDown()
+        compose.waitUntil(12_000) { rig.settle(); compose.onAllNodesWithText("Limits").fetchSemanticsNodes().size == 5 }
+        compose.onAllNodesWithText("Limits")[3].performScrollTo().performClick()
+        rig.await("Limits for Dana's Cinema")
+        compose.onNode(hasClickAction() and hasText("Set for this share")).performScrollTo().performClick()
+        rig.await("Use my default (720p)")
+        compose.onAllNodesWithText("Up to 720p").assertCountEquals(1)
+        compose.onNodeWithText("Limits for Dana's Cinema").assertExists()
+    }
+
+    @Test @Config(qualifiers = "sw800dp-w1280dp-h1400dp-port-mdpi")
+    fun failedDefaultsReconciliationRecomputesSiblingsOnRecovery() {
+        management()
+        compose.onAllNodesWithText("Limits")[3].performScrollTo().performClick()
+        rig.await("Limits for Dana's Cinema")
+        compose.onNode(hasClickAction() and hasText("Set for this share")).performScrollTo().performClick()
+        // Keep an unsubmitted explicit choice while another row reloads its generation.
+        compose.onNodeWithText("Use my default (1080p)  ▾").performScrollTo().performClick()
+        compose.onNodeWithText("480p").performClick()
+        compose.onAllNodesWithText("Limits")[3].performScrollTo().performClick()
+        rig.await("Limits for Rob's Cinema")
+        compose.onAllNodesWithText("Use my default")[1].performScrollTo().performClick()
+        compose.onAllNodesWithText("Save limits")[2].performScrollTo().performClick()
+        rig.await("Reload limits")
+        savedDefaults = buildJsonObject {
+            put("source_default", buildJsonObject { put("max_height", 720) })
+            put("receiver_default", buildJsonObject { put("max_bitrate_kbps", 40000) })
+        }.toString()
+        remoteShare = """{"limits":{"max_height":2160},"effective":{"max_height":2160},"generation":4}"""
+        rejectNextRead = true
+        compose.onNodeWithText("Reload limits").performScrollTo().performClick()
+        rig.await("Reload playback limits to see inherited values.")
+        compose.onNodeWithText("Reload limits").performScrollTo().performClick()
+        rig.await("720p  ▾")
+        compose.onNodeWithText("Limits for Dana's Cinema").assertExists()
+        compose.onNodeWithText("480p  ▾").assertExists()
+        compose.onAllNodesWithText("Up to 720p").assertCountEquals(1)
+        compose.onNodeWithText("Up to 4K").assertExists()
+        assertEquals(listOf("3"), changes.map { it.getValue("generation").jsonPrimitive.content })
     }
 
     @Test @Config(qualifiers = "sw800dp-w1280dp-h1400dp-port-mdpi")

@@ -3,6 +3,6 @@
 id = "android.share-fresh-policy"
 commits = ["bc9b9c15ec4bc085be7801bba6cd77d488a3e635"]
 source = "clients/android/app/src/main/java/tv/plurx/app/ui/SharedLimitsEditor.kt"
-source_anchor = 'rowRevision = policies.revision'
+source_anchor = 'rowRevision = requestRevision'
 test = "clients/android/app/src/test/java/tv/plurx/app/ui/SharedLimitsScreenshotTest.kt"
 test_anchor = "fun newerShareRepliesWinAfterConflictReloadAndOverrideReset()"

@@ -280,7 +280,10 @@ class SharedLibraryGridTest {
         comparison = mode
         library(touch = true)
         // No C6 projection on this receiver. Exercise the normal navigation scope.
-        assertTrue(rig.shows("Paper Lanterns"))
+        // The authorized assignment already names the server. A header alone
+        // cannot satisfy this check: the actual title card must carry it.
+        compose.onNode(hasClickAction() and hasText("Paper Lanterns") and hasText(row.sourceName)).assertExists()
+        assertEquals(listOf("GET list "), lists)
         assertFalse(rig.shows("Up to 1080p · 20 Mb/s on this share"))
         assertFalse(rig.shows("4K → 1080p"))
         keep("05-" + mode.name.lowercase())
@@ -296,7 +299,10 @@ class SharedLibraryGridTest {
         library()
         until("the first poster has focus") { "Paper Lanterns" in rig.focused }
         assertTrue(rig.shows("312 movies"))
-        assertTrue(rig.shows("From Juniper"))
+        // Screen 05 uses the assignment name as a pill and the same text
+        // under the title. Check each separately, not a substring anywhere.
+        compose.onNode(hasText(row.sourceName) and !hasClickAction()).assertExists()
+        compose.onNode(hasClickAction() and hasText("Paper Lanterns") and hasText(row.sourceName)).assertExists()
         assertTrue(rig.shows("4K"))
         rig.press(Key.DirectionUp)
         rig.focus("Find a title")

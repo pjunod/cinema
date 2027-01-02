@@ -595,7 +595,11 @@ internal fun LibraryScreen(
                     verticalArrangement = Arrangement.spacedBy(down),
                 ) {
                     itemsIndexed(shown, key = { _, item -> item.id }) { index, item ->
-                        PosterCard(item, shareLimits = limits, modifier = itemFocus.card(item.id, index), width = posterWidth, remoteId = remoteCard(item).substringAfter(':')) { onOpenItem(item.id) }
+                        PosterCard(
+                            item, shareLimits = limits, modifier = itemFocus.card(item.id, index), width = posterWidth,
+                            captions = shared?.let { listOf(it.serverName) },
+                            remoteId = remoteCard(item).substringAfter(':'),
+                        ) { onOpenItem(item.id) }
                     }
                     if (again || refreshing) item(key = "foot", span = { GridItemSpan(maxLineSpan) }) { pageFoot() }
                 }

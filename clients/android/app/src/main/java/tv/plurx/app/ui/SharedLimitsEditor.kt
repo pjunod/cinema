@@ -191,7 +191,7 @@ internal fun DefaultLimitFields(value: SharedDefaults, entry: FocusRequester, ch
     Text("Applies to everyone on this server. Each person can still pick a lower Quality on their own device. The other Cinema's limits apply as well; the stricter one wins.")
 }
 
-/** Share replies own their effective policy. Only a later defaults save can supersede it. */
+/** A revision identifies the saved defaults against which the share read was started. */
 internal class PlaybackPolicyState {
     var saved by mutableStateOf<SharedDefaults?>(null)
         private set
@@ -203,7 +203,9 @@ internal class PlaybackPolicyState {
         private set
 
     fun accept(value: SharedDefaults, replaceDraft: Boolean) {
-        if (saved != null && saved != value) revision++
+        // A failed reconciliation invalidates saved. Recovery must also refresh the
+        // summaries which still carry the values from before that failure.
+        if (saved != value) revision++
         if (replaceDraft || draft == saved) {
             draft = value
             conflict = false
@@ -329,13 +331,16 @@ internal fun ShareLimitsRow(
         if (busy) return
         busy = true
         try {
+            // A defaults save may finish while this request is suspended. Never stamp
+            // an older reply with the revision that happened to be current on arrival.
+            val requestRevision = policies.revision
             val result = client.limits(id, source, if (save) requireNotNull(row).update(draft) else null)
             client.requireCurrent()
             // Refresh inherited labels after a conflict or mutation, but keep the exact reply
             // and generation from this request. Other open editors own their drafts.
             if (save || stale || row != null) policies.reconcile(client)
             client.requireCurrent()
-            rowRevision = policies.revision
+            rowRevision = requestRevision
             row = result
             draft = result.limits
             editing = false
