@@ -1,8 +1,0 @@
-# Secondary actions separated playback and tracks when an Original action was available.
-[[fixes]]
-id = "android.share-track-order"
-commits = ["bc9b9c15ec4bc085be7801bba6cd77d488a3e635"]
-source = "clients/android/app/src/main/java/tv/plurx/app/ui/EncoreDetail.kt"
-source_anchor = 'action("selection", "Audio and subtitles"'
-test = "clients/android/app/src/test/java/tv/plurx/app/ui/SharedTitlePageTest.kt"
-test_anchor = "fun limitsTvDark()"
