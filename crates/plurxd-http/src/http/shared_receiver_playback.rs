@@ -1476,7 +1476,7 @@ impl ReceiverStartActor {
             .await
             .map_err(at(ReceiverStartStep::ResponseRecheck))?;
         let guard = self
-            .retain_delivery_connection(state, connection)
+            .retain_delivery_connection(state, connection, Instant::now() + budget::CONTROL)
             .await
             .map_err(at(ReceiverStartStep::ResponseIngress))?;
         {
@@ -1503,6 +1503,7 @@ impl ReceiverStartActor {
         &self,
         state: Arc<AppState>,
         connection: &crate::SharingConnectionCancellation,
+        deadline: Instant,
     ) -> Result<Arc<dyn Send + Sync>, ReceiverStartError> {
         let (route, proof) = {
             let _lease_observation = self.0.lease_observation.lock().await;
@@ -1526,7 +1527,7 @@ impl ReceiverStartActor {
             &route,
             &proof,
             connection,
-            Instant::now() + Duration::from_secs(9),
+            deadline.min(Instant::now() + budget::CONTROL),
         )
         .await?;
         let local = self.retain_accepted_connection(state, connection)?;
@@ -2767,15 +2768,17 @@ pub(crate) async fn receiver_media(
         }
         return next.run(request).await;
     }
-    marked(
-        receiver_media_actor(
-            state,
-            actor.expect("actual receiver actor"),
-            suffix,
-            request,
-        )
-        .await,
-    )
+    let clock = request.extensions().get::<Budget>().copied();
+    let head = receiver_media_actor(
+        state,
+        actor.expect("actual receiver actor"),
+        suffix,
+        request,
+    );
+    marked(match clock {
+        Some(clock) => clock.receiver_head(head).await,
+        None => head.await, // DELETE keeps its existing settlement contract.
+    })
 }
 /// The Source HLS resource a viewer's public B request names.
 ///
@@ -3031,7 +3034,7 @@ pub(super) async fn receiver_media_actor(
     }
     let state = Arc::new(state);
     let guard = match actor
-        .retain_delivery_connection(state.clone(), &connection)
+        .retain_delivery_connection(state.clone(), &connection, deadline)
         .await
     {
         Ok(guard) => guard,

@@ -822,12 +822,12 @@ fn remaining(deadline: Instant) -> Result<u32, ApiError> {
     u32::try_from(
         deadline
             .checked_duration_since(Instant::now())
-            .ok_or_else(unavailable)?
+            .ok_or_else(super::live_refusal_retry)?
             .as_millis(),
     )
     .ok()
     .filter(|value| *value > 100)
-    .ok_or_else(unavailable)
+    .ok_or_else(super::live_refusal_retry)
 }
 fn received_deadline(remaining_ms: u32, budget: Duration) -> Result<Instant, ApiError> {
     if remaining_ms <= 100 || u128::from(remaining_ms) > budget.as_millis() {
@@ -850,6 +850,14 @@ async fn bounded<T: Serialize>(
     deadline: Instant,
 ) -> Result<crate::http::peer_transport::PeerResponse, ApiError> {
     bounded_for(state, owner, None, path, value, deadline).await
+}
+// Only a deadline is retry evidence. Authentication failures and
+// affirmative authority refusals must retain their original classification.
+fn forwarding_failure(error: crate::http::peer_transport::PeerTransportError) -> ApiError {
+    match error {
+        crate::http::peer_transport::PeerTransportError::TimedOut => super::live_refusal_retry(),
+        _ => unavailable(),
+    }
 }
 async fn bounded_for<T: Serialize>(
     state: &AppState,
@@ -886,7 +894,7 @@ async fn bounded_for<T: Serialize>(
                         "invalid_response",
                 }
             );
-            unavailable()
+            forwarding_failure(_error)
         })
 }
 async fn custody(
@@ -1146,7 +1154,7 @@ async fn register(
                 .reconcile_guard(&held.obligation),
         )
         .await
-        .map_err(|_| unavailable())?
+        .map_err(|_| super::live_refusal_retry())?
         .map_err(|_| unavailable())?;
         (held, guard)
     } else {
@@ -1178,7 +1186,7 @@ async fn register(
             state.sharing.accepted_drivers.registration_guard(),
         )
         .await
-        .map_err(|_| unavailable())?
+        .map_err(|_| super::live_refusal_retry())?
         .map_err(|_| unavailable())?;
         let mut entries = registry.held.lock().expect("Source outer obligations");
         if entries.len() >= HELD_MAX {
@@ -1512,7 +1520,7 @@ async fn route(
         .map_err(|_| {
             #[cfg(test)]
             eprintln!("Source forwarding route resolution timed out");
-            unavailable()
+            super::live_refusal_retry()
         })?
         .inspect_err(|_error| {
             #[cfg(test)]
@@ -1761,7 +1769,7 @@ async fn route(
                     tokio::time::Instant::from_std(deadline),
                 )
                 .await
-                .map_err(|_| unavailable())?;
+                .map_err(forwarding_failure)?;
             return stream_response(response, permit, deadline);
         } else {
             let response = bounded_for(
@@ -1895,7 +1903,7 @@ async fn pack_control(response: Response, deadline: Instant) -> Result<Vec<u8>, 
         axum::body::to_bytes(body, 24 * 1024),
     )
     .await
-    .map_err(|_| unavailable())?
+    .map_err(|_| super::live_refusal_retry())?
     .map_err(|_| unavailable())?;
     let headers: Vec<_> = end_to_end(&parts.headers)
         .iter()
@@ -2042,7 +2050,7 @@ async fn receive_at(
         ),
     )
     .await
-    .map_err(|_| unavailable())??;
+    .map_err(|_| super::live_refusal_retry())??;
     trace.at("forward.receiver_range");
     let receiver_range = if wire.authority.cleanup_only || op == Operation::End {
         false
@@ -2083,7 +2091,7 @@ async fn receive_at(
             .oneshot(request),
     )
     .await
-    .map_err(|_| unavailable())?
+    .map_err(|_| super::live_refusal_retry())?
     .unwrap_or_else(|never| match never {});
     trace.at("forward.signed_reply");
     if op.media() {

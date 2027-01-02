@@ -32,6 +32,7 @@ pub(crate) use storage::{CopyRangeFiles, CopyRangePublisher};
 mod fill;
 pub(crate) use fill::{fill_copy_gap, CopyGapFill, CopyGapFillError};
 mod meter;
+pub(crate) use meter::ProductionMark;
 mod start_window;
 pub(crate) use start_window::{rehearse_start_window, StartWindow, StartWindowRehearsal};
 mod production;

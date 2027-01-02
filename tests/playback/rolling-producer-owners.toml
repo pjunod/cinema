@@ -3422,7 +3422,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-http/src/http/shared_source_ingress.rs" = 1
 "crates/plurxd-http/src/http/shared_source_playback.rs" = 10
 # Unadmitted End tests: two served listeners and one held Start request, each stopped and awaited in its test (+3).
-"crates/plurxd-http/src/http/shared_source_playback/tests.rs" = 50
+"crates/plurxd-http/src/http/shared_source_playback/tests.rs" = 51
 "crates/plurxd-http/src/http/shared_source_playback/tests/captions.rs" = 1
 "crates/plurxd-http/src/http/shared_source_playback/tests/census_order.rs" = 2
 "crates/plurxd-http/src/http/shared_source_playback/tests/resume.rs" = 1
@@ -5632,11 +5632,13 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/http/shared_receiver_forwarding.rs" = 9
 "crates/plurxd-http/src/http/shared_receiver_forwarding_fixture.rs" = 4
 "crates/plurxd-http/src/http/shared_receiver_ingress.rs" = 1
-"crates/plurxd-http/src/http/shared_receiver_ingress_custody.rs" = 12
-"crates/plurxd-http/src/http/shared_receiver_join.rs" = 4
+"crates/plurxd-http/src/http/shared_receiver_ingress_custody.rs" = 13
+"crates/plurxd-http/src/http/shared_receiver_join.rs" = 5
 "crates/plurxd-http/src/http/shared_receiver_orphans.rs" = 9
 "crates/plurxd-http/src/http/shared_receiver_playback.rs" = 20
 "crates/plurxd-http/src/http/shared_receiver_retirement.rs" = 7
+# One absolute viewer timer bounds admission through publication of the response head.
+"crates/plurxd-http/src/http/shared_request_budget.rs" = 1
 # The held-range test waits past the peer guard's 3 s default (+1).
 "crates/plurxd-http/src/http/shared_source_activity_tests.rs" = 1
 # +5: the idle tests' bounded waits (four timeouts) and one 5 ms observation poll. Test-only.
@@ -5650,7 +5652,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/http/shared_source_ingress.rs" = 9
 "crates/plurxd-http/src/http/shared_source_playback.rs" = 9
 # The held-Body Start test waits for retirement's response barrier with one bounded timeout and one poll sleep (+2).
-"crates/plurxd-http/src/http/shared_source_playback/tests.rs" = 79
+"crates/plurxd-http/src/http/shared_source_playback/tests.rs" = 82
 "crates/plurxd-http/src/http/shared_source_playback/tests/captions.rs" = 1
 "crates/plurxd-http/src/http/shared_source_playback/tests/census_order.rs" = 1
 "crates/plurxd-http/src/http/shared_source_playback/tests/resume.rs" = 2
@@ -8637,7 +8639,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 # Cluster feature visibility (#2198): three status() reads classify the owner's
 # answer to a forwarded Start; they launch no process.
 "crates/plurxd-http/src/http/shared_receiver_ingress.rs" = 4
-"crates/plurxd-http/src/http/shared_receiver_ingress_custody.rs" = 1
+"crates/plurxd-http/src/http/shared_receiver_ingress_custody.rs" = 2
 "crates/plurxd-http/src/http/shared_receiver_orphans.rs" = 6
 "crates/plurxd-http/src/http/shared_receiver_playback.rs" = 4
 # Includes the fixture-only split HTTP client.
@@ -8652,7 +8654,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-http/src/http/shared_source_playback.rs" = 10
 # The held-Body Start test reads its HTTP response status once; it launches no process (+1).
 # Unadmitted End tests read HTTP response statuses; they launch no process (+5).
-"crates/plurxd-http/src/http/shared_source_playback/tests.rs" = 105
+"crates/plurxd-http/src/http/shared_source_playback/tests.rs" = 108
 "crates/plurxd-http/src/http/shared_source_playback/tests/captions.rs" = 2
 "crates/plurxd-http/src/http/shared_source_playback/tests/census_order.rs" = 1
 "crates/plurxd-http/src/http/shared_source_playback/tests/resume.rs" = 1

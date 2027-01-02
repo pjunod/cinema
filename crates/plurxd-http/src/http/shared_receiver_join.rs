@@ -128,7 +128,9 @@ impl<K: Eq + Send + Sync + 'static, T: Opened> Joining<K, T> {
                         // the final reader interrupts a blocked upstream read.
                         let mut outputs = Vec::new();
                         for waiter in waiters {
-                            let (tx, rx) = mpsc::channel(2);
+                            // Reserve an error slot so lag cannot look like clean EOF.
+                            let (tx, rx) = mpsc::channel(3);
+                            let terminal = tx.clone().try_reserve_owned().expect("new queue");
                             let stream = futures_util::stream::unfold(rx, |mut rx| async move {
                                 rx.recv().await.map(|chunk| (chunk, rx))
                             });
@@ -136,27 +138,51 @@ impl<K: Eq + Send + Sync + 'static, T: Opened> Joining<K, T> {
                                 .send(Ok(value.with_body(Body::from_stream(stream))))
                                 .is_ok()
                             {
-                                outputs.push(tx);
+                                outputs.push((tx, terminal));
                             }
                         }
                         let mut incoming =
                             std::mem::replace(value.body(), Body::empty()).into_data_stream();
                         loop {
-                            outputs.retain(|tx| !tx.is_closed());
+                            outputs.retain(|(tx, _)| !tx.is_closed());
                             if outputs.is_empty() {
                                 break;
                             }
                             let chunk = tokio::select! {
                                 biased;
-                                _=futures_util::future::join_all(outputs.iter().map(|tx| tx.closed()))=>break,
+                                _=futures_util::future::join_all(outputs.iter().map(|(tx, _)| tx.closed()))=>break,
                                 chunk=incoming.next()=>match chunk{Some(chunk)=>chunk,None=>break}
                             };
                             // Keep the cause chain intact. T2 may reopen a
                             // transport interruption, never an idle timeout.
                             let chunk = chunk.map_err(Arc::new);
-                            for tx in &outputs {
-                                let _ = tx.send(chunk.clone()).await;
-                            }
+                            // Two data frames absorb bursts. Bound backpressure
+                            // concurrently so delays cannot add up per reader.
+                            let sent = futures_util::future::join_all(outputs.drain(..).map(
+                                |(tx, terminal)| {
+                                    let chunk = chunk.clone();
+                                    async move {
+                                        match tx
+                                            .send_timeout(chunk, Duration::from_millis(250))
+                                            .await
+                                        {
+                                            Ok(()) => Some((tx, terminal)),
+                                            Err(mpsc::error::SendTimeoutError::Closed(_)) => None,
+                                            Err(mpsc::error::SendTimeoutError::Timeout(_)) => {
+                                                terminal.send(Err(Arc::new(axum::Error::new(
+                                                    std::io::Error::new(
+                                                        std::io::ErrorKind::TimedOut,
+                                                        "joined reader stalled",
+                                                    ),
+                                                ))));
+                                                None
+                                            }
+                                        }
+                                    }
+                                },
+                            ))
+                            .await;
+                            outputs.extend(sent.into_iter().flatten());
                             if chunk.is_err() {
                                 break;
                             }
@@ -253,6 +279,30 @@ mod tests {
                 .expect("bytes"),
             "next"
         );
+    }
+    #[tokio::test]
+    async fn channel_parked_reader_fails_without_blocking_active_sibling() {
+        let flights = Joining::<u32, ((), Body)>::default();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let chunks = futures_util::stream::iter(
+            (0..64u8).map(|i| Ok::<_, std::io::Error>(axum::body::Bytes::from(vec![i]))),
+        );
+        let (parked, active) = tokio::join!(biased;
+            flights.open(1, deadline, async move { Ok(media(Body::from_stream(chunks))) }),
+            flights.open(1, deadline, async { panic!("duplicate") }),
+        );
+        let bytes = tokio::time::timeout(
+            Duration::from_secs(2),
+            axum::body::to_bytes(active.expect("active").1, 64),
+        )
+        .await
+        .expect("active reader progresses")
+        .expect("complete body");
+        assert_eq!(bytes.as_ref(), (0..64u8).collect::<Vec<_>>());
+        let error = axum::body::to_bytes(parked.expect("parked").1, 64)
+            .await
+            .expect_err("lag is explicit");
+        assert!(error.to_string().contains("joined reader stalled"));
     }
     #[tokio::test]
     async fn channel_last_reader_cancels_parked_body() {

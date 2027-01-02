@@ -136,6 +136,21 @@ pub(super) async fn receiver_direct(
     request: axum::extract::Request,
 ) -> Response {
     let deadline = Budget::viewer(request.headers(), request.extensions(), budget::DIRECT).0;
+    Budget(deadline)
+        .receiver_head(direct_head(
+            state, import, locator, method, request, deadline,
+        ))
+        .await
+}
+
+async fn direct_head(
+    state: AppState,
+    import: String,
+    locator: String,
+    method: Method,
+    request: axum::extract::Request,
+    deadline: Instant,
+) -> Response {
     let (mut parts, _) = request.into_parts();
     let Some(session) = session_query(parts.uri.query()) else {
         return refusal(StatusCode::BAD_REQUEST, "sharing_delivery_session_required");
@@ -287,7 +302,7 @@ pub(super) async fn receiver_direct_actor(
     }
     let state = Arc::new(state);
     let guard = match actor
-        .retain_delivery_connection(state.clone(), connection)
+        .retain_delivery_connection(state.clone(), connection, deadline)
         .await
     {
         Ok(guard) => guard,

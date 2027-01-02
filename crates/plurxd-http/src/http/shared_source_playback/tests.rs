@@ -277,7 +277,20 @@ async fn sharing_source_finished_responses_leave_a_keep_alive_connection_usable(
             let mut resource = "index.m3u8".to_owned();
             // A spent viewer budget must elicit a typed retry and leave
             // the same channel usable for the next request.
-            for (i, budget_ms) in [1u32, 8000, 8000, 8000].into_iter().enumerate() {
+            for (i, budget_ms) in [1u32, 500, 500, 8000, 8000, 8000].into_iter().enumerate() {
+                // Park discovery and then the principal's real registration
+                // gate. Both expire at the inner work deadline.
+                let held = if i == 2 {
+                    Some(
+                        entry
+                            .registration_gate
+                            .acquire(Instant::now() + Duration::from_secs(2))
+                            .await
+                            .expect("hold registration"),
+                    )
+                } else {
+                    None
+                };
                 let before = writes();
                 recipe["resource"] = json!(resource);
                 let mut request = axum::http::Request::builder()
@@ -291,9 +304,26 @@ async fn sharing_source_finished_responses_leave_a_keep_alive_connection_usable(
                 request
                     .headers_mut()
                     .insert("x-plurx-budget-ms", budget_ms.into());
-                let reply = sender.send_request(request).await.expect("H2 resource");
+                let reply = if i == 1 {
+                    let pause = fixture
+                        .state
+                        .source_http_starts
+                        .discovery_pause
+                        .arm("resource_discovery");
+                    let (reached, reply) = tokio::time::timeout(Duration::from_secs(2), async {
+                        tokio::join!(pause.reached(), sender.send_request(request))
+                    })
+                    .await
+                    .expect("discovery deadline");
+                    reached.release();
+                    reply
+                } else {
+                    sender.send_request(request).await
+                }
+                .expect("H2 resource");
+                drop(held);
                 let status = reply.status();
-                if i == 0 {
+                if i < 3 {
                     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
                     assert_eq!(reply.headers()[axum::http::header::RETRY_AFTER], "1");
                     let answer =
@@ -312,7 +342,7 @@ async fn sharing_source_finished_responses_leave_a_keep_alive_connection_usable(
                         .await
                         .expect("whole resource");
                 assert!(!bytes.is_empty());
-                if i == 1 {
+                if i == 3 {
                     resource = std::str::from_utf8(&bytes)
                         .expect("media playlist")
                         .lines()
@@ -3072,6 +3102,103 @@ async fn sharing_source_unanswerable_store_passes_within_the_confirmed_lease_and
         ),
         "{settled:?}"
     );
+    session.stop().await;
+    fixture.shutdown().await;
+}
+
+/// The last cancelled HTTP/2 reader must release the Source slot even
+/// while the producer is alive and has yet to publish that segment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn channel_cancelled_h2_wait_releases_source_slot_and_short_budget_keeps_session() {
+    use std::time::Duration;
+    let fixture = real_source_start_fixture_with(SourceFixtureMode::RangeSilentViewer, None).await;
+    let session = LiveSourceSession::start(&fixture, false).await;
+    let owned = live_source_owner(&fixture).await;
+    let actor = &owned.actor;
+    let production = actor.growing_fixture().expect("growing").production();
+    assert!(!production.complete().await);
+    let socket = tokio::net::TcpStream::connect(session.address)
+        .await
+        .expect("loopback");
+    let (mut sender, driver) =
+        hyper::client::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+            .handshake::<_, axum::body::Body>(hyper_util::rt::TokioIo::new(socket))
+            .await
+            .expect("H2 handshake");
+    let driver = tokio::spawn(driver);
+    let request = |resource: &str, budget_ms: u32| {
+        let mut recipe: Value = serde_json::from_slice(&session.status_body).expect("recipe");
+        recipe["resource"] = json!(resource);
+        let mut request = axum::http::Request::builder()
+            .method("POST")
+            .uri(format!("{}/resources", session.operation))
+            .body(axum::body::Body::from(
+                serde_json::to_vec(&recipe).expect("resource"),
+            ))
+            .expect("request");
+        *request.headers_mut() = fixture.headers.clone();
+        request
+            .headers_mut()
+            .insert("x-plurx-budget-ms", budget_ms.into());
+        request
+    };
+    let released = || async {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let changed = actor.source_changed_for_test().notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                if actor.source_body_count_for_test() == 0 {
+                    return;
+                }
+                changed.await;
+            }
+        })
+        .await
+        .expect("Source slot released before the request deadline");
+    };
+    released().await;
+    let unpublished = plurx_core::fmp4::segment_name(9999);
+    let anchor = production.bank_anchor().await;
+    {
+        let response = sender.send_request(request(&unpublished, 20000));
+        tokio::pin!(response);
+        tokio::select! {
+            result = &mut response => panic!("early head: {:?}", result.map(|reply| reply.status())),
+            () = actor.waiting_for_segment_for_test() => {}
+            _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("never reached production wait"),
+        }
+        assert_eq!(actor.source_body_count_for_test(), 1);
+    }
+    released().await;
+    assert_eq!(production.bank_anchor().await, anchor);
+    assert!(!actor.retirement_requested_for_test());
+    // Drain any coalesced wake left by the cancelled request. The short
+    // budget must reach publication, not merely time out during routing.
+    let _ = futures_util::FutureExt::now_or_never(actor.waiting_for_segment_for_test());
+    let response = sender.send_request(request(&unpublished, 200));
+    tokio::pin!(response);
+    tokio::select! {
+        biased;
+        () = actor.waiting_for_segment_for_test() => {}
+        result = &mut response => panic!("short request missed publication wait: {:?}", result.map(|reply| reply.status())),
+    }
+    let retry = response.await.expect("short budget");
+    assert!(LiveSourceSession::is_retry(retry.map(axum::body::Body::new)).await);
+    released().await;
+    assert!(!actor.retirement_requested_for_test());
+    let next = sender
+        .send_request(request("index.m3u8", 8000))
+        .await
+        .expect("same channel");
+    assert_eq!(next.status(), StatusCode::OK);
+    let playlist = axum::body::to_bytes(axum::body::Body::new(next.into_body()), 4 * 1024 * 1024)
+        .await
+        .expect("playlist");
+    assert!(playlist.starts_with(b"#EXTM3U"));
+    drop(sender);
+    driver.abort();
+    let _ = driver.await;
     session.stop().await;
     fixture.shutdown().await;
 }

@@ -634,7 +634,10 @@ pub(super) async fn receiver_status(
         _ => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
     let body = shared_status_body(&actor.0.intent.recipe, &tuple, &status);
-    let guard = match actor.retain_delivery_connection(state, connection).await {
+    let guard = match actor
+        .retain_delivery_connection(state, connection, deadline)
+        .await
+    {
         Ok(guard) => guard,
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
@@ -720,7 +723,7 @@ pub(super) async fn receiver_control(
         };
     }
     let guard = match actor
-        .retain_delivery_connection(state.clone(), connection)
+        .retain_delivery_connection(state.clone(), connection, deadline)
         .await
     {
         Ok(guard) => guard,

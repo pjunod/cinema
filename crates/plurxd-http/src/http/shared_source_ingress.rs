@@ -30,7 +30,7 @@ impl RegistrationGate {
     ) -> Result<tokio::sync::MutexGuard<'_, ()>, ApiError> {
         tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), self.0.lock())
             .await
-            .map_err(|_| unavailable())
+            .map_err(|_| live_refusal_retry())
     }
 }
 
@@ -963,7 +963,7 @@ pub(super) async fn register_local(
         register_local_locked(state, connection, entry, value),
     )
     .await
-    .map_err(|_| unavailable())?
+    .map_err(|_| live_refusal_retry())?
 }
 
 async fn register_local_locked(

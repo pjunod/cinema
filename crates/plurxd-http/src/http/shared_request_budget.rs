@@ -5,7 +5,7 @@ use plurxd_app::sharing_client::REQUEST_BUDGET_HEADER;
 use std::time::{Duration, Instant};
 
 pub(super) const MEDIA: Duration = Duration::from_secs(8);
-pub(super) const DIRECT: Duration = Duration::from_secs(25);
+pub(super) const DIRECT: Duration = crate::transcode::source_actor::SOURCE_RESOURCE_WINDOW;
 pub(super) const CONTROL: Duration = Duration::from_secs(9);
 pub(super) const COMMAND: Duration = Duration::from_secs(4);
 pub(super) const TRANSIT: Duration = Duration::from_millis(100);
@@ -63,6 +63,19 @@ impl Budget {
     pub(super) fn viewer(headers: &HeaderMap, extensions: &Extensions, cap: Duration) -> Self {
         let allowance = provided(headers).unwrap_or(cap).min(cap);
         Self(Instant::now() + allowance.saturating_sub(measured(extensions).max(ANSWER)))
+    }
+    /// Bound all admission and authority reads through publication of the
+    /// head. Accepted driver monitors retain any physical registration debt.
+    pub(super) async fn receiver_head(
+        self,
+        head: impl std::future::Future<Output = axum::response::Response>,
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse;
+        tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(self.0.into()) => axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            response = head => response,
+        }
     }
     pub(super) fn source(headers: &HeaderMap, extensions: &Extensions) -> Option<Self> {
         // The Receiver already subtracted the identity RTT. Reserve time

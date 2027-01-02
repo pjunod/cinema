@@ -55,6 +55,11 @@ pub(crate) struct SourceGrowingBacking {
     pub(crate) file: Arc<plurx_core::domain::MediaFile>,
     pub(crate) request: SessionRequest,
     pub(crate) production: Arc<CopyRangeProduction>,
+    // Count demand against this producer only, across short resource budgets.
+    pub(super) stall_window:
+        std::sync::Mutex<Option<super::StallWindow<crate::copyrange::ProductionMark>>>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) waiting_for_segment: tokio::sync::Notify,
     pub(crate) delivery: Arc<crate::meter::Meter>,
     activity: GrowingActivity,
     pub(crate) lifecycle: tokio::sync::Mutex<()>,
@@ -221,6 +226,7 @@ impl SourceViewerActor {
         backing: Arc<SourceGrowingBacking>,
         resource: &SharingHlsResource,
         deadline: Instant,
+        wait: &super::ResourceWait,
     ) -> Result<SourceOpenedResource, super::LiveRefusal> {
         use super::LiveRefusal;
         let unsupported = LiveRefusal::terminal(SourceWorkerError::Unsupported);
@@ -442,7 +448,19 @@ impl SourceViewerActor {
                         return Err(ended);
                     }
                     drop(files);
-                    if let Err(end) = waiter.changed(changed).await {
+                    // Only the unpublished wait is disposable. Keep custody
+                    // through physical opens and publication of served media.
+                    let _pending = wait.unpublished(&backing);
+                    #[cfg(any(test, feature = "test-support"))]
+                    backing.waiting_for_segment.notify_one();
+                    let outcome = tokio::select! {
+                        biased;
+                        _ = wait.cancelled.cancelled() => {
+                            return Err(LiveRefusal::transient(SourceWorkerError::Deadline));
+                        }
+                        outcome = waiter.changed(changed) => outcome,
+                    };
+                    if let Err(end) = outcome {
                         // Anything not yet published is at or past the
                         // production head. A viewer waiting there while the
                         // bank holds is ahead of the bank's own picture of
@@ -453,9 +471,10 @@ impl SourceViewerActor {
                         {
                             backing.production.reanchor_at_head();
                         }
-                        return Err(
-                            self.deadline_refusal(end == crate::copyrange::DeadlineEnd::Stalled)
-                        );
+                        return Err(self.deadline_refusal(
+                            end == crate::copyrange::DeadlineEnd::Stalled
+                                && wait.stall_proven(&backing),
+                        ));
                     }
                 };
                 // The opened immutable segment is pinned through the real body.
@@ -1110,6 +1129,9 @@ impl TranscodeManager {
             file,
             request: prepared.request().clone(),
             production,
+            stall_window: Default::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            waiting_for_segment: Default::default(),
             delivery: Arc::new(crate::meter::Meter::for_method("copy")),
             activity: GrowingActivity::new(Instant::now()),
             lifecycle: tokio::sync::Mutex::new(()),

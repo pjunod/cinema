@@ -386,6 +386,17 @@ struct ReceiverRegistrationCoordinator {
     gate: std::sync::Weak<tokio::sync::Mutex<()>>,
 }
 impl ReceiverIngressCache {
+    async fn acquire_registration(
+        &self,
+        tuple: &ReceiverForwardTuple,
+        deadline: Instant,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>, ReceiverStartError> {
+        let gate = self.registration_gate(tuple)?;
+        tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), gate.lock_owned())
+            .await
+            .map_err(|_| ReceiverStartError::Deadline)
+    }
+
     fn registration_gate(
         &self,
         tuple: &ReceiverForwardTuple,
@@ -489,15 +500,12 @@ pub(super) async fn receiver_forward_admit(
     // The scheduling guard moves into the accepted monitor: cancellation of
     // this caller must not expose another driver while Register is in flight.
     // An uncertain outcome releases scheduling only, retaining the common fence.
-    let gate = state
+    let registration_guard = state
         .sharing
         .receiver_starts
         .ingress
-        .registration_gate(&tuple)?;
-    let registration_guard =
-        tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), gate.lock_owned())
-            .await
-            .map_err(|_| ReceiverStartError::Deadline)?;
+        .acquire_registration(&tuple, deadline)
+        .await?;
     let driver = state
         .sharing
         .accepted_drivers
@@ -1071,6 +1079,43 @@ pub(super) async fn confirmed_terminal_end(state: &AppState, tuple: &ReceiverFor
 mod registration_coordination_tests {
     use super::*;
     use futures_util::FutureExt;
+
+    #[tokio::test]
+    async fn channel_viewer_deadline_bounds_blocked_receiver_admission() {
+        use axum::{http::StatusCode, response::IntoResponse};
+        let cache = ReceiverIngressCache::default();
+        let tuple = ReceiverForwardTuple {
+            incarnation_id: Uuid::new_v4(),
+            session_id: Uuid::new_v4(),
+            owner_node_id: "owner".into(),
+            owner_epoch: 1,
+            owner_identity: "a".repeat(64),
+        };
+        let gate = cache.registration_gate(&tuple).expect("principal");
+        let held = gate.lock().await;
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("x-plurx-budget-ms", 500.into());
+        for cap in [budget::MEDIA, budget::DIRECT, budget::CONTROL] {
+            let clock = Budget::viewer(&headers, &Default::default(), cap);
+            let admission = async {
+                match cache.acquire_registration(&tuple, clock.0).await {
+                    Ok(_) => StatusCode::OK.into_response(),
+                    Err(ReceiverStartError::Deadline) => {
+                        StatusCode::SERVICE_UNAVAILABLE.into_response()
+                    }
+                    Err(_) => panic!("unexpected refusal"),
+                }
+            };
+            let response =
+                tokio::time::timeout(Duration::from_secs(1), clock.receiver_head(admission))
+                    .await
+                    .expect("blocked admission respects viewer budget");
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert!(Instant::now() >= clock.0);
+        }
+        drop(held);
+        assert!(gate.try_lock().is_ok());
+    }
 
     /// This pins registration scheduling and the existing ambiguity fence;
     /// constructed driver identities do not claim a physical closure receipt.
