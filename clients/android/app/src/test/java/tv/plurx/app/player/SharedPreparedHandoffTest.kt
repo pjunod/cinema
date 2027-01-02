@@ -305,8 +305,15 @@ class SharedPreparedHandoffTest {
                 delay(2)
             }
         }
-        suspend fun open(firstFrame: Boolean, retryMs: Long, priorRecoveries: Int) {
+        suspend fun open(firstFrame: Boolean, retryMs: Long, priorRecoveries: Int, lowerAuto: Boolean) {
             f.login()
+            if (lowerAuto) {
+                f.startReply = { i, _ ->
+                    if (i != 1) f.hlsReply(i) else
+                        JsonObject(Json.parseToJsonElement(f.hlsReply(i)).jsonObject + ("height" to JsonPrimitive(1080))).toString()
+                }
+                f.decisionWire = { f.decision("transcode") }
+            }
             owner.start(f.plan(f.context(), selection = SharedSelection(PlaybackQuality.Auto, subtitle = 4)))
             repeat(priorRecoveries) {
                 val recovery = requireNotNull(owner.rendererFailed(502, "prior failure"))
@@ -324,12 +331,55 @@ class SharedPreparedHandoffTest {
                     else -> 200 to offer(f, body)
                 }
             }
-            owner.restoreSubtitle(null)
+            if (lowerAuto) {
+                renderer.transfer = slowTransfer(1)
+                owner.tickNow(false)
+            } else owner.restoreSubtitle(null)
             await {
                 if (!renderer.switched) advance(50)
                 renderer.switched && (!firstFrame || owner.reconnecting.value)
             }
         }
+        // Hold only the HTTP worker. Pump the owner's dispatcher so the
+        // intervening command issues before the Start response returns.
+        suspend fun interruptStart(index: Int, start: suspend SharedPlaybackOwner.() -> Unit, during: () -> Unit) {
+            val release = java.util.concurrent.CountDownLatch(1)
+            f.startReply = { i, _ ->
+                if (i == index) check(release.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                f.hlsReply(i)
+            }
+            val request = owner.launch(start)
+            try {
+                await { f.starts == index }
+                during()
+                advance(0)
+            } finally { release.countDown() }
+            await { request.isCompleted }
+        }
+
+        fun checkAttached(at: Long, playing: Boolean) {
+            assertEquals(at / 1000.0, f.body("start", f.starts - 1).getValue("start").jsonPrimitive.double, 0.0)
+            assertEquals(at, renderer.position())
+            assertEquals(playing, renderer.active)
+            assertNull(owner.selection.value?.subtitle)
+            assertEquals(1, commits.size)
+        }
+
+        fun slowTransfer(index: Int) = AutoCompletedTransfer(
+            1_000_000, 4_000, time.currentTime, "https://b.test", true, false, null,
+            "https://b.test/api/v1/hls/${f.session(index)}/seg01.m4s", 2_000,
+        )
+
+        suspend fun failedOutsideSeek(held: Boolean) {
+            if (held) owner.setPlaying(false)
+            f.startStatus = { if (it == 2) 502 else 200 }
+            owner.seek(72_000)
+            assertEquals(72.0, f.body("start", 1).getValue("start").jsonPrimitive.double, 0.0)
+            assertFalse(renderer.active)
+            assertEquals(!held, owner.retiredWhilePlaying.value)
+            owner.framePresented() // A late frame on the old item cannot land this seek.
+        }
+
         suspend fun replacement(at: Long? = null) {
             await { owner.currentSession?.sessionId == f.session(2) && f.log.contains("delete ${f.session(1)}") }
             assertEquals(2, f.starts)
@@ -341,11 +391,11 @@ class SharedPreparedHandoffTest {
         }
     }
 
-    private fun switched(firstFrame: Boolean = true, retryMs: Long = 4_294_967_295L, priorRecoveries: Int = 0,
+    private fun switched(firstFrame: Boolean = true, retryMs: Long = 4_294_967_295L, priorRecoveries: Int = 0, lowerAuto: Boolean = false,
                          check: suspend Switched.() -> Unit): Unit = runBlocking {
         val rig = Switched(this)
         try {
-            rig.open(firstFrame, retryMs, priorRecoveries)
+            rig.open(firstFrame, retryMs, priorRecoveries, lowerAuto)
             rig.check()
         } finally {
             val stopped = rig.owner.beginStop()
@@ -427,6 +477,211 @@ class SharedPreparedHandoffTest {
         replacement(72_000)
         assertFalse(renderer.active)
         assertEquals(1, commits.size)
+    }
+
+    @Test fun failedOutsideSeekRetryRestoresTargetAndTracks() = switched {
+        failedOutsideSeek(held = false)
+        owner.retry()
+        assertEquals(3, f.starts)
+        checkAttached(72_000, playing = true)
+    }
+
+    @Test fun failedOutsideSeekHeldUntilPlayRestoresTarget() = switched {
+        failedOutsideSeek(held = true)
+        owner.tickNow(false)
+        assertEquals(2, f.starts)
+        owner.setPlaying(true)
+        checkAttached(72_000, playing = true)
+    }
+
+    @Test fun failedOutsideSeekSupersededByNewerHeldSeek() = switched {
+        failedOutsideSeek(held = true)
+        owner.seek(42_000)
+        checkAttached(42_000, playing = false)
+    }
+
+    @Test fun failedOutsideSeekSurvivesNewerTrackSelectionAndHold() = switched {
+        failedOutsideSeek(held = true)
+        f.decisionWire = { f.decision("transcode") }
+        owner.change(manual720.copy(audio = 2))
+        checkAttached(72_000, playing = false)
+        assertEquals(manual720.copy(audio = 2), owner.selection.value)
+    }
+
+    @Test fun failedManualChoiceRetryKeepsManualAndDisablesStepDown() = switched {
+        f.decisionWire = { f.decision("transcode") }
+        f.startStatus = { if (it == 2) 502 else 200 }
+        owner.change(manual720)
+        assertFalse(renderer.active)
+        owner.retry()
+        assertEquals(3, f.starts)
+        assertEquals(720, f.body("start", 2).getValue("height").jsonPrimitive.int)
+        assertEquals(manual720, owner.selection.value)
+        f.control = { _, body -> 200 to f.accepted(body) }
+        renderer.transfer = slowTransfer(3)
+        owner.tickNow(false)
+        val ask = f.body("control ${f.session(3)}").getValue("selection").jsonObject
+        assertEquals(720, ask.getValue("quality").jsonObject.getValue("height").jsonPrimitive.int)
+        assertEquals(3, f.starts)
+        assertEquals(1, commits.size)
+    }
+
+    @Test fun failedManualChoiceHeldUntilPlayKeepsManual() = switched {
+        owner.setPlaying(false)
+        f.decisionWire = { f.decision("transcode") }
+        f.startStatus = { if (it == 2) 502 else 200 }
+        owner.change(manual720)
+        assertFalse(renderer.active)
+        owner.setPlaying(true)
+        assertEquals(manual720, owner.selection.value)
+        assertTrue(renderer.active)
+    }
+
+    @Test fun failedManualChoiceUsesNewerSeekAndTrackWithoutBecomingAuto() = switched {
+        f.decisionWire = { f.decision("transcode") }
+        f.startStatus = { if (it in 2..3) 502 else 200 }
+        owner.change(manual720)
+        val newer = owner.launch { seek(80_000) }
+        await { newer.isCompleted }
+        owner.change(requireNotNull(owner.standingSelection).copy(audio = 2))
+        assertEquals(manual720.copy(audio = 2), owner.selection.value)
+        checkAttached(80_000, playing = true)
+    }
+
+    @Test fun failedLoweredAutoTrackEditKeepsWireRungAndHold() = switched(lowerAuto = true) {
+        owner.setPlaying(false)
+        f.startStatus = { if (it == 2) 502 else 200 }
+        owner.seek(72_000)
+        owner.change(requireNotNull(owner.standingSelection).copy(audio = 2, subtitle = null))
+        checkAttached(72_000, playing = false)
+        assertEquals(720, f.body("start", 2).getValue("height").jsonPrimitive.int)
+        assertEquals(SharedSelection(PlaybackQuality.Auto, audio = 2), owner.selection.value)
+    }
+
+    @Test fun failedLoweredAutoRetryKeepsStepDownEligible() = switched(lowerAuto = true) {
+        f.startStatus = { if (it == 2) 502 else 200 }
+        owner.seek(72_000)
+        owner.retry()
+        assertEquals(720, f.body("start", 2).getValue("height").jsonPrimitive.int)
+        assertEquals(PlaybackQuality.Auto, owner.selection.value?.quality)
+        f.control = { _, body -> 200 to f.accepted(body) }
+        renderer.transfer = slowTransfer(3)
+        owner.tickNow(false)
+        // A declined Auto offer stays on the incumbent. Check the actual ask.
+        val ask = f.body("control ${f.session(3)}").getValue("selection").jsonObject
+        assertTrue(ask.getValue("quality").jsonObject.getValue("height").jsonPrimitive.int < 720)
+        assertEquals(PlaybackQuality.Auto, owner.selection.value?.quality)
+    }
+
+    @Test fun interruptedOutsideSeekWaitsForPlayAndPreservesTarget() = switched {
+        owner.setPlaying(false)
+        interruptStart(2, { seek(72_000) }) {
+            owner.mediaAnswer(tv.plurx.app.data.SharedDeliveryAnswer(410, "session_ended"))
+        }
+        assertFalse(renderer.active)
+        assertTrue(f.log.contains("delete ${f.session(2)}"))
+        assertEquals(2, f.starts)
+        owner.setPlaying(true)
+        checkAttached(72_000, playing = true)
+    }
+
+    @Test fun interruptedManualChoiceSurvivesRetirementAndReplayCleanup() = switched {
+        f.decisionWire = { f.decision("transcode") }
+        interruptStart(2, { change(manual720.copy(audio = 2)) }) {
+            owner.mediaAnswer(tv.plurx.app.data.SharedDeliveryAnswer(410, "session_ended"))
+        }
+        val cleanup = owner.restoreSubtitle(null)
+        await { cleanup.isCompleted }
+        assertEquals(2, f.starts)
+        assertFalse(renderer.active)
+        owner.retry()
+        assertEquals(manual720.copy(audio = 2), owner.selection.value)
+        assertEquals(1, commits.size)
+    }
+
+    @Test fun interruptedQueuedRetryCannotCrossNewRevocation() = switched {
+        lateinit var retry: kotlinx.coroutines.Job
+        interruptStart(2, { seek(72_000) }) {
+            retry = owner.launch { retry() }
+            advance(0)
+            owner.mediaAnswer(tv.plurx.app.data.SharedDeliveryAnswer(403, null))
+        }
+        await { retry.isCompleted }
+        assertTrue(owner.revoked.value)
+        assertFalse(renderer.active)
+        assertEquals(2, f.starts)
+    }
+
+    @Test fun interruptedRetryCannotAttachAfterNewRevocation() = switched {
+        failedOutsideSeek(held = false)
+        interruptStart(3, { retry() }) {
+            owner.mediaAnswer(tv.plurx.app.data.SharedDeliveryAnswer(403, null))
+        }
+        assertTrue(owner.revoked.value)
+        assertFalse(renderer.active)
+        assertTrue(f.log.contains("delete ${f.session(3)}"))
+        assertEquals(1, commits.size)
+    }
+
+    @Test fun interruptedPlayCannotAttachAfterNewRetirement() = switched {
+        failedOutsideSeek(held = true)
+        interruptStart(3, { setPlaying(true) }) {
+            owner.mediaAnswer(tv.plurx.app.data.SharedDeliveryAnswer(410, "session_ended"))
+        }
+        assertFalse(renderer.active)
+        assertTrue(f.log.contains("delete ${f.session(3)}"))
+        owner.retry()
+        checkAttached(72_000, playing = true)
+    }
+
+    @Test fun interruptedRetryHonorsNewerPauseDuringStart() = switched {
+        failedOutsideSeek(held = false)
+        f.control = { _, body -> 200 to f.accepted(body) }
+        interruptStart(3, { retry() }) {
+            owner.launch { setPlaying(false) }
+        }
+        checkAttached(72_000, playing = false)
+    }
+
+    @Test fun interruptedQueuedRetryHonorsNewerPauseBeforeStart() = switched {
+        f.startStatus = { if (it == 2) 502 else 200 }
+        f.control = { _, body -> 200 to f.accepted(body) }
+        lateinit var retry: kotlinx.coroutines.Job
+        interruptStart(2, { seek(72_000) }) {
+            retry = owner.launch { retry() }
+            owner.launch { setPlaying(false) }
+        }
+        await { retry.isCompleted }
+        checkAttached(72_000, playing = false)
+    }
+
+    @Test fun interruptedSeekUsesNewerDestinationAfterFailedStart() = switched {
+        f.startStatus = { if (it == 2) 502 else 200 }
+        lateinit var newer: kotlinx.coroutines.Job
+        interruptStart(2, { seek(72_000) }) {
+            owner.launch { setPlaying(false) }
+            newer = owner.launch { seek(83_000) }
+        }
+        await { newer.isCompleted }
+        assertEquals(3, f.starts)
+        checkAttached(83_000, playing = false)
+    }
+
+    @Test fun interruptedNewerChoiceSurvivesSecondFailedStart() = switched {
+        f.decisionWire = { f.decision("transcode") }
+        f.startStatus = { if (it in 2..3) 502 else 200 }
+        val latest = SharedSelection(PlaybackQuality.Q1080, audio = 2)
+        lateinit var newer: kotlinx.coroutines.Job
+        interruptStart(2, { change(manual720) }) {
+            newer = owner.launch { change(latest) }
+        }
+        await { newer.isCompleted }
+        assertEquals(3, f.starts)
+        assertEquals(latest, owner.standingSelection)
+        owner.retry()
+        assertEquals(4, f.starts)
+        assertEquals(latest, owner.selection.value)
+        assertEquals(1080, f.body("start", 3).getValue("height").jsonPrimitive.int)
     }
 
     @Test fun deferredRefusalPreservesFilmProgressWithoutASeek() = switched(retryMs = 8_000) {
