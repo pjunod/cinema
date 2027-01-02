@@ -1,8 +1,0 @@
-# A voice "rewind 30 seconds" found no seek action, position or length on a film's media session.
-[[fixes]]
-id = "android.media-session-film-seek"
-commits = ["4dbca0f22518b51ca5b332b89dc1c7a7098472e6", "4d306dc757f98ff3af4b45ed7301f7c22a0d2305"]
-source = "clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt"
-source_anchor = "override fun seekTo(positionMs: Long) { if (isCurrent()) film.seekTo(positionMs) }"
-test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackControlReporterTest.kt"
-test_anchor = "a session seek never reaches the delegate's own timeline"

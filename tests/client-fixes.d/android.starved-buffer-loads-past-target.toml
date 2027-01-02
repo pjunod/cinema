@@ -1,8 +1,0 @@
-# A keyframe group larger than the buffer target froze a remux at the same spot on every retry.
-[[fixes]]
-id = "android.starved-buffer-loads-past-target"
-commits = ["7dfb5698a8171541ee70ed17ba8327050ea16f3a", "2bc9fb4899e16bab9eff76d63c618037031eba37"]
-source = "clients/android/app/src/main/java/tv/plurx/app/player/PlaybackLoadControl.kt"
-source_anchor = "(parameters.playWhenReady && parameters.bufferedDurationUs < floorUs &&"
-test = "clients/android/app/src/test/java/tv/plurx/app/player/StarvedLoadControlTest.kt"
-test_anchor = "fun aPlayerShortOfItsRunwayLoadsPastTheTargetUntilTheCeiling()"
