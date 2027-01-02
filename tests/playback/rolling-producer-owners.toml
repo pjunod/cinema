@@ -3477,7 +3477,6 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-media-core/src/dv_disk/exclusive_rename.rs" = 1
 # Whether the folder of a lost film is gone: one awaited look at the directory, bounded by its call. No process.
 "crates/plurxd-media-core/src/dv_disk/lost.rs" = 1
-"crates/plurxd-media-core/src/dv_disk/publication_tests.rs" = 1
 "crates/plurxd-media-core/src/dv_disk/tests.rs" = 3
 "crates/plurxd-media-core/src/dv_runtime.rs" = 2
 "crates/plurxd-media-core/src/dv_segment.rs" = 12
