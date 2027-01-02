@@ -2654,6 +2654,15 @@ async fn sharing_source_capacity_keeps_expired_and_resolved_starts_until_proven_
                 .unwrap(),
             SourceClaimOutcome::Acquired(_)
         ));
+        let mut third = intent(&store, grant, &credential, "third-overlap").await;
+        third.request.principal = successor.request.principal.clone();
+        assert!(matches!(
+            store
+                .claim_source_media_session(&third, &proof())
+                .await
+                .unwrap(),
+            SourceClaimOutcome::Capacity(SourceCapacity::GrantSlots)
+        ));
         assert_eq!(count(&store, "sharing_source_session_bindings").await, 9);
         assert_eq!(
             store

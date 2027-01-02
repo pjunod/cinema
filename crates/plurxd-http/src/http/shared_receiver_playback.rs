@@ -970,14 +970,26 @@ impl ReceiverStartRegistry {
             }
             return Ok((entry.clone(), false));
         }
-        // The Source viewer key is scoped to the import and account.
-        // Keep a physical bound for predecessor/successor overlap too.
-        let viewers = entries
-            .iter()
-            .map(|entry| (entry.intent.scope.import_id, entry.intent.user_id))
-            .collect::<std::collections::HashSet<_>>();
-        if entries.len() >= 16
-            || (viewers.len() >= 8 && !viewers.contains(&(intent.scope.import_id, intent.user_id)))
+        // B knows the original player identity as well as the file.
+        // Unrelated tabs and titles need their own slots.
+        let incoming = (
+            intent.scope.import_id,
+            intent.user_id,
+            intent.recipe.file_id.as_str(),
+            playback_id,
+        );
+        let mut viewers = std::collections::HashMap::new();
+        for entry in entries.iter() {
+            let key = (
+                entry.intent.scope.import_id,
+                entry.intent.user_id,
+                entry.intent.recipe.file_id.as_str(),
+                entry.playback_id.as_str(),
+            );
+            *viewers.entry(key).or_insert(0) += 1;
+        }
+        if viewers.get(&incoming).is_some_and(|owners| *owners >= 2)
+            || (viewers.len() >= 8 && !viewers.contains_key(&incoming))
         {
             return Err(ReceiverStartError::Capacity);
         }
@@ -3743,6 +3755,15 @@ mod tests {
                 &wrapper(&replacement)
             )
             .is_ok());
+        for player in ["player", "another-tab"] {
+            let mut extra = intent("extra");
+            extra.scope = owners[1].1.scope.clone();
+            extra.recipe.reference = owners[1].1.recipe.reference.clone();
+            assert!(matches!(
+                registry.register(extra.clone(), "extra".into(), player, &wrapper(&extra)),
+                Err(ReceiverStartError::Capacity)
+            ));
+        }
         // The Start task was cancelled, so no join receipt and therefore no
         // retirement witness can exist. The owner still ends.
         let (entry, first) = owners.swap_remove(0);

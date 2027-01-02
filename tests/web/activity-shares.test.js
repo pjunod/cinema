@@ -90,6 +90,11 @@ test("a household reader's shared row has no link to the title and no Stop", () 
   assert.doesNotMatch(html, /#\/item\/|>Stop/);
 });
 
+test("shared occupancy counts unrelated files from the same account separately", () => {
+  const h = page({deliveries: [delivery(shared()), delivery(shared({title:"Another film"}), {file_id: 2, item_id: 8})]});
+  assert.match(h.run("activityStripHtml(ACTIVITY_DATA.detail)"), /2 titles · 2\/8 shared slots/);
+});
+
 test("shared occupancy counts a predecessor and successor once", () => {
   const h = page({deliveries: [delivery(shared()), delivery(shared({stop_id: STOP + "2"})), delivery(shared({viewer:"7654"}))]});
   assert.equal(h.run("activityViewerCount(activityWatchers(ACTIVITY_DATA.detail))"), 2);

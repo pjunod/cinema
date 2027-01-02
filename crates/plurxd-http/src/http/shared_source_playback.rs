@@ -424,12 +424,21 @@ impl SourceStartRegistry {
             entry.remember_authenticated_hash(authenticated_hash)?;
             return Ok((std::sync::Arc::clone(entry), false));
         }
-        let viewers = entries
-            .iter()
-            .map(|entry| (entry.grant, entry.viewer.as_str()))
-            .collect::<std::collections::HashSet<_>>();
-        if entries.len() >= 2 * REGISTRY_SLOTS
-            || (viewers.len() >= REGISTRY_SLOTS && !viewers.contains(&(grant, viewer)))
+        // Each B incarnation has a distinct private playback ID. As in
+        // the guarded claim, only one additional owner can share the
+        // authenticated viewer's slot for this exact file.
+        let incoming = (grant, viewer, input.reference.file_id.as_str());
+        let mut viewers = std::collections::HashMap::new();
+        for entry in entries.iter() {
+            let key = (
+                entry.grant,
+                entry.viewer.as_str(),
+                entry.identity.reference.file_id.as_str(),
+            );
+            *viewers.entry(key).or_insert(0) += 1;
+        }
+        if viewers.get(&incoming).is_some_and(|owners| *owners >= 2)
+            || (viewers.len() >= REGISTRY_SLOTS && !viewers.contains_key(&incoming))
         {
             return Err(SourceStartFailure::Capacity);
         }

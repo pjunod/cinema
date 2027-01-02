@@ -7128,6 +7128,18 @@ fn sharing_source_start_registry_refuses_ninth_retained_owner_without_evicting_u
             .expect("same viewer")
             .1
     );
+    value["session"]["request_id"] = json!(Uuid::new_v4());
+    let third = parse(&value).expect("third");
+    assert!(matches!(
+        registry.register(grant, &format!("{:064x}", 1), &third, &"d".repeat(64)),
+        Err(SourceStartFailure::Capacity)
+    ));
+    let mut other = parse(&value).expect("another film");
+    other.reference.file_id = plurx_core::sharing::SourceId::parse("9944").unwrap();
+    assert!(matches!(
+        registry.register(grant, &format!("{:064x}", 2), &other, &"d".repeat(64)),
+        Err(SourceStartFailure::Capacity)
+    ));
     assert_eq!(registry.entries.lock().expect("entries").len(), 9);
 }
 #[test]
@@ -7137,7 +7149,12 @@ fn sharing_source_start_registry_moves_a_joined_failed_start_to_the_settled_cach
     let viewer = "a".repeat(64);
     let mut value = fixture();
     let mut retained = Vec::new();
-    for _ in 0..8 {
+    for i in 0..8 {
+        let viewer = if i == 0 {
+            viewer.clone()
+        } else {
+            format!("{i:064x}")
+        };
         value["session"]["request_id"] = json!(Uuid::new_v4());
         let input = parse(&value).expect("request");
         let (entry, new) = registry

@@ -84,7 +84,7 @@ function activityWatchers(d,everyNode=false){
 }
 // How many of these viewers are on another server, reached through a share.
 function activitySharedViewers(watchers){
-  return new Set(watchers.filter(x=>x.de&&x.de.shared).map(x=>x.de.shared.viewer)).size;
+  return new Set(watchers.filter(x=>x.de&&x.de.shared).map(x=>JSON.stringify([x.de.shared.recipient_name,x.de.shared.viewer,x.de.file_id||x.de.shared.item_id||x.de.shared.title]))).size;
 }
 function activityViewerCount(watchers){
   return watchers.filter(x=>!x.de?.shared).length+activitySharedViewers(watchers);

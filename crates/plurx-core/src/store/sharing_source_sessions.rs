@@ -618,9 +618,9 @@ fn occupancy(local: bool) -> String {
             "1".to_owned()
         }
     };
-    // Count the other viewers: replacing a stream keeps its slot even on a
-    // full share. The in-flight and rolling-window start limits still count
-    // actual work. The authority guard requires every obligation's binding.
+    // The receiver gives a successor its own private playback ID. Bound
+    // overlap to two incarnations of the same viewer and file. Other titles
+    // always consume separate slots, even on the same account.
     let active_obligation = active_identity("obligations");
     let active_binding = active_identity("sharing_source_session_bindings");
     format!("WITH obligations(incarnation_id,grant_id) AS (
@@ -628,11 +628,12 @@ fn occupancy(local: bool) -> String {
  UNION SELECT incarnation_id,share_grant_id FROM media_session_requests WHERE principal_kind='sharing' AND state='starting'
  UNION SELECT incarnation_id,share_grant_id FROM media_sessions WHERE principal_kind='sharing' AND state IN('starting','active')
  UNION SELECT staged_incarnation_id,share_grant_id FROM media_session_preparations WHERE principal_kind='sharing'),
- viewers AS(SELECT DISTINCT obligations.grant_id, binding.share_viewer_key
+ viewers AS(SELECT obligations.grant_id, binding.share_viewer_key, binding.file_id, count(*) AS owners
  FROM obligations JOIN sharing_source_session_bindings binding ON binding.incarnation_id=obligations.incarnation_id
- WHERE {active_obligation}),
- counts AS(SELECT count(*) AS source_slots,coalesce(sum(grant_id=$5),0) AS grant_slots FROM viewers
- WHERE NOT (grant_id=$5 AND share_viewer_key=$6)),
+ WHERE {active_obligation} GROUP BY obligations.grant_id, binding.share_viewer_key, binding.file_id),
+ counts AS(SELECT count(*) AS source_slots,coalesce(sum(grant_id=$5),0) AS grant_slots,
+ (SELECT count(*) FROM viewers WHERE grant_id=$5 AND share_viewer_key=$6 AND file_id=$15 AND owners>=2) AS pair_full
+ FROM viewers WHERE NOT (grant_id=$5 AND share_viewer_key=$6 AND file_id=$15)),
  pending AS(SELECT count(*) AS grant_starts FROM sharing_source_session_bindings WHERE share_grant_id=$5 AND reservation_state='held' AND start_resolved_at_ms IS NULL AND {active_binding})")
 }
 
@@ -774,7 +775,7 @@ fn fresh_statements(
       (format!("INSERT INTO copy_source_owner_designations(server_id,catalogue_epoch,file_id,file_revision,owner_node_id,anchor_owner_key,anchor_request_id,anchor_incarnation_id,designation_epoch) SELECT $11,$12,$15,$16,{node},$4,$7,$10,1 WHERE ({claim_guard}) AND $19>$3 ON CONFLICT(server_id,catalogue_epoch,file_id,file_revision) DO UPDATE SET owner_node_id=excluded.owner_node_id,anchor_owner_key=excluded.anchor_owner_key,anchor_request_id=excluded.anchor_request_id,anchor_incarnation_id=excluded.anchor_incarnation_id,designation_epoch=copy_source_owner_designations.designation_epoch+1 WHERE (copy_source_owner_designations.anchor_owner_key<>$4 OR copy_source_owner_designations.anchor_request_id<>$7) AND ({})",designation_retirable("copy_source_owner_designations")),values.clone()),
       (format!("{occupancy} INSERT INTO sharing_source_session_bindings(incarnation_id,owner_key,share_grant_id,share_viewer_key,request_id,request_fingerprint,playback_id,source_server_id,catalogue_epoch,library_id,item_id,file_id,file_revision,reservation_state,start_resolved_at_ms,dispatch_generation,created_at_ms)
  SELECT $10,$4,$5,$6,$7,$8,$9,$11,$12,$13,$14,$15,$16,'held',NULL,0,$3 FROM counts,pending
- WHERE {guard} AND $19>$3 AND source_slots<8 AND grant_slots<4 AND grant_starts<2
+ WHERE {guard} AND $19>$3 AND source_slots<8 AND grant_slots<4 AND grant_starts<2 AND pair_full=0
  AND {window}<{MAX_GRANT_WINDOW_STARTS}
  AND NOT EXISTS(SELECT 1 FROM sharing_source_session_bindings WHERE incarnation_id=$10 OR(owner_key=$4 AND request_id=$7))
  AND NOT EXISTS(SELECT 1 FROM media_session_requests WHERE owner_key=$4 AND request_id=$7)
@@ -963,6 +964,7 @@ async fn replay<T: Backend>(
 
 #[derive(Deserialize)]
 struct OccupancyRow {
+    pair_full: i64,
     source_slots: i64,
     grant_slots: i64,
     grant_starts: i64,
@@ -972,12 +974,14 @@ async fn capacity<T: Backend>(
     backend: &T,
     grant: Uuid,
     viewer: &str,
+    file: &str,
 ) -> Result<Option<SourceCapacity>, StoreError> {
     let sql = occupancy(backend.local_source_authority().is_some())
         .replace("$5", "$1")
-        .replace("$6", "$2");
+        .replace("$6", "$2")
+        .replace("$15", "$3");
     let window = window_starts("$1", &now_ms()?.to_string());
-    let rows=backend.sharing_read(&format!("{sql} SELECT json_object('source_slots',source_slots,'grant_slots',grant_slots,'grant_starts',grant_starts,'window_starts',{window}) AS payload FROM counts,pending"),vec![grant.into(),viewer.to_owned().into()]).await?;
+    let rows=backend.sharing_read(&format!("{sql} SELECT json_object('pair_full',pair_full,'source_slots',source_slots,'grant_slots',grant_slots,'grant_starts',grant_starts,'window_starts',{window}) AS payload FROM counts,pending"),vec![grant.into(),viewer.to_owned().into(),file.to_owned().into()]).await?;
     let [row] = rows.as_slice() else {
         return Err(invalid());
     };
@@ -988,6 +992,8 @@ async fn capacity<T: Backend>(
         Some(SourceCapacity::GrantSlots)
     } else if row.grant_starts >= 2 {
         Some(SourceCapacity::PendingStarts)
+    } else if row.pair_full != 0 {
+        Some(SourceCapacity::GrantSlots)
     } else if row.window_starts >= MAX_GRANT_WINDOW_STARTS {
         Some(SourceCapacity::GrantWindow)
     } else {
@@ -2558,7 +2564,14 @@ impl<T: Backend + super::MediaSessionStore> SharingSourceSessionStore for T {
                 if authorized(self, &unassigned, values.clone()).await? {
                     return Ok(SourceClaimOutcome::RetargetUnassigned);
                 }
-                match capacity(self, *grant_id, viewer_key.as_str()).await? {
+                match capacity(
+                    self,
+                    *grant_id,
+                    viewer_key.as_str(),
+                    intent.witness.file.as_str(),
+                )
+                .await?
+                {
                     Some(occupancy) => Ok(SourceClaimOutcome::Capacity(occupancy)),
                     // The guard holds and no limit is reached: the claim's
                     // own transaction refused for a reason neither names.
