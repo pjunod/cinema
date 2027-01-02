@@ -2577,6 +2577,56 @@ async fn intent_hash(
     }
 }
 #[tokio::test]
+async fn sharing_source_one_stream_share_allows_only_a_bounded_successor() {
+    use SourceClaimOutcome::{Acquired, Capacity};
+    let store = SqliteStore::open_in_memory().expect("store");
+    let (grant, credential) = setup(&store).await;
+    store.sharing_txn(vec![(
+        r#"INSERT INTO sharing_export_limits(grant_id,limits_json) VALUES($1,'{"max_streams":1}')"#.into(),
+        vec![grant.into()],
+    )]).await.expect("one stream on this share");
+
+    let playing = intent(&store, grant, &credential, "playing").await;
+    let successor = intent(&store, grant, &credential, "step-down").await;
+    assert_ne!(playing.request.playback_id, successor.request.playback_id);
+    let members = proof();
+    let Acquired(binding) = store
+        .claim_source_media_session(&playing, &members)
+        .await
+        .expect("first claim")
+    else {
+        panic!("first viewer starts")
+    };
+    // The old Start resolved, but its binding remains live until publication.
+    store.sharing_txn(vec![(
+        "UPDATE sharing_source_session_bindings SET start_resolved_at_ms=created_at_ms WHERE incarnation_id=$1".into(),
+        vec![binding.incarnation_id().into()],
+    )]).await.expect("retain predecessor");
+    assert!(matches!(
+        store
+            .claim_source_media_session(&successor, &members)
+            .await
+            .expect("step down"),
+        Acquired(_)
+    ));
+
+    let third = intent(&store, grant, &credential, "third-owner").await;
+    let mut outsider = intent(&store, grant, &credential, "second-viewer").await;
+    outsider.request.principal =
+        PlaybackPrincipal::sharing(grant, &"e".repeat(64)).expect("viewer");
+    for denied in [third, outsider] {
+        assert!(matches!(
+            store
+                .claim_source_media_session(&denied, &members)
+                .await
+                .expect("reject"),
+            Capacity(SourceCapacity::GrantSlots)
+        ));
+    }
+    assert_eq!(count(&store, "sharing_source_session_bindings").await, 2);
+}
+
+#[tokio::test]
 async fn sharing_source_limit_is_atomic_and_scoped_to_the_grant() {
     let store = SqliteStore::open_in_memory().expect("store");
     let (grant, credential) = setup(&store).await;

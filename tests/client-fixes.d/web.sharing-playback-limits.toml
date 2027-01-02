@@ -1,7 +1,7 @@
 # A Receiver must preserve the Source's limit refusal and never retry it as temporary overload.
 [[fixes]]
 id = "web.sharing-playback-limits"
-commits = ["f75519265099758adbee7d9cc21738d69f54da8e"]
+commits = ["899a237bd5e2c96bcf41080685f72710e30c8abb"]
 source = "crates/plurxd/src/web/core/shared-decision.js"
 source_anchor = "sharing_limits_unsatisfiable:"
 test = "tests/web/shared-decision.test.js"
