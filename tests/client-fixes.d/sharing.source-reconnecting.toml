@@ -1,0 +1,8 @@
+# Keep the live retry code in the diagnostic vocabulary of all three clients.
+[[fixes]]
+id = "sharing.source-reconnecting"
+commits = ["8b82526d089dae8fde61e5be95fb3dbeb3fc8990"]
+source = "clients/apple/Sources/DiagnosticCodes.swift"
+source_anchor = "sharing_source_reconnecting"
+test = "tests/operations/test_diagnostics_codes.py"
+test_anchor = "def test_every_client_carries_the_listed_codes"
