@@ -4113,6 +4113,12 @@ pub trait BackgroundJobStore: Send + Sync {
         &self,
         source_key: &str,
     ) -> Result<Option<super::copy_index_v3::CopyIndexV3Head>, StoreError>;
+    /// Listed v3 variants for file preparation and catalogue badges.
+    async fn copy_index_v3_candidates(
+        &self,
+        node: &str,
+        probes: &[super::CopyIndexV3Probe],
+    ) -> Result<Vec<Vec<String>>, StoreError>;
     /// One head by source key, the variant row it points at, and whether
     /// `node_id` is a recorded holder; primary-key reads only.
     async fn copy_index_v3_variant(
@@ -5665,6 +5671,17 @@ impl<T: QueueSql> BackgroundJobStore for T {
         source_key: &str,
     ) -> Result<Option<super::copy_index_v3::CopyIndexV3Head>, StoreError> {
         super::copy_index_v3::read_head(self, source_key).await
+    }
+    async fn copy_index_v3_candidates(
+        &self,
+        node: &str,
+        probes: &[super::CopyIndexV3Probe],
+    ) -> Result<Vec<Vec<String>>, StoreError> {
+        queue_method(
+            "copy_index_v3_candidates",
+            super::copy_index_v3::candidates(self, node, probes, true),
+        )
+        .await
     }
     async fn copy_index_v3_variant(
         &self,

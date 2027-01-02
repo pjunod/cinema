@@ -1665,6 +1665,8 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     // v182: what the deletion of a film leaves of its unfinished Dolby Vision
     // conversion, so that a film which is away from its path is put back.
     super::dv_lost_conversions::SCHEMA,
+    // v183: detail and coverage look up shared copy heads by catalogue file.
+    super::copy_index_v3::FILE_HEAD_INDEX,
 ];
 
 /// Highest SQLite schema version this binary can read and migrate.

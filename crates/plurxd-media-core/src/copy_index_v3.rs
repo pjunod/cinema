@@ -283,6 +283,50 @@ fn adoptable(variant: &CopyIndexV3Variant, attested: &str, quarantined: Option<&
         && (quarantined.is_none() || variant.head.blob_sha256.as_deref() != quarantined)
 }
 
+/// Read-only preparation and Activity use the same object witnesses as
+/// placement. No source is opened and no index bytes change hands here.
+pub async fn listed_batch(
+    catalogue: &plurx_core::store::CatalogueReader,
+    node_id: &str,
+    lookups: &[(&MediaFile, CopyVideoOptions, String)],
+) -> Result<Vec<bool>, String> {
+    use plurx_core::store::{CopyIndexV3Probe, FRAGMENT_INDEX_STATUS_CHUNK};
+
+    let mut present = vec![false; lookups.len()];
+    let mut probes = Vec::new();
+    let mut slots = Vec::new();
+    for (slot, (file, video, version)) in lookups.iter().enumerate() {
+        if video.hdr10plus_generated().is_some() {
+            continue;
+        }
+        let object = crate::fragment_index_cluster::local_object_version(version);
+        probes.push(CopyIndexV3Probe {
+            file_id: file.id,
+            size: file.size,
+            mtime: file.mtime,
+            object: object.to_owned(),
+            full: crate::fragment_index_cluster::full_copy_object_version(object),
+            video: crate::fragindex::identity_for(file, *video).argv_fingerprint,
+        });
+        slots.push(slot);
+    }
+    for (batch, positions) in probes
+        .chunks(FRAGMENT_INDEX_STATUS_CHUNK)
+        .zip(slots.chunks(FRAGMENT_INDEX_STATUS_CHUNK))
+    {
+        let candidates = catalogue
+            .copy_index_v3_candidates(node_id, batch)
+            .await
+            .map_err(|error| format!("reading shared copy coverage: {error}"))?;
+        for (slot, keys) in positions.iter().zip(candidates) {
+            present[*slot] = keys
+                .iter()
+                .any(|key| !refused_on_this_engine(&format!("copy-index-v3:{key}")));
+        }
+    }
+    Ok(present)
+}
+
 /// Whether [`resolve`] would find a head to plan `file`'s copy from on this
 /// node, answered from metadata: no blob is read, fetched or decoded, and no
 /// defect is reported. A blob that is then refused costs the caller only the

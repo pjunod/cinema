@@ -917,8 +917,9 @@ async fn v6_rebuild_preserves_everything() {
     // v180 tells the queue maintenance write which rows are due.
     // v181 settles a queued build's waiter with its answered request.
     // v182 records what a deletion leaves of an unfinished DV conversion.
+    // v183: shared copy heads are looked up by file on detail pages.
     assert_eq!(
-        version, 182,
+        version, 183,
         "a new migration must be a deliberate bump, not a surprise — \
              the list is append-only and every entry is one somebody shipped"
     );
