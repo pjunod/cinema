@@ -239,6 +239,8 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
                             (".forgejo/workflows/lint.yml", "lint"),
                             (".forgejo/workflows/effort-ci.yml", "rust_compile"),
                             (".forgejo/workflows/ci.yml", "rust_compile"),
+                            (".forgejo/workflows/ci.yml", "cluster_wal"),
+                            (".forgejo/workflows/ci.yml", "vod_web"),
                             (".forgejo/workflows/rust-gate-image.yml", "probe"),
                             (".forgejo/workflows/rust-units.yml", "rust_units_archive"),
                             (".forgejo/workflows/rust-units.yml", "rust_units_baseline")})
@@ -506,7 +508,8 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
                                              "publish_main"})
                     if (path, name) in self.SIZED_JOBS:
                         self.assertNotIn("CARGO_BUILD_JOBS:", header)
-                        profile = (" --profile archive" if name in {"rust_units_archive", "rust_units_baseline"}
+                        profile = (" --profile archive" if name in {"rust_units_archive", "rust_units_baseline",
+                                                                       "cluster_wal", "vod_web"}
                                    else " --profile check" if name in {"rust_compile", "probe", "lint"} else "")
                         self.assertIn("      - name: Size Cargo parallelism from the container's limits\n"
                                       f"        run: python3 scripts/ci-cargo-jobs{profile} >> \"$GITHUB_ENV\"\n", job)
