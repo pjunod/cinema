@@ -3757,6 +3757,10 @@ mod tests {
             .is_ok());
         for player in ["player", "another-tab"] {
             let mut extra = intent("extra");
+            let mut request: serde_json::Value =
+                serde_json::from_str(&extra.recipe.request_json).unwrap();
+            request["playback_id"] = player.into();
+            extra.recipe.request_json = request.to_string();
             extra.scope = owners[1].1.scope.clone();
             extra.recipe.reference = owners[1].1.recipe.reference.clone();
             assert!(matches!(
