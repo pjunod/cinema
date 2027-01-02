@@ -1917,6 +1917,7 @@ final class AppModel: ObservableObject {
             return try await requireAPI().pgsOverlayManifest(
                 fileId: fileId,
                 trackIndex: trackIndex,
+                hdrColors: PGSAppearance.hdrColors(),
                 fileContext: fileContext
             )
         } catch {

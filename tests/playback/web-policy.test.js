@@ -6193,6 +6193,15 @@ test("every web transcode reopen preserves the decision's HDR10 request", () => 
   assert.equal("hdr10" in transcodeOpts(30, 3), false);
 });
 
+test("the choice of HDR-authored image subtitles is off until saved and rides every session", () => {
+  const saved = (value) => new PlaybackContextFunction(
+    "localStorage", [shippedSource("imageSubtitlesForHdr"), "return imageSubtitlesForHdr();"].join("\n"),
+  )({ getItem: (key) => (key === "plurx.pgsHdrColors" ? value : null) });
+  assert.equal(saved("1"), true);
+  assert.equal(saved(null), false);
+  assert.match(SHIPPED_UI, /imageSubtitlesForHdr\(\)\) body\.subtitle_burn_pq=true;/);
+});
+
 test("HDR10 Auto leaves the cold-start height to the grade-aware server", () => {
   assert.match(
     SHIPPED_UI,

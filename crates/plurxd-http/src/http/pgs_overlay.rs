@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use axum::extract::{Path as AxPath, State};
+use axum::extract::{Path as AxPath, Query, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -11,7 +11,7 @@ use plurx_core::tracks::is_pgs_subtitle;
 
 use super::error::ApiError;
 use super::extract::AuthUser;
-use crate::pgs_overlay::{self, OverlayError, PrepareState};
+use crate::pgs_overlay::{self, OverlayError, PaletteColors, PrepareState};
 use crate::state::AppState;
 
 async fn file_and_track(state: &AppState, id: i64, index: i64) -> Result<MediaFile, ApiError> {
@@ -101,13 +101,34 @@ pub(crate) fn overlay_demand_snapshot() -> (u64, u64) {
     )
 }
 
+/// The colours the viewer says the images were authored in.
+#[derive(Clone, Copy, Default, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Colors {
+    #[default]
+    Sdr,
+    Pq,
+}
+
+#[derive(serde::Deserialize)]
+pub struct ManifestQuery {
+    #[serde(default)]
+    colors: Colors,
+}
+
 pub async fn manifest(
     _user: AuthUser,
     State(state): State<AppState>,
     AxPath((id, index)): AxPath<(i64, i64)>,
+    Query(query): Query<ManifestQuery>,
 ) -> Result<Response, ApiError> {
     let file = file_and_track(&state, id, index).await?;
-    manifest_for_track(&state, &file, index).await
+    let colors = match query.colors {
+        // No SDR disc has HDR subtitles, so the viewer's switch may stay on.
+        Colors::Pq if file.hdr.is_some() => PaletteColors::Pq,
+        Colors::Sdr | Colors::Pq => PaletteColors::Sdr,
+    };
+    manifest_for_track(&state, &file, index, colors).await
 }
 
 /// The manifest of a shared Source file already resolved under current grant
@@ -118,17 +139,24 @@ pub(crate) async fn manifest_for_file(
     index: i64,
 ) -> Result<Response, ApiError> {
     resolved_track(state, file, index).await?;
-    manifest_for_track(state, file, index).await
+    manifest_for_track(state, file, index, PaletteColors::Sdr).await
 }
 
 async fn manifest_for_track(
     state: &AppState,
     file: &MediaFile,
     index: i64,
+    colors: PaletteColors,
 ) -> Result<Response, ApiError> {
-    match pgs_overlay::prepare(&state.subs_dir, file, index, state.subtitle_source_access())
-        .await
-        .map_err(map_overlay_error)?
+    match pgs_overlay::prepare(
+        &state.subs_dir,
+        file,
+        index,
+        colors,
+        state.subtitle_source_access(),
+    )
+    .await
+    .map_err(map_overlay_error)?
     {
         // A 202 is not a serving. The client polls this every second while a
         // cold prepare runs, so counting here would record sixty servings and
@@ -145,12 +173,12 @@ async fn manifest_for_track(
                 Err(error) => {
                     tracing::warn!(error = %error, "published PGS manifest vanished; rebuilding");
                     if let Some(generation_dir) = path.parent() {
-                        reprepare(state, file, index, generation_dir).await?;
+                        reprepare(state, file, index, colors, generation_dir).await?;
                     }
                     return Ok(preparing_response());
                 }
             };
-            let etag = format!("\"{}\"", pgs_overlay::generation(file, index));
+            let etag = format!("\"{}\"", pgs_overlay::generation(file, index, colors));
             let mut response = (
                 StatusCode::OK,
                 [(header::CONTENT_TYPE, "application/json")],
@@ -200,17 +228,24 @@ async fn object_for_track(
     generation: &str,
     object: &str,
 ) -> Result<Response, ApiError> {
-    if generation != pgs_overlay::generation(file, index) {
-        return Err(ApiError::NotFound("PGS overlay generation"));
-    }
+    // The generation in the URL already says which colours it was made with.
+    let colors = [PaletteColors::Sdr, PaletteColors::Pq]
+        .into_iter()
+        .find(|colors| generation == pgs_overlay::generation(file, index, *colors))
+        .ok_or(ApiError::NotFound("PGS overlay generation"))?;
     let hash = object
         .strip_suffix(".png")
         .ok_or(ApiError::NotFound("PGS overlay object"))?;
-    let path = pgs_overlay::object_path(&state.subs_dir, file, index, hash)
+    let path = pgs_overlay::object_path(&state.subs_dir, file, index, colors, hash)
         .ok_or(ApiError::NotFound("PGS overlay object"))?;
-    if tokio::fs::metadata(pgs_overlay::manifest_path(&state.subs_dir, file, index))
-        .await
-        .is_err()
+    if tokio::fs::metadata(pgs_overlay::manifest_path(
+        &state.subs_dir,
+        file,
+        index,
+        colors,
+    ))
+    .await
+    .is_err()
     {
         return Err(ApiError::NotFound("PGS overlay generation"));
     }
@@ -221,8 +256,8 @@ async fn object_for_track(
         Ok(bytes) => bytes,
         Err(error) => {
             tracing::warn!(error = %error, "published PGS object vanished; rebuilding generation");
-            let generation_dir = pgs_overlay::generation_dir(&state.subs_dir, file, index);
-            reprepare(state, file, index, &generation_dir).await?;
+            let generation_dir = pgs_overlay::generation_dir(&state.subs_dir, file, index, colors);
+            reprepare(state, file, index, colors, &generation_dir).await?;
             return Err(ApiError::ServiceUnavailable(
                 "PGS overlay generation is being rebuilt".into(),
             ));
@@ -266,12 +301,19 @@ async fn reprepare(
     state: &AppState,
     file: &MediaFile,
     index: i64,
+    colors: PaletteColors,
     generation_dir: &Path,
 ) -> Result<(), ApiError> {
     pgs_overlay::invalidate_generation(generation_dir).await;
-    pgs_overlay::prepare(&state.subs_dir, file, index, state.subtitle_source_access())
-        .await
-        .map_err(map_overlay_error)?;
+    pgs_overlay::prepare(
+        &state.subs_dir,
+        file,
+        index,
+        colors,
+        state.subtitle_source_access(),
+    )
+    .await
+    .map_err(map_overlay_error)?;
     Ok(())
 }
 

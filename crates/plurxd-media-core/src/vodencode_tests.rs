@@ -5607,6 +5607,7 @@ async fn encoded_vod_bitmap_burn_restores_cues_that_predate_video_seek_landing()
         .object_version()
         .to_owned();
     frozen.options.subtitle_burn = Some(plurx_core::transcode::SubtitleBurn {
+        pq_palette: false,
         subtitle_index: 0,
         bitmap: true,
     });
@@ -5683,6 +5684,7 @@ async fn encoded_vod_text_burn_gets_keep_absolute_cue_time_after_seek() {
     }];
     let encoding_mut = Arc::get_mut(&mut encoding).expect("unique recipe");
     encoding_mut.options.subtitle_burn = Some(plurx_core::transcode::SubtitleBurn {
+        pq_palette: false,
         subtitle_index: 0,
         bitmap: false,
     });

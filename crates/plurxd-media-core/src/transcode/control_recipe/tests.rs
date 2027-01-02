@@ -8,6 +8,7 @@ use crate::playback_control::{
 
 fn session_request(kind: SessionKind) -> crate::transcode::SessionRequest {
     crate::transcode::SessionRequest {
+        subtitle_burn_pq: false,
         split_audio: false,
         vod_copy_layout: None,
         rolling_hls_layout: None,
@@ -367,6 +368,7 @@ fn a_grade_intent_comes_off_the_request() {
 
     fn request(kind: SessionKind, hdr10: bool) -> SessionRequest {
         SessionRequest {
+            subtitle_burn_pq: false,
             split_audio: false,
             vod_copy_layout: None,
             rolling_hls_layout: None,

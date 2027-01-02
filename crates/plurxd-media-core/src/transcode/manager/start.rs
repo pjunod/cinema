@@ -1486,6 +1486,7 @@ impl TranscodeManager {
             start_seconds,
             audio_override,
             subtitle_override,
+            false,
             0,
             user_name,
             &supersession_user,
@@ -1526,6 +1527,7 @@ impl TranscodeManager {
             0.0,
             None,
             None,
+            false,
             0,
             "paul",
             &serde_json::json!(["username", "paul"]).to_string(),
@@ -2010,6 +2012,7 @@ impl TranscodeManager {
         start_seconds: f64,
         audio_override: Option<i64>,
         subtitle_override: Option<i64>,
+        subtitle_burn_pq: bool,
         audio_offset_ms: i64,
         user_name: &str,
         supersession_user: &str,
@@ -2105,6 +2108,7 @@ impl TranscodeManager {
             &Self::lang_prefs_from(&settings),
             burn_costs_hdr,
         );
+        let subtitle_burn = subtitle_burn.map(|burn| burn.with_pq_palette(&file, subtitle_burn_pq));
 
         // The cache, before anything is claimed. A hit needs no encoder, no
         // hardware slot and no place in the queue — the work is already done,

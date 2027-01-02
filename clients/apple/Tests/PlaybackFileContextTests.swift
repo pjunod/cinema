@@ -104,6 +104,9 @@ final class PlaybackFileContextTests: XCTestCase {
         let context = try PlaybackFileContext.local(id)
         do { _ = try await api.pgsOverlayManifest(fileId: id, trackIndex: 2, fileContext: context) } catch {}
         XCTAssertEqual(FileContextHTTP.lastRequest?.url?.path, "/api/v1/files/9007199254740993/subs/2/overlay.json")
+        XCTAssertNil(FileContextHTTP.lastRequest?.url?.query)
+        do { _ = try await api.pgsOverlayManifest(fileId: id, trackIndex: 2, hdrColors: true, fileContext: context) } catch {}
+        XCTAssertEqual(FileContextHTTP.lastRequest?.url?.query, "colors=pq")
         do { _ = try await api.createHlsSession(fileId: id, body: CreateSessionRequest(playbackId: "44444444-4444-4444-8444-444444444444"), fileContext: context) } catch {}
         XCTAssertEqual(FileContextHTTP.lastRequest?.url?.path, "/api/v1/files/9007199254740993/hls/sessions")
         FileContextHTTP.lastRequest = nil

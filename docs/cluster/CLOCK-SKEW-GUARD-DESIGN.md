@@ -431,9 +431,19 @@ times stricter than the 2 s relative refusal bound; the measurement release's
 M4 record must show the discontinuity counter stays flat during healthy load
 before runtime enforcement is proposed.
 
+The anchor is a bracket too: the `Instant` before its wall read and the one
+after. Elapsed time runs from the anchor's end to the check's start at the
+least, and from the anchor's start to the check's end at the most, so a pause
+between the anchor's reads is not mistaken for a step. An anchor keeps its
+bracket for as long as it lives and a step up to that width could hide in it,
+so only a reading settled within a tenth of the tolerance becomes one. Every
+reading is retried up to five times to settle. If it never does, there is no
+anchor, and the next check refuses, counts one more discontinuity and tries
+again. The largest backward step that can pass is therefore 275 ms.
+
 An out-of-range or unrepresentable wall reading increments `clock_generation`,
 clears every peer sample, publishes `Incomplete`, and installs the new
-wall/monotonic pair only as a recovery anchor. It cannot itself restore
+wall/monotonic pair, if it settled, only as a recovery anchor. It cannot itself restore
 `Bounded`: a complete later authenticated probe round must do that. Each
 dangerous decision obtains a `ClockDecisionTicket { clock_generation,
 state_generation, now_ms }` from one serialized continuity-and-state read.

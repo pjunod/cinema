@@ -19,6 +19,7 @@ use flate2::Compression;
 use plurx_core::domain::MediaFile;
 #[cfg(test)]
 use plurx_pgs::NormalizedTrack;
+pub use plurx_pgs::PaletteColors;
 use plurx_pgs::{NormalizedComposition, ParserLimits};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -158,7 +159,7 @@ type PrepareRunner =
 
 /// Stable source fingerprint and protocol version. It contains no path data,
 /// so it is safe in a URL and invalidates naturally on replacement/re-mux.
-pub fn generation(file: &MediaFile, index: i64) -> String {
+pub fn generation(file: &MediaFile, index: i64, colors: PaletteColors) -> String {
     let mut hash = Sha256::new();
     hash.update(b"plurx-pgs-overlay-generation-v1");
     hash.update(EXTRACTOR_VERSION.as_bytes());
@@ -168,6 +169,10 @@ pub fn generation(file: &MediaFile, index: i64) -> String {
     hash.update(index.to_be_bytes());
     hash.update(file.size.to_be_bytes());
     hash.update(file.mtime.to_be_bytes());
+    // Only the new choice is marked, so published SDR generations stay valid.
+    if colors == PaletteColors::Pq {
+        hash.update(b"pq");
+    }
     hex::encode(hash.finalize())
 }
 
@@ -175,22 +180,33 @@ fn pgs_root(subs_dir: &Path) -> PathBuf {
     subs_dir.join("pgs")
 }
 
-pub fn generation_dir(subs_dir: &Path, file: &MediaFile, index: i64) -> PathBuf {
-    pgs_root(subs_dir).join(generation(file, index))
+pub fn generation_dir(
+    subs_dir: &Path,
+    file: &MediaFile,
+    index: i64,
+    colors: PaletteColors,
+) -> PathBuf {
+    pgs_root(subs_dir).join(generation(file, index, colors))
 }
 
-pub fn manifest_path(subs_dir: &Path, file: &MediaFile, index: i64) -> PathBuf {
-    generation_dir(subs_dir, file, index).join("manifest.json")
+pub fn manifest_path(
+    subs_dir: &Path,
+    file: &MediaFile,
+    index: i64,
+    colors: PaletteColors,
+) -> PathBuf {
+    generation_dir(subs_dir, file, index, colors).join("manifest.json")
 }
 
 pub fn object_path(
     subs_dir: &Path,
     file: &MediaFile,
     index: i64,
+    colors: PaletteColors,
     object_hash: &str,
 ) -> Option<PathBuf> {
     is_sha256(object_hash).then(|| {
-        generation_dir(subs_dir, file, index)
+        generation_dir(subs_dir, file, index, colors)
             .join("objects")
             .join(format!("{object_hash}.png"))
     })
@@ -222,6 +238,7 @@ pub async fn prepare(
     subs_dir: &Path,
     file: &MediaFile,
     index: i64,
+    colors: PaletteColors,
     stored: crate::subtitle_source::StoreAccess,
 ) -> Result<PrepareState, OverlayError> {
     let runner: PrepareRunner = Arc::new(move |root, final_dir, file, index, generation| {
@@ -230,23 +247,33 @@ pub async fn prepare(
             final_dir,
             file,
             index,
+            colors,
             generation,
             stored.clone(),
         ))
     });
-    prepare_with(subs_dir, file, index, runner, PREPARE_TIMEOUT, true).await
+    prepare_with(
+        subs_dir,
+        file,
+        index,
+        generation(file, index, colors),
+        runner,
+        PREPARE_TIMEOUT,
+        true,
+    )
+    .await
 }
 
 async fn prepare_with(
     subs_dir: &Path,
     file: &MediaFile,
     index: i64,
+    generation: String,
     runner: PrepareRunner,
     timeout: Duration,
     enforce_capacity: bool,
 ) -> Result<PrepareState, OverlayError> {
     let root = pgs_root(subs_dir);
-    let generation = generation(file, index);
     let final_dir = root.join(&generation);
     let manifest = final_dir.join("manifest.json");
     if published_generation_is_valid(&final_dir, file, index, &generation).await {
@@ -417,6 +444,7 @@ async fn prepare_once(
     final_dir: PathBuf,
     file: MediaFile,
     index: i64,
+    colors: PaletteColors,
     generation: String,
     stored: crate::subtitle_source::StoreAccess,
 ) -> Result<(), OverlayError> {
@@ -440,6 +468,7 @@ async fn prepare_once(
         staging.path(),
         &file,
         index,
+        colors,
         &generation,
         &stored,
         staging.reservation.clone(),
@@ -586,13 +615,23 @@ async fn prepare_stage_with(
         .await
         .map_err(|error| OverlayError::Unavailable(format!("PGS disk admission: {error}")))?
         .map(Arc::new);
-    prepare_stage_with_budget(stage, file, index, generation, stored, reservation).await
+    prepare_stage_with_budget(
+        stage,
+        file,
+        index,
+        PaletteColors::Sdr,
+        generation,
+        stored,
+        reservation,
+    )
+    .await
 }
 
 async fn prepare_stage_with_budget(
     stage: &Path,
     file: &MediaFile,
     index: i64,
+    colors: PaletteColors,
     generation: &str,
     stored: &crate::subtitle_source::StoreAccess,
     reservation: Option<Arc<crate::playback_cache::CacheReservation>>,
@@ -616,6 +655,7 @@ async fn prepare_stage_with_budget(
             &stage_for_worker,
             &file_for_worker,
             index,
+            colors,
             &generation_for_worker,
             &worker_cancellation,
         )
@@ -1002,6 +1042,7 @@ fn compile_generation_streamed(
     stage: &Path,
     file: &MediaFile,
     index: i64,
+    colors: PaletteColors,
     generation: &str,
     cancelled: &AtomicBool,
 ) -> Result<(), OverlayError> {
@@ -1010,6 +1051,7 @@ fn compile_generation_streamed(
     let parsed = plurx_pgs::normalize_sup_cancellable_into(
         sup,
         &ParserLimits::default(),
+        colors,
         cancelled,
         &mut |composition| {
             compiler.push(composition).map_err(|error| {
@@ -1583,7 +1625,7 @@ mod tests {
     fn manifest_is_complete_snapshots_with_clear_gaps_and_deduplicated_images() {
         let dir = crate::test_tempdir().expect("cache");
         let file = file(dir.path().join("source.mkv"));
-        let generation = generation(&file, 0);
+        let generation = generation(&file, 0, PaletteColors::Sdr);
         let track = NormalizedTrack {
             report: report(),
             compositions: vec![
@@ -1642,7 +1684,7 @@ mod tests {
         let dir = crate::test_tempdir().expect("cache");
         let mut file = file(dir.path().join("source.mkv"));
         file.duration_ms = Some(10_000);
-        let generation = generation(&file, 0);
+        let generation = generation(&file, 0, PaletteColors::Sdr);
         let track = NormalizedTrack {
             report: report(),
             compositions: vec![NormalizedComposition {
@@ -1670,7 +1712,7 @@ mod tests {
     fn identical_timestamps_keep_the_last_display_set_in_file_order() {
         let dir = crate::test_tempdir().expect("cache");
         let file = file(dir.path().join("source.mkv"));
-        let generation = generation(&file, 0);
+        let generation = generation(&file, 0, PaletteColors::Sdr);
         let first = object();
         let mut last = object();
         last.x = 99;
@@ -1718,7 +1760,7 @@ mod tests {
     fn same_timestamp_replacement_coalesces_with_the_preceding_state() {
         let dir = crate::test_tempdir().expect("cache");
         let file = file(dir.path().join("source.mkv"));
-        let generation = generation(&file, 0);
+        let generation = generation(&file, 0, PaletteColors::Sdr);
         let mut transient = object();
         transient.x = 99;
         let track = NormalizedTrack {
@@ -1802,6 +1844,7 @@ mod tests {
                 dir.path(),
                 &file,
                 0,
+                generation(&file, 0, PaletteColors::Sdr),
                 Arc::clone(&runner),
                 PREPARE_TIMEOUT,
                 false,
@@ -1810,14 +1853,25 @@ mod tests {
             Ok(PrepareState::Preparing)
         ));
         assert!(matches!(
-            prepare_with(dir.path(), &file, 0, runner, PREPARE_TIMEOUT, false).await,
+            prepare_with(
+                dir.path(),
+                &file,
+                0,
+                generation(&file, 0, PaletteColors::Sdr),
+                runner,
+                PREPARE_TIMEOUT,
+                false
+            )
+            .await,
             Ok(PrepareState::Preparing)
         ));
         tokio::task::yield_now().await;
         assert_eq!(runs.load(Ordering::SeqCst), 1);
-        assert!(tokio::fs::metadata(manifest_path(dir.path(), &file, 0))
-            .await
-            .is_err());
+        assert!(
+            tokio::fs::metadata(manifest_path(dir.path(), &file, 0, PaletteColors::Sdr))
+                .await
+                .is_err()
+        );
         release.add_permits(1);
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
@@ -1826,6 +1880,7 @@ mod tests {
                         dir.path(),
                         &file,
                         0,
+                        generation(&file, 0, PaletteColors::Sdr),
                         Arc::new(|_, _, _, _, _| Box::pin(async { unreachable!() })),
                         PREPARE_TIMEOUT,
                         false,
@@ -1847,7 +1902,7 @@ mod tests {
     async fn a_torn_published_generation_is_deleted_and_reprepared() {
         let dir = crate::test_tempdir().expect("cache");
         let file = file(dir.path().join("source.mkv"));
-        let final_dir = generation_dir(dir.path(), &file, 0);
+        let final_dir = generation_dir(dir.path(), &file, 0, PaletteColors::Sdr);
         tokio::fs::create_dir_all(&final_dir)
             .await
             .expect("torn generation");
@@ -1858,7 +1913,7 @@ mod tests {
             &final_dir,
             &file,
             0,
-            &generation(&file, 0),
+            &generation(&file, 0, PaletteColors::Sdr),
             Arc::new(AtomicBool::new(false)),
         )
         .await
@@ -1892,6 +1947,7 @@ mod tests {
                 dir.path(),
                 &file,
                 0,
+                generation(&file, 0, PaletteColors::Sdr),
                 Arc::clone(&runner),
                 PREPARE_TIMEOUT,
                 false,
@@ -1916,6 +1972,7 @@ mod tests {
                     dir.path(),
                     &file,
                     0,
+                    generation(&file, 0, PaletteColors::Sdr),
                     Arc::clone(&runner),
                     PREPARE_TIMEOUT,
                     false,
@@ -1934,6 +1991,7 @@ mod tests {
                         dir.path(),
                         &file,
                         0,
+                        generation(&file, 0, PaletteColors::Sdr),
                         Arc::clone(&runner),
                         PREPARE_TIMEOUT,
                         false,
@@ -1972,6 +2030,7 @@ mod tests {
                 dir.path(),
                 &file,
                 0,
+                generation(&file, 0, PaletteColors::Sdr),
                 Arc::clone(&runner),
                 Duration::from_millis(20),
                 false,
@@ -1979,7 +2038,7 @@ mod tests {
             .await,
             Ok(PrepareState::Preparing)
         ));
-        let key = generation_dir(dir.path(), &file, 0);
+        let key = generation_dir(dir.path(), &file, 0, PaletteColors::Sdr);
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if remembered_failure(&key).await.is_some() {
@@ -1995,6 +2054,7 @@ mod tests {
                 dir.path(),
                 &file,
                 0,
+                generation(&file, 0, PaletteColors::Sdr),
                 runner,
                 Duration::from_millis(20),
                 false,
@@ -2008,10 +2068,11 @@ mod tests {
     #[test]
     fn generation_invalidates_on_track_or_source_identity_change() {
         let mut file = file("/media/movie.mkv".into());
-        let original = generation(&file, 0);
-        assert_ne!(original, generation(&file, 1));
+        let original = generation(&file, 0, PaletteColors::Sdr);
+        assert_ne!(original, generation(&file, 1, PaletteColors::Sdr));
+        assert_ne!(original, generation(&file, 0, PaletteColors::Pq));
         file.mtime += 1;
-        assert_ne!(original, generation(&file, 0));
+        assert_ne!(original, generation(&file, 0, PaletteColors::Sdr));
     }
 
     #[tokio::test]
@@ -2066,7 +2127,7 @@ mod tests {
         file.duration_ms = Some(16_000);
         let stage = dir.path().join("stage");
         tokio::fs::create_dir(&stage).await.expect("stage");
-        let generation = generation(&file, 0);
+        let generation = generation(&file, 0, PaletteColors::Sdr);
         prepare_stage(&stage, &file, 0, &generation)
             .await
             .expect("production PGS preparation");
@@ -2177,13 +2238,14 @@ mod tests {
         budget.configure_for_test(128 * 1024 * 1024);
         register_playback_cache(&budget, &subs);
         let file = file(base.path().join("not-opened.mkv"));
-        let generation = generation(&file, 0);
+        let generation = generation(&file, 0, PaletteColors::Sdr);
         let root = pgs_root(&subs);
         let error = prepare_once(
             root.clone(),
             root.join(&generation),
             file,
             0,
+            PaletteColors::Sdr,
             generation,
             crate::subtitle_source::StoreAccess::off(),
         )
@@ -2232,7 +2294,7 @@ mod tests {
     fn oversized_overlay_manifest_is_refused_before_it_reaches_disk() {
         let base = crate::test_tempdir().expect("cache");
         let file = file(base.path().join("source.mkv"));
-        let generation = generation(&file, 0);
+        let generation = generation(&file, 0, PaletteColors::Sdr);
         let mut compiler =
             GenerationCompiler::new(base.path(), &generation, None).expect("compiler");
         compiler.unique_bytes = MAX_TRACK_BYTES;
@@ -2378,9 +2440,15 @@ mod stored_source_tests {
     ) -> Vec<(i64, i64)> {
         let stage = dir.join(name);
         tokio::fs::create_dir(&stage).await.expect("stage");
-        prepare_stage_with(&stage, file, 0, &generation(file, 0), stored)
-            .await
-            .expect("overlay preparation");
+        prepare_stage_with(
+            &stage,
+            file,
+            0,
+            &generation(file, 0, PaletteColors::Sdr),
+            stored,
+        )
+        .await
+        .expect("overlay preparation");
         assert!(
             tokio::fs::metadata(stage.join("track.sup")).await.is_err(),
             "the staged track is consumed either way"

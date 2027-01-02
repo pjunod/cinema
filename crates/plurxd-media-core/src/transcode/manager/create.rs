@@ -1943,6 +1943,7 @@ impl TranscodeManager {
                     req.start_seconds,
                     audio_index,
                     req.subtitle_burn,
+                    req.subtitle_burn_pq,
                     req.audio_offset_ms,
                     user_name,
                     supersession_user,
@@ -4527,6 +4528,7 @@ impl TranscodeManager {
                         )
                     })?;
                 plurx_core::transcode::SubtitleBurn::for_codec(index, &stream.codec)
+                    .map(|burn| burn.with_pq_palette(file, req.subtitle_burn_pq))
                     .map_err(|refusal| {
                         vod_refusal_error("vod_subtitle_undeliverable", refusal.to_string())
                     })
@@ -4555,6 +4557,13 @@ impl TranscodeManager {
             };
             if let Some(reason) = filters.refusal(burn.bitmap) {
                 return Err(unsupported_build_error(reason));
+            }
+            if burn.pq_palette && filters.probed && !filters.pq_palette {
+                return Err(unsupported_build_error(
+                    "this server's ffmpeg build cannot read image subtitles authored for HDR \
+                     — install a full ffmpeg (the jellyfin-ffmpeg builds carry it) or set image \
+                     subtitle colours back to standard",
+                ));
             }
         }
         let probe = if let Some((_, proof)) = source_evidence {
@@ -5894,7 +5903,7 @@ impl TranscodeManager {
                     file_id: file.id,
                     audio_index: req.audio_index,
                     audio_offset_ms: file.audio_offset_ms,
-                    subtitle_burn: req.subtitle_burn,
+                    subtitle_burn: req.burn_identity(),
                     grade: context.grade,
                     route,
                 })

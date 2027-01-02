@@ -141,7 +141,8 @@ Keep the pinned CI image, `make ci-rust-gate`, test profile, two Rust test
 threads and 180-minute full-unit timeout unchanged (raised from 120 on
 2026-11-11: run 7243 measured ~175 minutes for the full suite on the four-CPU
 nonvoter). Compilation uses one
-Cargo job. Full run 5991 exhausted a 12 GiB cgroup during daemon test code
+Cargo job, except for Clippy
+([why](RUST-GATE-IMAGE.md#cargo-jobs-of-full-cis-other-compiles)). Full run 5991 exhausted a 12 GiB cgroup during daemon test code
 generation; an unchanged source-only control peaked at 15.74 GiB under the
 former 16/18 GiB envelope. A later native test compile also exceeded 12 GiB
 and passed with a 13.09 GiB peak under a 24 GiB diagnostic cap. Neither

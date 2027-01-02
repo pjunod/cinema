@@ -2790,6 +2790,7 @@ mod tests {
         media.audio_index = Some(0);
         media.audio_offset_ms = 175;
         media.subtitle_burn = Some(crate::transcode::SubtitleBurn {
+            pq_palette: false,
             subtitle_index: 0,
             bitmap: true,
         });
