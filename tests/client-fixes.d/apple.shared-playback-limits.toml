@@ -31,3 +31,11 @@ source = "clients/apple/Sources/SharedLibrariesView.swift"
 source_anchor = "case .prepared(let plan): SharedPlayerView(plan: plan, requiresExplicitPlay: true)"
 test = "clients/apple/Tests/SharedPlaybackModelsTests.swift"
 test_anchor = "testDismissingCompanionOriginalDoesNotGatePhysicalOriginal("
+
+[[fixes]]
+id = "apple.shared-tv-verdict-contrast"
+commits = ["2585188ef626408c305627a1559fe179fa325e62"]
+source = "clients/apple/Sources/SharedPlaybackPreview.swift"
+source_anchor = ".background(Palette.surface, in: card)"
+test = "clients/apple/Tests/EncoreSharedTitleTests.swift"
+test_anchor = "func testTVVerdictKeepsTheArtworkOutOfItsTextSurface() throws"
