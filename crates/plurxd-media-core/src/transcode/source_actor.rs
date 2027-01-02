@@ -669,6 +669,30 @@ mod live_refusal_tests {
         assert!(observe(2, 72000, 97000), "one full window");
     }
 
+    #[tokio::test]
+    async fn channel_resource_timeout_preserves_inner_deadline_but_drop_cancels() {
+        let expired = ResourceWait::new(Instant::now());
+        assert!(expired.answer(std::future::pending::<()>()).await.is_err());
+        assert!(
+            !expired.cancelled.is_cancelled(),
+            "the inner Slow path can reanchor"
+        );
+        let ready = ResourceWait::new(Instant::now() + std::time::Duration::from_secs(5));
+        ready
+            .answer(std::future::ready(()))
+            .await
+            .expect("inner completes first");
+        assert!(!ready.cancelled.is_cancelled());
+        let abandoned = ResourceWait::new(Instant::now() + std::time::Duration::from_secs(5));
+        let mut caller = Box::pin(abandoned.answer(std::future::pending::<()>()));
+        assert!(futures_util::poll!(&mut caller).is_pending());
+        drop(caller);
+        assert!(
+            abandoned.cancelled.is_cancelled(),
+            "do not reanchor a cancelled seek"
+        );
+    }
+
     /// A copy refused because its output outgrew the mux's pairing hold is
     /// its own failure, not a start that was merely unavailable.
     #[test]
@@ -927,6 +951,28 @@ impl Drop for PendingSegment<'_> {
     }
 }
 impl ResourceWait {
+    fn new(deadline: Instant) -> Self {
+        Self {
+            deadline,
+            first_wait: Default::default(),
+            pending: Default::default(),
+            cancelled: tokio_util::sync::CancellationToken::new(),
+        }
+    }
+
+    async fn answer<F: std::future::Future>(
+        &self,
+        job: F,
+    ) -> Result<F::Output, tokio::time::error::Elapsed> {
+        // Only a dropped caller cancels the publication wait. If our timer
+        // wins, the owned wait has the same deadline and must still process
+        // Slow to reanchor a deliberately held producer.
+        let cancel = self.cancelled.clone().drop_guard();
+        let result = tokio::time::timeout_at(self.deadline.into(), job).await;
+        cancel.disarm();
+        result
+    }
+
     // A slow authority read, file open or split projection says nothing
     // about production. Only an actual wait on publication is evidence.
     fn unpublished(&self, backing: &SourceGrowingBacking) -> PendingSegment<'_> {
@@ -1872,15 +1918,8 @@ impl SourceViewerActor {
         // and its deadline says nothing about the producer.
         let segment = resource.kind().media_object();
         let growing = self.growing_backing().filter(|_| segment);
-        let wait = Arc::new(ResourceWait {
-            deadline,
-            first_wait: Default::default(),
-            pending: Default::default(),
-            cancelled: tokio_util::sync::CancellationToken::new(),
-        });
-        // The per-open signal interrupts only unpublished-segment waits.
+        let wait = Arc::new(ResourceWait::new(deadline));
         // Real opens and reads keep their counted guards in the owned job.
-        let _cancel = wait.cancelled.clone().drop_guard();
         let owned_wait = Arc::clone(&wait);
         // A frozen VOD's segment wait has no progress signal here; its
         // deadline ends the request as it always has.
@@ -1897,7 +1936,7 @@ impl SourceViewerActor {
                 .open_resource_owned(&resource, deadline, &owned_wait)
                 .await
         }));
-        match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), job).await {
+        match wait.answer(job).await {
             Ok(joined) => {
                 joined.map_err(|_| LiveRefusal::terminal(SourceWorkerError::Unresolved))?
             }
