@@ -3818,6 +3818,10 @@ assert.equal(context.ACT_TIMER, null);
         clippy = workflow_step_blocks(job)["Run Clippy with the Cargo jobs that fit it"]
         self.assertIn('          sized="$(python3 scripts/ci-cargo-jobs --profile check)"\n'
                       '          export "$sized"\n          make fmt-check lint\n', clippy)
+        self.assertIn(
+            "if: ${{ inputs.workspace_rust_evidence == '' && (!matrix.partition || matrix.partition == 'core') }}",
+            clippy,
+        )
         self.assertNotIn("GITHUB_ENV", clippy)
         self.assertLess(job.index("Run Clippy with the Cargo jobs that fit it"), job.index("run: make ci-rust-gate"))
         self.assertEqual(job.count("scripts/ci-cargo-jobs --profile"), 1)
