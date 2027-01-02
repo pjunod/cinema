@@ -1220,7 +1220,7 @@ mod accelerator_tests {
     #[tokio::test(start_paused = true)]
     async fn a_killed_gpu_engine_is_used_again_after_a_pause_until_it_keeps_happening() {
         let runtime = Runtime::new();
-        let kill = || {
+        let killed_once = || {
             let error = StoreError::Task(KILLED.into());
             let error = recognizer_stage_error(artifacts::RecognizerDevice::Metal, error);
             runtime.gpu_attempt_error("gpu", "metal", "base.en", "job", error)
@@ -1228,14 +1228,14 @@ mod accelerator_tests {
         let failed = || runtime.accelerator_failed("gpu", "base.en");
         for _ in 1..KILLED_LIMIT {
             assert!(
-                kill().to_string().contains("accelerator_"),
+                killed_once().to_string().contains("accelerator_"),
                 "the job goes on"
             );
             assert!(failed(), "its retry runs on the CPU");
             tokio::time::advance(KILLED_PAUSE).await;
             assert!(!failed(), "the engine was not at fault");
         }
-        kill();
+        killed_once();
         tokio::time::advance(KILLED_PAUSE * 9).await;
         assert!(failed(), "the node has no room for it");
         runtime.clear_accelerator_failure("gpu", "base.en");
