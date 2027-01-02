@@ -1,0 +1,9 @@
+# A reopen lands on the keyframe before the stall, and ten seconds back counted
+# as progress, so a playback that could not pass the stall replayed it for ever.
+[[fixes]]
+id = "android.stall-reopen-needs-progress-past-the-stall"
+commits = ["c29151f415a7eddf4dbe0d5fe4ef348eac7e2a85"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/StallReopen.kt"
+source_anchor = "if (positionMs - stalledAt >= progressMs) stalledAtMs = null"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/StallBudgetTest.kt"
+test_anchor = "fun aReopenThatLandsBehindTheStallDoesNotEarnAnother()"
