@@ -104,7 +104,15 @@ class SharedPreparedHandoffTest {
         owner.stop()
     }
 
-    @Test fun replayRestoreCannotReopenAfterCommitReplaysRetire(): Unit = runBlocking {
+    @Test fun replayRestoreCannotReopenAfterCommitReplaysRetire() = replayRestoreCommit(410, 410, 410)
+
+    @Test fun replayRestoreRemembersRetirementBetweenUnavailableReplies() = replayRestoreCommit(502, 410, 502)
+
+    @Test fun replayRestoreRemembersRetirementBetweenReconnects() = replayRestoreCommit(503, 410, 503)
+
+    @Test fun replayRestoreAcceptsCommitAfterMiddleRetirement() = replayRestoreCommit(502, 410, 200)
+
+    private fun replayRestoreCommit(vararg replies: Int): Unit = runBlocking {
         val f = SharedFixture("431"); f.login()
         val renderer = Renderer(f.log)
         val owner = owner(this, f, renderer)
@@ -113,16 +121,26 @@ class SharedPreparedHandoffTest {
             var attempts = 0
             f.control = { _, body ->
                 if (ack(body)?.get("state")?.jsonPrimitive?.content == "committed") {
-                    attempts++
-                    410 to """{"code":"session_ended"}"""
+                    when (replies[attempts++]) {
+                        200 -> 200 to f.accepted(body)
+                        410 -> 410 to """{"code":"session_ended"}"""
+                        503 -> 503 to """{"code":"sharing_source_reconnecting","retry_after_ms":8000}"""
+                        else -> 502 to "{}"
+                    }
                 } else 200 to offer(f, body)
             }
             owner.restoreSubtitle(null).join()
-            until("commit replays finish") { f.log.contains("delete ${f.session(9)}") }
-            assertEquals(3, attempts)
+            if (replies.last() == 200) {
+                until("successor wins") { owner.currentSession?.sessionId == f.session(9) }
+                assertFalse(f.log.contains("delete ${f.session(9)}"))
+                assertNull(owner.selection.value?.subtitle)
+            } else {
+                until("commit replays finish") { f.log.contains("delete ${f.session(9)}") }
+            }
+            assertEquals(replies.size, attempts)
             assertEquals(1, f.starts)
-            assertTrue(owner.retiredWhilePlaying.value)
-            assertFalse(renderer.active)
+            assertEquals(replies.last() != 200, owner.retiredWhilePlaying.value)
+            assertEquals(replies.last() == 200, renderer.active)
         } finally { owner.stop() }
     }
 

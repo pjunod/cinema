@@ -33,12 +33,15 @@ private final class SharedReplayPlayer: AVPlayer {
 
 /// B, answering from the request it is sent.
 private final class SharedReplayHTTP: URLProtocol {
-    static var respond: ((URLRequest) throws -> (Int, Data))?
+    @MainActor static var respond: ((URLRequest) async throws -> (Int, Data))?
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
+        Task { @MainActor in await answer() }
+    }
+    @MainActor private func answer() async {
         do {
-            let (status, body) = try Self.respond?(request) ?? (404, Data())
+            let (status, body) = try await Self.respond?(request) ?? (404, Data())
             client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: [:])!, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: body); client?.urlProtocolDidFinishLoading(self)
         } catch { client?.urlProtocol(self, didFailWithError: error) }
@@ -79,10 +82,12 @@ final class SubtitleReplaySharedPlayerTests: XCTestCase {
                 "revision": String(repeating: "a", count: 64), "lifecycle_generation": 3]
     }
 
-    private func decisionData() throws -> Data {
-        try JSONSerialization.data(withJSONObject: [
+    private func decisionData(video: Bool = false) throws -> Data {
+        var source = ["container": "mkv", "hdr": "sdr"]
+        if video { source["video_codec"] = "hevc" }
+        return try JSONSerialization.data(withJSONObject: [
             "file_id": "5", "reference": try binding(), "method": "remux", "play_url": fileBase + "/hls/sessions",
-            "delivery": ["mode": "remux", "sessions_url": fileBase + "/hls/sessions"], "source": ["container": "mkv", "hdr": "sdr"],
+            "delivery": ["mode": "remux", "sessions_url": fileBase + "/hls/sessions"], "source": source,
             "audio": [["index": 1, "codec": "aac", "language": "fre", "default": true]],
             "subtitles": standardTracks, "delivered_dynamic_range": "sdr"] as [String: Any])
     }
@@ -139,6 +144,9 @@ final class SubtitleReplaySharedPlayerTests: XCTestCase {
         /// A revoked session ends playback. An unsupported subtitle change leaves it running.
         var refusesSeek = false
         var refusesChange = false
+        var holdOff = false
+        var beforeStart: (() async -> Void)?
+        var demand: [String: String] = [:]
     }
 
     private struct Playing {
@@ -165,10 +173,10 @@ final class SubtitleReplaySharedPlayerTests: XCTestCase {
     }
 
     /// A shared title playing ten minutes in.
-    private func playing(subtitle: Int? = nil) async throws -> Playing {
+    private func playing(subtitle: Int? = nil, video: Bool = false) async throws -> Playing {
         let plan = try await plan(subtitle: subtitle)
         let server = Server()
-        let decision = try decisionData()
+        let decision = try decisionData(video: video)
         let starts = try (1...8).map { try startData($0) }
         let generation = generation
         SharedReplayHTTP.respond = { request in
@@ -178,6 +186,10 @@ final class SubtitleReplaySharedPlayerTests: XCTestCase {
                 let selection = (try? JSONSerialization.data(withJSONObject: sent["selection"] ?? [:])) ?? Data()
                 let asksForSubtitles = String(decoding: selection, as: UTF8.self).contains("native")
                     && (sent["intent"] == nil || sent["intent"] is NSNull)
+                server.demand[path] = sent["demand"] as? String
+                if server.holdOff && !asksForSubtitles {
+                    return (503, Data(#"{"code":"sharing_source_reconnecting","retry_after_ms":5000}"#.utf8))
+                }
                 if server.refusesSeek { return (403, Data("{}".utf8)) }
                 if server.refusesChange && asksForSubtitles {
                     return (422, Data(#"{"code":"shared_control_unsupported"}"#.utf8))
@@ -188,7 +200,11 @@ final class SubtitleReplaySharedPlayerTests: XCTestCase {
                     "delivery": ["presentation": "vod", "preparation": "none"], "action": ["type": "none"],
                     "effective_selection": ["quality_auto": false, "height": 0, "audio_offset_ms": 0, "codec": "source"]]))
             }
-            if path.hasSuffix("/hls/sessions") { server.sessions += 1; return (200, starts[server.sessions - 1]) }
+            if path.hasSuffix("/hls/sessions") {
+                await server.beforeStart?()
+                server.sessions += 1
+                return (200, starts[server.sessions - 1])
+            }
             if path.hasSuffix("/decision") { return (200, decision) }
             return (200, starts[0])
         }
@@ -240,6 +256,93 @@ final class SubtitleReplaySharedPlayerTests: XCTestCase {
         try await until("the track is off") { subtitle(shared) == nil && !shared.controller.busy }
         XCTAssertFalse(shared.controller.subtitleReplay.isActive)
         await shared.controller.stop()
+    }
+
+    func testRecoveryReturnsTheBorrowedTrackAfterInterruptingOff() async throws {
+        try await interruptOff(keepTrack: false)
+    }
+
+    func testRecoveryKeepsTheViewersNewSubtitleChoice() async throws {
+        try await interruptOff(keepTrack: true)
+    }
+
+    private func interruptOff(keepTrack: Bool) async throws {
+        let shared = try await playing()
+        XCTAssertTrue(replay(shared))
+        try await until("borrowed") { subtitle(shared) == 3 && !shared.controller.busy }
+        let incumbent = try XCTUnwrap(shared.player.currentItem)
+        shared.server.holdOff = true
+        play(shared, to: 600_000)
+        try await until("Off awaits a retry") { shared.controller.reconnecting && shared.controller.busy }
+        shared.server.holdOff = false
+        if keepTrack {
+            // During recovery the viewer explicitly chooses the borrowed track.
+            shared.server.beforeStart = { [controller = shared.controller] in controller.viewerChoseSubtitles() }
+        }
+        NotificationCenter.default.post(name: .AVPlayerItemFailedToPlayToEndTime, object: incumbent)
+        try await until("recovered") { shared.player.currentItem !== incumbent && !shared.controller.busy }
+        await shared.controller.waitForReplayWorkForTesting()
+        XCTAssertEqual(subtitle(shared), keepTrack ? 3 : nil)
+        XCTAssertFalse(shared.controller.subtitleReplay.isActive)
+        XCTAssertTrue(shared.controller.playing)
+        await shared.controller.stop()
+    }
+
+    func testReplayFallbackPreservesPauseOnTheReplacement() async throws {
+        let shared = try await playing(video: true)
+        XCTAssertTrue(replay(shared))
+        try await until("borrowed") { subtitle(shared) == 3 && !shared.controller.busy }
+        let incumbent = try XCTUnwrap(shared.player.currentItem)
+        shared.server.beforeStart = { [controller = shared.controller] in
+            XCTAssertTrue(controller.preparing)
+            await controller.control(.pause)
+            XCTAssertFalse(controller.playing)
+            XCTAssertEqual(controller.player.rate, 0)
+        }
+        play(shared, to: 600_000)
+        try await until("fallback attached") { shared.player.currentItem !== incumbent && !shared.controller.busy }
+        let path = try XCTUnwrap(shared.controller.playback?.context.sessionId)
+        let route = "/api/v1/hls/\(path)/control"
+        try await until("successor reported demand") { shared.server.demand[route] != nil }
+        XCTAssertEqual(shared.server.demand[route], "hold")
+        XCTAssertFalse(shared.controller.playing)
+        XCTAssertEqual(shared.player.rate, 0)
+        XCTAssertNil(subtitle(shared))
+        await shared.controller.stop()
+    }
+
+    func testAutomaticStepDownSurvivesPreparedReplayAndReturn() async throws {
+        let shared = try await playing()
+        let controller = shared.controller
+        func commit(_ change: SharedDirectedChange, automatic: Bool = false) throws {
+            let plan = try XCTUnwrap(controller.plan)
+            guard case .hls(let previous)? = controller.playback else { return XCTFail("expected HLS") }
+            let id = UUID().uuidString.lowercased()
+            let control: [String: Any] = ["protocol": "plurx-playback-control-v1", "url": "/api/v1/hls/\(id)/control",
+                "generation": generation, "control_epoch": 4, "next_exchange_ms": 5_000, "lease_timeout_ms": 300_000]
+            let action = ControlAction(type: "prepare", actionId: UUID().uuidString.lowercased(), sessionId: id,
+                playlistUrl: "/api/v1/hls/\(id)/master.m3u8", mediaOriginMs: 0,
+                effectiveSelection: EffectiveSelection(qualityAuto: false, height: 720, audioTrack: 1, audioOffsetMs: 0, codec: "server_selected"))
+            let offer = try SharedPreparedOffer.decode(action, raw: JSONSerialization.data(withJSONObject: ["action": ["control": control]]),
+                                                       predecessor: XCTUnwrap(previous.context.sessionId))
+            let next = try plan.adopting(offer, change: change, predecessor: previous, positionMs: shared.player.positionMs)
+            controller.adoptForTesting(next, automatic: automatic)
+            XCTAssertEqual(controller.plan?.rawQuality, .p720)
+        }
+        func pressure() -> PlaybackQuality? {
+            controller.automaticStepDown(height: 720, streamBps: 4_000_000, peakBps: 6_000_000, downloadBps: 2_000_000,
+                                         runwayMs: 5_000, ladder: [QualityRung(height: 480, totalKbps: 1_500, peakKbps: 2_000)])
+        }
+        XCTAssertEqual(controller.plan?.rawQuality, .auto)
+        try commit(SharedDirectedChange(quality: .p720), automatic: true)
+        XCTAssertEqual(pressure(), .p480)
+        try commit(SharedDirectedChange(subtitleIndex: .some(3)))
+        XCTAssertEqual(pressure(), .p480)
+        try commit(SharedDirectedChange(subtitleIndex: .some(nil)))
+        XCTAssertEqual(pressure(), .p480)
+        await controller.change(SharedDirectedChange(quality: .p720))
+        XCTAssertNil(pressure(), "choosing the current rung explicitly disables further adaptation")
+        await controller.stop()
     }
 
     func testAForcedTrackComesBackAfterTheFullOneShownOverIt() async throws {

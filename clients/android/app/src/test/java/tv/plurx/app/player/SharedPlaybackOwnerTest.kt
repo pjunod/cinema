@@ -1,5 +1,7 @@
 package tv.plurx.app.player
 
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.flow.first
 import kotlinx.serialization.json.*
@@ -234,6 +236,61 @@ class SharedPlaybackOwnerTest {
             assertFalse(renderer.active)
             assertEquals(1, f.starts)
         } finally { owner.stop() }
+    }
+
+    @Test fun queuedRangeEndCannotRestartRetiredReplay() = queuedRangeEnd(retire = true)
+
+    @Test fun queuedRangeEndIgnoresReplacedAttachment() = queuedRangeEnd(retire = false)
+
+    private fun queuedRangeEnd(retire: Boolean): Unit = runBlocking {
+        val f = SharedFixture("432"); f.login()
+        val renderer = Renderer(f.log)
+        val owner = SharedPlaybackOwner(this, { SharedDecisionClient.forTest(f.transport()) }, renderer)
+        val release = java.util.concurrent.CountDownLatch(1)
+        val frames = SharedFrameEvidence()
+        try {
+            f.startReply = { index, _ ->
+                val wire = Json.parseToJsonElement(f.hlsReply(index)).jsonObject
+                JsonObject(wire + mapOf("vod" to JsonPrimitive(false), "media_origin_ms" to JsonPrimitive(0L))).toString()
+            }
+            owner.start(f.plan(f.context(), selection = SharedSelection(PlaybackQuality.Auto, subtitle = 4)))
+            val original = frames.attach()
+            f.control = { _, body ->
+                release.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                if (retire) 410 to """{"code":"session_ended"}""" else 200 to f.accepted(body)
+            }
+            val restore = owner.restoreSubtitle(null)
+            kotlinx.coroutines.withTimeout(2_000) { while (f.controls == 0) kotlinx.coroutines.yield() }
+            renderer.position = 42_000
+            assertFalse(sharedTitleEnded(false, renderer.position, renderer.durationMs))
+            val ended = async(start = CoroutineStart.UNDISPATCHED) {
+                owner.rangeEnded { frames.accepts(original) }
+            }
+            assertFalse(ended.isCompleted)
+            if (!retire) frames.attach()
+            release.countDown()
+            restore.join()
+            ended.await()
+            if (retire) {
+                assertEquals(1, f.starts)
+                assertTrue(owner.retiredWhilePlaying.value)
+                assertFalse(renderer.active)
+                owner.retry()
+                assertEquals(2, f.starts)
+                assertEquals(42_000L, renderer.position)
+            } else {
+                assertEquals(2, f.starts)
+                // A subsequent end from the replacement itself still moves
+                // the range forward from that attachment's own film clock.
+                val current = frames.generation
+                renderer.position = 61_000
+                owner.rangeEnded { frames.accepts(current) }
+                assertEquals(3, f.starts)
+                assertEquals(61_000L, renderer.position)
+            }
+            assertNull(owner.selection.value?.subtitle)
+            assertTrue(renderer.active)
+        } finally { release.countDown(); owner.stop() }
     }
 
     @Test fun replayRestoreCannotRestartRetiredPlayback(): Unit = runBlocking {

@@ -62,7 +62,7 @@ final class SharedPlayerController: ObservableObject {
         case remoteStart(SharedPlaybackPlan, () -> Bool, (CinemaRemoteOutcome) -> Void)
         case control(SharedControlIntent)
         case remoteControl(SharedControlIntent, () -> Bool, (CinemaRemoteOutcome) -> Void)
-        case change(SharedDirectedChange)
+        case change(SharedDirectedChange, automatic: Bool = false)
         case recover(AVPlayerItem, PlaybackStallKind)
         case caption(SharedCaptionAsset, Int)
     }
@@ -76,6 +76,7 @@ final class SharedPlayerController: ObservableObject {
     private var automatic = false
     private var steppedDown = false
     private weak var recoveryItem: AVPlayerItem?
+    private var pendingRecovery: Task<Void, Never>?
     private var captionIntentSerial = 0
     let captions = SharedCaptionReadSession()
     /// Timelines read for this player's Source files, for its lifetime.
@@ -100,6 +101,14 @@ final class SharedPlayerController: ObservableObject {
         makeClient = { try SharedDecisionClient(testConfiguration: testConfiguration) }
         self.beforeStopCleanup = beforeStopCleanup
         observeCaptions()
+    }
+    func waitForReplayWorkForTesting() async { await subtitleReplayWork?.value }
+
+    // Exercise the post-commit path without constructing a second video decoder.
+    func adoptForTesting(_ adoption: (plan: SharedPlaybackPlan, playback: SharedStartedPlayback), automatic: Bool) {
+        self.automatic = automatic
+        defer { self.automatic = false }
+        adopt(adoption)
     }
     /// Inject only an already authenticated Start and its attached item. The
     /// caption/change operation and B control exchange remain production code.
@@ -185,7 +194,7 @@ final class SharedPlayerController: ObservableObject {
     private var subtitleReplayLoan: SharedSubtitleLoan?
     /// The replay's subtitle changes, one after another.
     private var subtitleReplayWork: Task<Void, Never>?
-    /// Presses that took the player back from a preparation.
+    /// A viewer action or item recovery interrupted an unsettled change.
     private var preemptions = 0
 
     func start(_ plan: SharedPlaybackPlan) async {
@@ -198,11 +207,16 @@ final class SharedPlayerController: ObservableObject {
         await run(.start)
     }
 
+    private func interruptChange() {
+        preemptRequested = true
+        preemptions += 1
+        source?.interruptChange()
+    }
+
     /// Apply the command first. The reporter coalesces demand independently.
     func control(_ intent: SharedControlIntent) async {
         if preparing || source?.waitingForChange == true && preparation == nil {
-            preemptRequested = true; preemptions += 1
-            source?.interruptChange()
+            interruptChange()
             _ = await performControl(intent)
             return
         }
@@ -308,8 +322,8 @@ final class SharedPlayerController: ObservableObject {
             // Only a preparation that has not reached its switch yields, and
             // only to one waiting action: it settles `aborted` and returns.
             guard preparing, !preempting else { return }
-            preempting = true; preemptRequested = true; preemptions += 1
-            source?.interruptChange()
+            preempting = true
+            interruptChange()
             await current.value
             preempting = false
             guard operation == nil, !closing else { return }
@@ -333,18 +347,21 @@ final class SharedPlayerController: ObservableObject {
             do {
                 guard permit(), !closing, !Task.isCancelled else { complete(.unavailable); return }
                 let client = try makeClient(); self.client = client
-                try await attach(plan, client: client, play: true, predecessor: nil, permit: permit)
+                try await attach(plan, client: client, predecessor: nil, permit: permit)
                 complete(playing ? .applied : .unavailable)
             } catch { complete(.unavailable) }
         case .control(let intent): _ = await performControl(intent)
         case .remoteControl(let intent, let permit, let complete): complete(await performControl(intent, permit: permit))
-        case .change(let change): await performChange(change)
+        case .change(let change, let automatic):
+            self.automatic = automatic
+            defer { self.automatic = false }
+            await performChange(change)
         case .recover(let item, let kind):
             guard player.currentItem === item, !closing else { return }
             let position = lastPositionMs
             switch delivery.deliveryRecovery(for: kind, at: position) {
             case .reopen:
-                await reopen(at: position, change: nil, play: playing)
+                await reopen(at: position, change: nil)
                 guard !closing else { return }
                 let attached = player.currentItem !== item
                 delivery.resolvedSharedReopen(at: position, attached: attached)
@@ -359,7 +376,7 @@ final class SharedPlayerController: ObservableObject {
         guard let plan else { return }
         do {
             let client = try makeClient(); self.client = client
-            try await attach(plan, client: client, play: true, predecessor: nil)
+            try await attach(plan, client: client, predecessor: nil)
         } catch {
             if !closing, !(error is CancellationError) { failure = error.localizedDescription }
         }
@@ -369,7 +386,7 @@ final class SharedPlayerController: ObservableObject {
     /// Start `plan`, put its media on the renderer at the plan's position, and
     /// only then release `predecessor`. A failed successor leaves the
     /// predecessor attached and serving.
-    private func attach(_ plan: SharedPlaybackPlan, client: SharedDecisionClient, play: Bool,
+    private func attach(_ plan: SharedPlaybackPlan, client: SharedDecisionClient,
                         predecessor: SharedStartedMedia?, permit: (() -> Bool)? = nil) async throws {
         if closing || Task.isCancelled || permit?() == false { throw CancellationError() }
         // The initial Start carries the viewer's start clock and re-posts the
@@ -459,8 +476,10 @@ final class SharedPlayerController: ObservableObject {
             if player.currentItem === item { player.replaceCurrentItem(with: nil); playback = nil; channel = nil }
             throw CancellationError()
         }
-        playing = play
-        delivery.setSharedPlaying(play)
+        // Only an initial Start implies Play. A replacement inherits the
+        // latest demand, including a Pause during the decision or Start.
+        if predecessor == nil { playing = true }
+        delivery.setSharedPlaying(playing)
         try beginReporting()
         installTimeObserver()
     }
@@ -526,7 +545,7 @@ final class SharedPlayerController: ObservableObject {
                 if captionWasSelected,let item=player.currentItem { await applySubtitle(plan,item:item) }
                 return
             }
-            await reopen(at: currentPositionMs(), change: change, play: playing)
+            await reopen(at: currentPositionMs(), change: change)
         case .hls(let started):
             guard let channel, let source else { return }
             do {
@@ -546,7 +565,7 @@ final class SharedPlayerController: ObservableObject {
                 // a decline: reopen at once, at the position sampled when it
                 // arrived. Absence is never a decline.
                 switch SharedControlStep.afterChange(outcome, playing: playing) {
-                case .reopen(let play): await reopen(at: currentPositionMs(), change: change, play: play)
+                case .reopen: await reopen(at: currentPositionMs(), change: change)
                 default:
                     if case .accepted = outcome { notice = "This change is not available for this Shared title." }
                     else { notice = "The Shared server did not accept this change. Try again." }
@@ -583,7 +602,7 @@ final class SharedPlayerController: ObservableObject {
                     player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { _ in }
                 }
             case .reopen:
-                await reopen(at: max(0, ms), change: nil, play: playing)
+                await reopen(at: max(0, ms), change: nil)
             }
             lastPositionMs = currentPositionMs()
             observeSubtitleReplayPosition()
@@ -595,7 +614,7 @@ final class SharedPlayerController: ObservableObject {
     /// the Source item, so the next beat continues the sequence on the new B
     /// session. The predecessor is released once the new one is attached; B
     /// also supersedes it when the new session publishes.
-    private func reopen(at positionMs: Int, change: SharedDirectedChange?, play: Bool) async {
+    private func reopen(at positionMs: Int, change: SharedDirectedChange?) async {
         guard let plan, let client, let predecessor = playback else { return }
         await progressTask?.value
         do {
@@ -611,7 +630,7 @@ final class SharedPlayerController: ObservableObject {
                 quality: quality, displayPeak: .auto, admittedDisplay: plan.caps.display)
             let next = try SharedPlaybackPlan.make(subject: subject, decision: decided.decision, caps: decided.caps,
                 quality: quality, audioIndex: audio, subtitleIndex: subtitle, playbackId: plan.request.playbackId)
-            try await attach(next, client: client, play: play, predecessor: predecessor)
+            try await attach(next, client: client, predecessor: predecessor)
         } catch is CancellationError {
         } catch APIError.http(let status) where [401, 403, 410].contains(status) {
             recoveryExhausted()
@@ -636,7 +655,7 @@ final class SharedPlayerController: ObservableObject {
     /// the incumbent playing. A manual change always supersedes this one.
     private func considerStepDown() {
         guard !busy, !closing, !reconnecting, playing, channel?.prepares == true,
-              let plan, plan.rawQuality == .auto || steppedDown,
+              let plan,
               case .hls(let started)? = playback, let item = player.currentItem,
               pressureItem !== item, let event = item.accessLog()?.events.last else { return }
         let start = started.start.response
@@ -649,16 +668,24 @@ final class SharedPlayerController: ObservableObject {
         let sample = sample()
         let runway = sample.bufferedThroughMs - sample.positionMs
         defer { previousRunwayMs = runway }
-        guard let quality = Self.stepDown(height: current, streamBps: average, peakBps: event.indicatedBitrate,
-            downloadBps: sample.downloadBps, runwayMs: runway, previousRunwayMs: previousRunwayMs,
+        guard let quality = automaticStepDown(height: current, streamBps: average, peakBps: event.indicatedBitrate,
+            downloadBps: sample.downloadBps, runwayMs: runway,
             ladder: ladder) else { return }
         pressureItem = item
         Task { [weak self, weak item] in
-            guard let self, let item, self.player.currentItem === item, self.playing, !self.busy else { return }
-            self.automatic = true
-            defer { self.automatic = false }
-            await self.run(.change(SharedDirectedChange(quality: quality)))
+            guard let self, let item, self.player.currentItem === item, self.playing, !self.busy,
+                  self.allowsAutomaticStepDown else { return }
+            await self.run(.change(SharedDirectedChange(quality: quality), automatic: true))
         }
+    }
+
+    private var allowsAutomaticStepDown: Bool { plan?.rawQuality == .auto || steppedDown }
+
+    func automaticStepDown(height: Int, streamBps: Double, peakBps: Double, downloadBps: Int64?,
+                           runwayMs: Int, ladder: [QualityRung]) -> PlaybackQuality? {
+        guard allowsAutomaticStepDown else { return nil }
+        return Self.stepDown(height: height, streamBps: streamBps, peakBps: peakBps, downloadBps: downloadBps,
+                             runwayMs: runwayMs, previousRunwayMs: previousRunwayMs, ladder: ladder)
     }
 
     static func stepDown(height: Int, streamBps: Double, peakBps: Double = 0, downloadBps: Int64?,
@@ -721,8 +748,8 @@ final class SharedPlayerController: ObservableObject {
         guard !closing, player.currentItem === item, recoveryItem !== item else { return }
         if let reopenAfter, ContinuousClock.now < reopenAfter { return }
         recoveryItem = item
-        if preparing || source?.waitingForChange == true && preparation == nil { preemptRequested = true; source?.interruptChange() }
-        Task { [weak self] in
+        if preparing || source?.waitingForChange == true && preparation == nil { interruptChange() }
+        pendingRecovery = Task { [weak self] in
             guard let self else { return }
             while let current = self.operation, !self.closing { await current.value }
             guard !self.closing, self.player.currentItem === item else { return }
@@ -995,8 +1022,10 @@ extension SharedPlayerController {
             let before = preemptions
             await change(SharedDirectedChange(subtitleIndex: .some(index)))
             if let now = self.plan, SharedSubtitleReplay.selected(now) == index { return true }
-            // A press took the player back before the change was made.
-            if preemptions == before { return false }
+            guard preemptions != before else { return false }
+            // Do not race recovery for the operation slot. After the new
+            // attachment, recheck the loan and any newer viewer selection.
+            await pendingRecovery?.value
         }
     }
 }
@@ -1039,7 +1068,7 @@ extension SharedPlayerController {
             switch wait.observe(answer: answer, nowMs: PlaybackControlSession.monotonicMs()) {
             case .reopen:
                 guard !automatic else { return }
-                await reopen(at: currentPositionMs(), change: change, play: playing)
+                await reopen(at: currentPositionMs(), change: change)
                 return
             case .keepWaiting(let delay):
                 try await Task.sleep(nanoseconds: UInt64(max(1, delay)) * 1_000_000)
@@ -1053,7 +1082,7 @@ extension SharedPlayerController {
                     // The viewer may already be on the successor's item while
                     // B never took the commit: a fresh Start puts them back on
                     // a session B serves.
-                    if preparedSwapped { await reopen(at: currentPositionMs(), change: change, play: playing) }
+                    if preparedSwapped { await reopen(at: currentPositionMs(), change: change) }
                     throw error
                 }
                 return
@@ -1092,7 +1121,7 @@ extension SharedPlayerController {
         catch {
             _ = try await acknowledge(ActionAcknowledgement(actionId: offer.action.actionId, state: .failed),
                                       selection: selection, playback: started, client: client)
-            if !automatic { await reopen(at: currentPositionMs(), change: change, play: playing) }
+            if !automatic { await reopen(at: currentPositionMs(), change: change) }
             return
         }
         preparedAdoption = adoption
@@ -1163,7 +1192,7 @@ extension SharedPlayerController {
             preparedFallbackOwed = true
         }
         preparedAdoption = nil
-        if preparedFallbackOwed && (!automatic || preparedSwapped) { await reopen(at: currentPositionMs(), change: change, play: playing) }
+        if preparedFallbackOwed && (!automatic || preparedSwapped) { await reopen(at: currentPositionMs(), change: change) }
     }
 
     /// The committed successor becomes this player's session: its own B tuple
@@ -1184,7 +1213,9 @@ extension SharedPlayerController {
         historyFrameObserved = true; historyOutput = nil
         statusSummary = nil
         reconnecting = false
-        steppedDown = automatic
+        // A step-down uses a manual height on the wire. A subtitle or
+        // audio commit inherits it without changing the viewer's Auto intent.
+        if automatic { steppedDown = true }
         do { try beginReporting() } catch { recoveryExhausted() }
     }
 

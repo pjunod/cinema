@@ -399,8 +399,10 @@ internal class SharedPlaybackOwner(
     }
 
     /** A finite range ending before the title is not a watched completion. */
-    suspend fun rangeEnded() = commands.withLock {
-        if (stopped || closing) return@withLock
+    suspend fun rangeEnded(currentAttachment: () -> Boolean) = commands.withLock {
+        // A restore or switch ahead of this callback can retire the binding
+        // or replace the item, even on the very same ExoPlayer.
+        if (stopped || closing || sessionEnded || !currentAttachment()) return@withLock
         val view = renderer.snapshot()
         reopen(requireNotNull(plan).selection, view.positionMs, view.playing, allowDirect = false)
     }
@@ -692,6 +694,9 @@ internal class SharedPlaybackOwner(
         while (!stopped && (outcome is SharedControlOutcome.Unavailable || outcome is SharedControlOutcome.Ended) && asked++ < COMMIT_REPLAYS) {
             delay(PREPARED_OFFER_STAGING_CADENCE_MS)
             outcome = control.replayLast()
+            // A replay bypasses exchange(). Keep its retirement through a
+            // later unavailable reply. An accepted commit binds a new session.
+            if (outcome is SharedControlOutcome.Ended) sessionEnded = true
         }
         if (stopped) {
             renderer.releasePredecessor()
@@ -702,8 +707,8 @@ internal class SharedPlaybackOwner(
         // A retired predecessor can still acknowledge a replayed commit.
         // Only after settlement fails do we stop the replay restore and
         // wait for explicit input instead of starting a third session.
-        if (h.change.origin == Origin.REPLAY_RESTORE && outcome !is SharedControlOutcome.Accepted &&
-            (sessionEnded || outcome is SharedControlOutcome.Ended)) retireBinding()
+        if (h.change.origin == Origin.REPLAY_RESTORE && outcome !is SharedControlOutcome.Accepted && sessionEnded)
+            retireBinding()
         when (outcome) {
             is SharedControlOutcome.Accepted -> {
                 handoff = null

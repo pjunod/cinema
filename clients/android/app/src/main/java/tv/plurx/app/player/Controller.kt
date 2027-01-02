@@ -9550,7 +9550,7 @@ internal class SharedPlayerController(
                 if (!stopped && current()) {
                     if (sharedTitleEnded(activeIsVod, successorFilmPositionMs(activeOriginMs, active.currentPosition), activeTitleDurationMs)) {
                         stop(watched = true); ended.value = true
-                    } else owner.rangeEnded()
+                    } else owner.rangeEnded { current() }
                 }
             }
         }

@@ -54,7 +54,7 @@ internal class SharedDecisionClient private constructor(private val auth: Sessio
         require(path == "/api/v1/hls/${playback.sessionId}/control" && body.toByteArray().size <= 65_536)
         val request = Request.Builder().url(auth.origin + path).header("Authorization", "Bearer ${auth.token}")
             .post(body.toRequestBody("application/json".toMediaType())).build()
-        val reply = readResponse(request, auth, transport, statuses = setOf(200, 400, 401, 403, 404, 409, 410, 422, 425, 429, 503), maxBytes = 16_384) { playlistUrl(playback) }
+        val reply = readResponse(request, auth, transport, statuses = setOf(200, 400, 401, 403, 404, 409, 410, 422, 425, 429, 502, 503), maxBytes = 16_384) { playlistUrl(playback) }
         requireCurrent()
         return ControlReply(reply.status, strictUtf8(reply.bytes))
     }
