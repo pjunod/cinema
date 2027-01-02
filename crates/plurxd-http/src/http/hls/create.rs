@@ -9981,7 +9981,7 @@ impl PreparedSourcePlaybackResponse for PreparedSourcePlayback {
             encoder: info.encoder.to_owned(),
             vod: info.vod,
             startup_seek_ready_ms: None,
-            ladder: crate::transcode::advertised_ladder(self.file.height, ladder_ceiling),
+            ladder: self.start_ladder(ladder_ceiling),
             prior_kbps: None,
             delivered_dynamic_range: delivered_dynamic_range.map(str::to_owned),
             delivered_dolby_vision_profile,
@@ -10154,6 +10154,7 @@ pub(crate) async fn prepare_source_playback<
         processed_upgrade_offered,
         processed_upgrade_ask,
         decision,
+        limits.max_height.is_some() || limits.max_bitrate_kbps.is_some(),
     ))
 }
 
@@ -10212,6 +10213,8 @@ async fn plan_source_playback(
     body.shared_max_kbps = policy.block.effective.max_bitrate_kbps;
     let q = super::super::stream::Caps {
         shared_max_kbps: body.shared_max_kbps,
+        shared_max_height: policy.height_bound(body.height.filter(|_| policy.bounded_encode())),
+        shared_encode_only: policy.bounded_encode() && body.copy == Some(false),
         shared_no_dv_processing: policy.block.effective.allow_dv_processing == Some(false),
         caps_v2: Some(caps.clone()),
         audio: body.audio,
@@ -10227,8 +10230,15 @@ async fn plan_source_playback(
         q,
     ))
     .await?;
+    if let Some(rung) = decision.shared_rung {
+        body.copy = Some(false);
+        body.height = Some(rung.height);
+        body.hdr10 = Some(decision.decision.delivered_dynamic_range == "hdr10");
+        body.quality_auto = Some(true);
+        body.split_audio = Some(false);
+    }
     policy.decision(&mut decision)?;
-    policy.prepare(&file, &mut body, &mut decision)?;
+    policy.prepare(&file, &mut body, &decision)?;
     let node = super::super::stream::render_caps_from_snapshot(state, &snapshot);
     let review = review_client_plan(
         caps,
@@ -10327,6 +10337,7 @@ async fn plan_source_playback(
     if policy.block.effective.allow_dv_processing == Some(false) {
         resolved.request.accepted_processed_ask = None;
     }
+    policy.bind_encode(&mut resolved.request, &decision)?;
     policy.check_request(&file, &resolved.request, decision.shared_rung)?;
     // Source preparation must not run the local census, which starts
     // children outside any owner. The Source actor measures it under its own

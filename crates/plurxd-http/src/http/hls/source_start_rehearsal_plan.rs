@@ -74,6 +74,7 @@ pub(crate) async fn plan_source_start_rehearsal(
         processed_upgrade_offered,
         processed_upgrade_ask,
         decision,
+        false,
     ))
 }
 

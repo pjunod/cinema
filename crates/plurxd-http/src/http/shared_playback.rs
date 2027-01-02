@@ -244,6 +244,7 @@ pub(super) async fn source_decision(
     let q = stream::Caps {
         shared_no_dv_processing: policy.block.effective.allow_dv_processing == Some(false),
         shared_max_kbps: policy.block.effective.max_bitrate_kbps,
+        shared_max_height: policy.height_bound(None),
         caps_v2: Some(input.caps),
         audio: input.audio,
         subtitle: input.subtitle,

@@ -105,6 +105,7 @@ pub struct PreparedSourcePlayback {
     pub processed_upgrade_offered: bool,
     processed_upgrade_ask: crate::transcode::ProcessedUpgradeAsk,
     decision: DecisionResponse,
+    policy_ladder: bool,
     /// The receiver affirmed Dolby Vision relay, and with it that its Start
     /// decoder relays the enhancement rows.
     pub relays_enhancement: bool,
@@ -130,6 +131,7 @@ impl PreparedSourcePlayback {
         processed_upgrade_offered: bool,
         processed_upgrade_ask: crate::transcode::ProcessedUpgradeAsk,
         decision: DecisionResponse,
+        policy_ladder: bool,
     ) -> Self {
         Self {
             target,
@@ -144,6 +146,7 @@ impl PreparedSourcePlayback {
             processed_upgrade_offered,
             processed_upgrade_ask,
             decision,
+            policy_ladder,
             relays_enhancement: false,
             link_down_kbps: None,
         }
@@ -177,6 +180,20 @@ impl PreparedSourcePlayback {
     pub fn file(&self) -> &MediaFile {
         &self.file
     }
+    pub fn start_ladder(&self, ceiling: i64) -> Vec<super::Rung> {
+        if !self.policy_ladder {
+            return super::advertised_ladder(self.file.height, ceiling);
+        }
+        // A node ceiling can remove choices, but cannot restore a row
+        // rejected by the grant or rebuild its peak with default audio.
+        self.decision
+            .ladder
+            .iter()
+            .copied()
+            .filter(|row| row.height <= ceiling)
+            .collect()
+    }
+
     pub fn decision(&self) -> &DecisionResponse {
         &self.decision
     }

@@ -217,6 +217,7 @@ pub(super) async fn prepare_source_direct(
     let q = super::super::stream::Caps {
         shared_no_dv_processing: policy.block.effective.allow_dv_processing == Some(false),
         shared_max_kbps: policy.block.effective.max_bitrate_kbps,
+        shared_max_height: policy.height_bound(None),
         caps_v2: Some(caps),
         audio: session.audio,
         subtitle: session.subtitle,

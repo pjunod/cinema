@@ -204,25 +204,21 @@ impl SourcePolicy {
         }
     }
 
-    // The link planner budgets the negotiated audio layout. Preserve that
-    // allowance on a manual step down as well as on Auto.
-    fn capped_rung(
-        file: &MediaFile,
-        decision: &DecisionResponse,
-        height: i64,
-        max: u32,
-    ) -> Result<Rung, ApiError> {
-        let (budget, audio) = match decision.shared_rung {
-            Some(r) => (
-                r.peak_kbps.min(max),
-                r.total_kbps - (r.peak_kbps - r.total_kbps) * 2,
-            ),
-            None => (max, decision.decision.delivered_audio.budget_kbps()),
-        };
-        transcode::shared_encode_rung_with_width(height, budget, audio, |h| {
-            plurx_core::transcode::output_size(file, h).map(|(width, _)| width)
-        })
-        .ok_or_else(unsatisfiable)
+    pub fn bounded_encode(&self) -> bool {
+        let limits = self.block.effective;
+        limits.max_height.is_some() || limits.max_bitrate_kbps.is_some()
+    }
+
+    /// A requested successor can lower the ceiling. The Source limit also
+    /// applies when Auto has no link evidence and no explicit height.
+    pub fn height_bound(&self, requested: Option<i64>) -> Option<i64> {
+        self.block
+            .effective
+            .max_height
+            .map(i64::from)
+            .into_iter()
+            .chain(requested)
+            .min()
     }
 
     pub fn decision(&self, decision: &mut DecisionResponse) -> Result<(), ApiError> {
@@ -231,7 +227,7 @@ impl SourcePolicy {
             let height = self.ceiling(decision.shared_rung.map(|r| r.height));
             // Auto has already considered the actual output width, selected
             // audio and decoder. A capped encode must carry that exact proof.
-            if limits.max_bitrate_kbps.is_some() && decision.shared_rung.is_none() {
+            if self.bounded_encode() && decision.shared_rung.is_none() {
                 return Err(unsatisfiable());
             }
             Some(
@@ -254,18 +250,24 @@ impl SourcePolicy {
                 .quality_candidate_id
                 .filter(|id| rows.iter().any(|row| row.id == *id));
         }
+        if let Some(rung) = decision.shared_rung.filter(|_| self.bounded_encode()) {
+            decision.ladder = transcode::advertised_ladder_with_audio(
+                self.height,
+                rung.height,
+                Some(&decision.decision.delivered_audio),
+            );
+        }
         decision.ladder.retain(|r| {
             limits.max_height.is_none_or(|h| r.height <= i64::from(h))
                 && limits.max_bitrate_kbps.is_none_or(|k| r.peak_kbps <= k)
         });
-        if let Some(rung) = decision
-            .shared_rung
-            .filter(|_| limits.max_bitrate_kbps.is_some())
-        {
+        if let Some(rung) = decision.shared_rung.filter(|_| self.bounded_encode()) {
+            // The raw file ladder knows neither the decoder nor the selected
+            // soundtrack. Advertise the admitted step first and only offer
+            // lower steps for a subsequent decision.
             decision.quality_candidate_id = None;
-            decision.ladder.retain(|row| row.height != rung.height);
-            let index = decision.ladder.partition_point(|r| r.height > rung.height);
-            decision.ladder.insert(index, rung);
+            decision.ladder.retain(|row| row.height < rung.height);
+            decision.ladder.insert(0, rung);
         }
         Ok(())
     }
@@ -274,7 +276,7 @@ impl SourcePolicy {
         &self,
         file: &MediaFile,
         body: &mut CreateSession,
-        decision: &mut DecisionResponse,
+        decision: &DecisionResponse,
     ) -> Result<(), ApiError> {
         let limits = self.block.effective;
         if limits.allow_dv_processing == Some(false) {
@@ -295,24 +297,48 @@ impl SourcePolicy {
         {
             body.copy = Some(false);
         }
-        if body.copy != Some(true)
-            && (limits.max_height.is_some() || limits.max_bitrate_kbps.is_some())
-        {
-            let mut height = self.ceiling(body.height);
-            if let Some(rung) = decision.shared_rung {
-                height = height.min(rung.height);
+        if let Some(rung) = decision.shared_rung {
+            // The selected default is the policy choice, even if the caller
+            // omitted audio. Track DTOs follow the probed stream order.
+            body.audio = decision
+                .audio
+                .iter()
+                .zip(&file.audio_streams)
+                .find(|(track, _)| track.default)
+                .map(|(_, stream)| stream.index)
+                .or_else(|| file.audio_streams.first().map(|stream| stream.index));
+            // Preserve the planned encode through local candidate selection,
+            // even for a height-only limit without a measured link.
+            body.shared_max_kbps = Some(rung.peak_kbps);
+        }
+        Ok(())
+    }
+
+    pub fn bind_encode(
+        &self,
+        request: &mut SessionRequest,
+        decision: &DecisionResponse,
+    ) -> Result<(), ApiError> {
+        let SessionKind::Transcode { height } = request.kind else {
+            return Ok(());
+        };
+        if let Some(rung) = decision.shared_rung {
+            let delivery = &decision.decision.delivered_audio;
+            if height != rung.height
+                || !delivery.is_encoded_vod_compatible()
+                || request
+                    .audio_delivery
+                    .as_ref()
+                    .is_some_and(|selected| selected != delivery)
+            {
+                return Err(unsatisfiable());
             }
-            if let Some(max) = limits.max_bitrate_kbps {
-                let rung = match decision.shared_rung {
-                    Some(r) if r.height == height && r.peak_kbps <= max => r,
-                    _ => Self::capped_rung(file, decision, height, max)?,
-                };
-                body.split_audio = Some(false);
-                height = rung.height;
-                decision.shared_rung = Some(rung);
-            }
-            body.height = Some(height);
-            body.quality_auto = Some(false);
+            // Retain exactly what the planner charged. The producer's
+            // fallback would otherwise pick the first track, or charge a
+            // default stereo allowance for a silent title.
+            request.audio_delivery = Some(delivery.clone());
+        } else if self.bounded_encode() {
+            return Err(unsatisfiable());
         }
         Ok(())
     }
@@ -359,9 +385,8 @@ impl SourcePolicy {
                     let audio = request
                         .audio_delivery
                         .as_ref()
-                        .map_or(plurx_core::transcode::AUDIO_BITRATE_KBPS_DEFAULT, |a| {
-                            a.budget_kbps()
-                        });
+                        .ok_or_else(unsatisfiable)?
+                        .budget_kbps();
                     // The encoder sets video target to twice the peak delta
                     // and VBV maximum to 1.5 times that target.
                     ((r.peak_kbps - r.total_kbps) * 3).saturating_add(audio)

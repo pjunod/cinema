@@ -641,6 +641,27 @@ impl TranscodeManager {
         session.after_first_publication(Box::pin(work)).await;
     }
 
+    /// Run the Source producer's audio and video option setters without starting FFmpeg.
+    #[cfg(feature = "test-support")]
+    pub fn source_encode_options_for_test(
+        &self,
+        req: &SessionRequest,
+        file: &plurx_core::domain::MediaFile,
+        rung: crate::transcode::Rung,
+    ) -> Result<TranscodeOptions, String> {
+        let mut options = self.encoded_start_audio_options(
+            req,
+            file,
+            TranscodeOptions {
+                target_height: rung.height,
+                audio_index: req.audio_index,
+                ..Default::default()
+            },
+        )?;
+        super::apply_shared_rung(&mut options, rung)?;
+        Ok(options)
+    }
+
     /// Retained output is authoritative; an initial claim is negotiated only
     /// after this producer has selected the encoded route and its AAC lattice.
     pub(super) fn encoded_start_audio_options(

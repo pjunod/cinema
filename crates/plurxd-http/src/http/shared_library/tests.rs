@@ -3934,17 +3934,19 @@ async fn sharing_catalogue_detail_presentation_is_opt_in_and_uses_cached_public_
     }
 }
 
-#[tokio::test]
-async fn sharing_source_preparation_uses_complete_live_file_and_real_principal_engine() {
-    use super::super::{
-        hls::{prepare_source_playback, CreateSession, SourcePlaybackTarget},
-        stream,
-    };
+async fn source_policy_fixture(
+    height: i64,
+    tracks: Value,
+) -> (
+    BodyFixture,
+    super::super::hls::SourcePlaybackTarget,
+    HeaderMap,
+) {
+    use super::super::hls::SourcePlaybackTarget;
     use plurx_core::{
         sharing_catalogue_details::CatalogueRevisionKey,
         store::sharing_catalogue_details::SourceDetailsRead,
     };
-    let _serial = BODY_FIXTURES.lock().await;
     let fixture = body_fixture().await;
     let identity = fixture
         .state
@@ -3974,6 +3976,12 @@ async fn sharing_source_preparation_uses_complete_live_file_and_real_principal_e
         )
         .expect("fixture purpose key");
     writer.execute("INSERT INTO files(id,item_id,path,size,mtime,duration_ms,container,video_codec,width,height,bit_depth,bitrate) VALUES(0,?1,?2,20,1000,60000,'mp4','h264',1920,1080,8,1000000)",rusqlite::params![fixture.item,source.to_str().expect("path")]).expect("actual Source file");
+    writer
+        .execute(
+            "UPDATE files SET width=?1,height=?2,audio_streams=?3 WHERE id=0",
+            rusqlite::params![height * 16 / 9, height, tracks.to_string()],
+        )
+        .expect("Source tracks");
     let hash = secret_hash(SecretDomain::Grant, &fixture.secret);
     let SourceDetailsRead::Authorized(witness) = fixture
         .state
@@ -3998,10 +4006,6 @@ async fn sharing_source_preparation_uses_complete_live_file_and_real_principal_e
         file_id: SourceId::parse("0").expect("valid Source fixture value"),
         revision: key.file_revision(&witness).expect("revision"),
     };
-    let caps:plurx_core::playback::DeviceCaps=serde_json::from_value(json!({"v":2,"video":[{"codec":"h264","max_height":2160,"present":["sdr"]}],"audio":["aac"],"containers":["mp4"],"transports":["hls","progressive"]})).expect("caps");
-    let body = || {
-        serde_json::from_value::<CreateSession>(json!({"playback_id":"shared-player","request_id":"shared-request","copy":true,"height":1080,"quality_auto":false,"presentation":"vod","caps":caps})).expect("body")
-    };
     let mut headers = HeaderMap::new();
     headers.insert(
         "authorization",
@@ -4013,6 +4017,135 @@ async fn sharing_source_preparation_uses_complete_live_file_and_real_principal_e
         "cinemashare-viewer",
         "a".repeat(64).parse().expect("valid Source fixture value"),
     );
+    (fixture, target, headers)
+}
+
+async fn check_source_auto(
+    limits: Value,
+    tracks: Value,
+    expected_audio: Option<(Option<i64>, u32)>,
+) {
+    use super::super::{
+        hls::prepare_source_playback,
+        shared_playback::{source_decision, SourceDecisionRequest},
+    };
+    let _serial = BODY_FIXTURES.lock().await;
+    let (fixture, target, headers) = source_policy_fixture(2160, tracks).await;
+    let writer = rusqlite::Connection::open(&fixture.path).expect("writer");
+    writer
+        .execute(
+            "INSERT OR REPLACE INTO settings(key,value) VALUES('sharing.limits.source_default',?1)",
+            [limits.to_string()],
+        )
+        .expect("policy");
+    let caps:plurx_core::playback::DeviceCaps=serde_json::from_value(json!({
+        "v":2, "video":[{"codec":"h264","max_height":720,"present":["sdr"]}],
+        "audio":["aac"],"audio_sinks":[{"codec":"aac","max_channels":6,"passthrough":false,"sample_rates_hz":[48000]}],
+        "containers":["mp4"],"transports":["hls","progressive"]
+    })).expect("caps");
+    let input = SourceDecisionRequest {
+        reference: target.clone(),
+        caps: caps.clone(),
+        audio: None,
+        subtitle: None,
+        audio_offset_ms: None,
+        force: None,
+    };
+    let response = source_decision(&fixture.state, &headers, input)
+        .await
+        .expect("preview");
+    let preview: Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 4 * 1024 * 1024)
+            .await
+            .expect("body"),
+    )
+    .expect("decision");
+    let body=serde_json::from_value(json!({"playback_id":"auto","request_id":"auto-1","presentation":"vod","quality_auto":true,"caps":caps})).expect("auto body");
+    let start = prepare_source_playback(&fixture.state, &headers, target, body)
+        .await
+        .expect("Auto Start");
+    let request = start.request();
+    assert!(
+        matches!(
+            request.kind,
+            crate::transcode::SessionKind::Transcode { height: 720 }
+        ),
+        "request {:?}",
+        request.kind
+    );
+    assert_eq!(start.resolved_height(), 720);
+    let ladder = preview["decision"]["ladder"].as_array().expect("ladder");
+    assert_eq!(ladder[0]["height"], 720);
+    assert!(ladder
+        .iter()
+        .all(|row| row["height"].as_i64().unwrap() <= 720));
+    let rung = start.decision().shared_rung.expect("planned rung");
+    assert_eq!(rung.height, 720);
+    assert_eq!(ladder[0]["peak_kbps"], rung.peak_kbps);
+    let emitted = start.start_ladder(2160);
+    assert_eq!(emitted.first(), Some(&rung));
+    assert_eq!(json!(emitted), preview["decision"]["ladder"]);
+    assert!(start.start_ladder(480).iter().all(|row| row.height <= 480));
+    assert!(crate::media_sessions::source_session_request_is_valid(
+        request,
+        start.principal()
+    ));
+    if let Some((index, audio)) = expected_audio {
+        let options = fixture
+            .state
+            .transcode
+            .source_encode_options_for_test(request, start.file(), rung)
+            .expect("producer recipe");
+        assert_eq!(options.audio_index, index);
+        let delivery = options
+            .audio
+            .as_ref()
+            .expect("frozen audio choice including silence");
+        assert_eq!(delivery.budget_kbps(), audio);
+        assert_eq!(request.audio_delivery.as_ref(), Some(delivery));
+        assert_eq!(options.video_bitrate_kbps * 3 / 2 + audio, rung.peak_kbps);
+        assert_eq!(rung.peak_kbps, limits["max_bitrate_kbps"]);
+    }
+}
+
+#[tokio::test]
+async fn sharing_limits_auto_height_respects_the_decoder_without_link_or_peak() {
+    check_source_auto(json!({"max_height":1080}), json!([]), None).await;
+}
+
+#[tokio::test]
+async fn sharing_limits_auto_silent_encode_fits_at_the_video_peak() {
+    check_source_auto(json!({"max_bitrate_kbps":6000}), json!([]), Some((None, 0))).await;
+}
+
+#[tokio::test]
+async fn sharing_limits_auto_uses_policy_audio_for_preview_and_encoder() {
+    let tracks = json!([
+        {"index":0,"codec":"aac","channels":6,"default":false,"channel_layout":"5.1"},
+        {"index":1,"codec":"aac","channels":2,"default":true,"channel_layout":"stereo"}
+    ]);
+    check_source_auto(
+        json!({"max_bitrate_kbps":6160}),
+        tracks,
+        Some((Some(1), 160)),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn sharing_source_preparation_uses_complete_live_file_and_real_principal_engine() {
+    use super::super::{
+        hls::{prepare_source_playback, CreateSession, SourcePlaybackTarget},
+        stream,
+    };
+    let _serial = BODY_FIXTURES.lock().await;
+    let (fixture, target, headers) = source_policy_fixture(1080, json!([])).await;
+    let source = fixture._directory.path().join("prepared.mp4");
+    let writer = rusqlite::Connection::open(&fixture.path).expect("writer");
+    let caps:plurx_core::playback::DeviceCaps=serde_json::from_value(json!({"v":2,"video":[{"codec":"h264","max_height":2160,"present":["sdr"]}],"audio":["aac"],"containers":["mp4"],"transports":["hls","progressive"]})).expect("caps");
+    let body = || {
+        serde_json::from_value::<CreateSession>(json!({"playback_id":"shared-player","request_id":"shared-request","copy":true,"height":1080,"quality_auto":false,"presentation":"vod","caps":caps})).expect("body")
+    };
     let prepared = prepare_source_playback(&fixture.state, &headers, target.clone(), body())
         .await
         .expect("actual Source preparation");
