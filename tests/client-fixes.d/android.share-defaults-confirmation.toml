@@ -3,6 +3,6 @@
 id = "android.share-defaults-confirmation"
 commits = ["986d024c191138e9fb232984b1d03436370ec41e"]
 source = "clients/android/app/src/main/java/tv/plurx/app/ui/SharedLimitsEditor.kt"
-source_anchor = "if (confirmInitial && revision == request) revision++"
+source_anchor = "if (confirmMismatch && revision == expectedRevision) revision++"
 test = "clients/android/app/src/test/java/tv/plurx/app/ui/SharedLimitsScreenshotTest.kt"
 test_anchor = "fun openEditorSeesNewerShareWhenOldDefaultsArriveLast()"

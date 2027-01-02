@@ -1,0 +1,8 @@
+# A later page or retried first read could inherit an earlier administrator policy.
+[[fixes]]
+id = "android.share-page-defaults"
+commits = ["9195e037b1ef688dd64d87c42165f8235ea8ec94"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/SharedLimitsEditor.kt"
+source_anchor = "policies.reconcile(client, dispatchedAt, confirmMismatch = true)"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/SharedLimitsScreenshotTest.kt"
+test_anchor = "fun newPageConfirmsInheritedLimitsAfterSavingDefaults()"
