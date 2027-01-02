@@ -766,9 +766,9 @@ struct SwiftUIViewerDestinationHost: View {
     }
 
     /// The tab on screen. A selected tab whose feature goes away leaves the tab
-    /// view one update before the selection moves on. Where only the selected
-    /// tab has an entry, that update had none, and UIKit throws when the next
-    /// selection is not among its tabs.
+    /// view one update before the selection moves on. Encore and Meridian give
+    /// no other tab an entry, and UIKit threw there, with no tabs left, that the
+    /// next selection was not among them. Home stands in for that update.
     private var shown: HomeTab {
         #if os(iOS)
         visibleTabs.contains(selection) ? selection : .home

@@ -295,14 +295,14 @@ final class EncoreTouchScreensTests: XCTestCase {
     /// Asked for from anywhere, Channels opens inside Live TV, in the
     /// container iOS 17 uses as well.
     func testChannelsAskedForAsATabOpensInsideLiveTV() throws {
-        for older in [false, true] {
+        for (older, start) in [(false, HomeTab.home), (false, .libraries), (true, .home), (true, .libraries)] {
             UserDefaults.standard.set(older, forKey: ViewerDestinationHost.olderContainerKey)
             stopChannel()
             _ = serveChannels()
             usedChannels = true
-            let screen = try show(model: fixtureModel(), size: channelsSize)
+            let screen = try show(start, model: fixtureModel(), size: channelsSize)
             screen.navigation.selectedTab = .libraryChannels
-            wait("Live TV opens") { screen.navigation.selectedTab == .liveTv }
+            wait("Live TV opens from \(start)") { screen.navigation.selectedTab == .liveTv }
             wait("It shows Channels") { self.controls(screen)["channels:row:harbor"] != nil }
             XCTAssertNil(screen.navigation.requestedLiveView)
             // Switched off on the server, the page goes and its channel with it.

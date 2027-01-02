@@ -4699,7 +4699,7 @@ test_anchor = "testStandardTVNativeTabsDisappearForPushedRoutes"
 id = "apple.standard-meridian-framework-owned-tabview"
 commits = ["5e6bb62a58cd7026bb199fd58739cf637c4eff2b"]
 source = "clients/apple/Sources/ViewerDestinationHost.swift"
-source_anchor = "TabView(selection: Binding(get: { selection }, set: selectionChanged)) {"
+source_anchor = "TabView(selection: Binding(get: { shown }, set: selectionChanged)) {"
 test = "clients/apple/Tests/MeridianTests.swift"
 test_anchor = "testStandardNativeTabFullscreenRetainsContentAfterAnotherTabsPushedChoice"
 
