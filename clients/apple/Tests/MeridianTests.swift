@@ -376,26 +376,26 @@ final class MeridianTests: XCTestCase {
         let libraryRoot = try XCTUnwrap(nativeTabs.selectedViewController)
 
         navigation.paths[.libraries] = [.sharedLibraries]
-        settle(0.6)
+        settle(until: { findNavigation(libraryRoot)?.viewControllers.count == 2 })
         XCTAssertEqual(findNavigation(libraryRoot)?.viewControllers.count, 2)
         navigation.openModal(scope: "fixture-choice", opener: "fixture-open") { library.presented = false }
         library.presented = true
-        settle(1)
+        settle(until: { library.appearances == 1 })
         XCTAssertEqual(library.appearances, 1)
         XCTAssertTrue(navigation.focusControl(scope: "fixture-choice", key: "choice:second"))
         settle(0.2)
         navigation.closeModal()
-        settle(0.6)
+        settle(until: { library.disappearances == 1 && findPresentation(hosting) == nil })
         XCTAssertEqual(library.disappearances, 1)
         navigation.paths[.libraries] = []
-        settle(0.6)
+        settle(until: { findNavigation(libraryRoot)?.viewControllers.count == 1 })
         XCTAssertEqual(findNavigation(libraryRoot)?.viewControllers.count, 1)
 
         navigation.selectedTab = .liveTv
-        settle(0.6)
+        settle(until: { nativeTabs.selectedViewController?.tabBarItem.title == HomeTab.liveTv.title })
         XCTAssertEqual(nativeTabs.selectedViewController?.tabBarItem.title, HomeTab.liveTv.title)
         live.presented = true
-        settle(1)
+        settle(until: { findPresentation(hosting) != nil && live.appearances == 1 })
         XCTAssertNotNil(findPresentation(hosting))
         let focusRevision = navigation.focusRevision
         for _ in 0..<12 { navigation.physicalInput(); settle(0.2) }
@@ -405,7 +405,7 @@ final class MeridianTests: XCTestCase {
         XCTAssertFalse(library.presented, "The hidden tab must not present concurrently")
         XCTAssertEqual(library.appearances, 1)
         live.presented = false
-        settle(0.6)
+        settle(until: { live.disappearances == 1 })
         XCTAssertEqual(live.disappearances, 1)
     }
 
