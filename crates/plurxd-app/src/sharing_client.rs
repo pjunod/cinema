@@ -956,7 +956,7 @@ impl PeerConnection {
             .await?;
         if reply.protocol != 1
             || reply.reference != input.reference
-            || (reply.limits.is_some() && !self.playback_limits)
+            || reply.limits.is_some() != self.playback_limits
         {
             return Err(PeerError::InvalidResponse);
         }
@@ -1187,7 +1187,7 @@ mod tests {
             assert!(dial_delay(count - 1, count) < Duration::from_millis(600));
         }
     }
-    type Requests = Arc<Mutex<Vec<(String, bool, usize)>>>;
+    type Requests = Arc<Mutex<Vec<(String, bool, usize, bool)>>>;
     async fn fixture(
         status: StatusCode,
         payload: serde_json::Value,
@@ -1203,6 +1203,10 @@ mod tests {
                     async move {
                         let path = request.uri().to_string();
                         let auth = request.headers().contains_key(header::AUTHORIZATION);
+                        let affirmed = request
+                            .headers()
+                            .get(PLAYBACK_LIMITS_HEADER)
+                            .is_some_and(|v| v == "v1");
                         let body = request
                             .into_body()
                             .collect()
@@ -1211,7 +1215,7 @@ mod tests {
                             .to_bytes();
                         log.lock()
                             .expect("fixture log")
-                            .push((path, auth, body.len()));
+                            .push((path, auth, body.len(), affirmed));
                         Ok::<_, std::convert::Infallible>(
                             Response::builder()
                                 .status(status)
@@ -1257,9 +1261,15 @@ mod tests {
             audio: Some(2), subtitle: Some(3), audio_offset_ms: Some(-100), force: None,
         };
         let credential = plurx_core::sharing::new_secret().expect("credential");
-        for case in 0..14 {
+        for case in 0..15 {
             let mut payload =
                 serde_json::json!({"protocol":1,"reference":input.reference,"decision":{}});
+            // 11 is an unadvertised legacy peer. 14 advertised v1 but
+            // omitted the required block despite the affirmation.
+            if !matches!(case, 11 | 14) {
+                payload["limits"] =
+                    serde_json::json!(plurx_core::sharing_limits::LimitsBlock::default());
+            }
             match case {
                 1 => payload["protocol"] = serde_json::json!(2),
                 2 => payload["reference"]["server_id"] = serde_json::json!(Uuid::new_v4()),
@@ -1272,14 +1282,12 @@ mod tests {
                 9 => {
                     payload["decision"] = serde_json::json!(["x".repeat(CATALOGUE_RESPONSE_BYTES)])
                 }
-                10..=13 => {
+                12 | 13 => {
                     let mut limits = plurx_core::sharing_limits::LimitsBlock::default();
-                    if case >= 12 {
-                        limits.reduced = vec![
-                            plurx_core::sharing_limits::Reduction::Resolution;
-                            if case == 12 { 6 } else { 2 }
-                        ];
-                    }
+                    limits.reduced = vec![
+                        plurx_core::sharing_limits::Reduction::Resolution;
+                        if case == 12 { 6 } else { 2 }
+                    ];
                     payload["limits"] = serde_json::json!(limits);
                 }
                 _ => (),
@@ -1290,7 +1298,7 @@ mod tests {
                 StatusCode::OK
             };
             let (mut peer, requests, server) = fixture(status, payload).await;
-            peer.playback_limits = case >= 11;
+            peer.playback_limits = !matches!(case, 10 | 11);
             let reply = peer.file_decision(&credential, &input).await;
             assert_eq!(
                 reply.is_ok(),
@@ -1312,6 +1320,7 @@ mod tests {
                     "/sharing/v1/items/9223372036854775807/files/0/decision"
                 );
                 assert!(requests[0].1);
+                assert_eq!(requests[0].3, peer.playback_limits, "affirmation {case}");
                 assert_eq!(
                     requests[0].2,
                     serde_json::to_vec(&input).expect("body").len()
@@ -1700,7 +1709,7 @@ mod tests {
             ));
             assert_eq!(
                 *requests.lock().expect("requests"),
-                vec![("/sharing/v1/identity".into(), false, 0)]
+                vec![("/sharing/v1/identity".into(), false, 0, false)]
             );
             drop(peer);
             server.abort();
@@ -1717,7 +1726,7 @@ mod tests {
         ));
         assert_eq!(
             *requests.lock().expect("requests"),
-            vec![("/sharing/v1/identity".into(), false, 0)]
+            vec![("/sharing/v1/identity".into(), false, 0, false)]
         );
         drop(peer);
         server.abort();
@@ -1742,7 +1751,7 @@ mod tests {
         {
             let requests = requests.lock().expect("requests");
             assert_eq!(requests.len(), 2);
-            assert!(requests.iter().all(|(path, auth, body)| path
+            assert!(requests.iter().all(|(path, auth, body, _)| path
                 == &format!("/sharing/v1/grant/rotation/{request}?grant_id={grant}")
                 && *auth
                 && *body == 0));
