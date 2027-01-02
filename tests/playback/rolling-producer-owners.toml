@@ -2477,8 +2477,8 @@ pattern = "(?:MAX_ADMITTED_MEDIA_BODY_LIFETIME|MEDIA_BODY_NO_PROGRESS_TIMEOUT)"
 "crates/plurxd-http/src/http/hls/response.rs" = 7
 "crates/plurxd-http/src/http/hls/segment.rs" = 2
 "crates/plurxd-http/src/http/hls/tests/chunk_01.rs" = 1
-"crates/plurxd-http/src/http/shared_receiver_forwarding.rs" = 2
-"crates/plurxd-http/src/http/shared_source_forwarding.rs" = 2
+"crates/plurxd-http/src/http/shared_receiver_forwarding.rs" = 1
+"crates/plurxd-http/src/http/shared_source_forwarding.rs" = 1
 "crates/plurxd-media-core/src/media_sessions.rs" = 7
 
 [[module_symbols]]
@@ -3305,7 +3305,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-app/src/maintenance_runs.rs" = 3
 "crates/plurxd-app/src/sharing_asset_client.rs" = 1
 "crates/plurxd-app/src/sharing_client.rs" = 4
-"crates/plurxd-app/src/sharing_playback_client.rs" = 3
+"crates/plurxd-app/src/sharing_playback_client.rs" = 4
 # Stranded films, test-only: the joined runs of a publication stopped at each step.
 "crates/plurxd-app/src/state/dv_lost_tests.rs" = 1
 "crates/plurxd-app/src/state/output_preparation_drain_tests.rs" = 2
@@ -5474,9 +5474,10 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-app/src/library_work.rs" = 14
 "crates/plurxd-app/src/library_work/env.rs" = 1
 "crates/plurxd-app/src/sharing_asset_client.rs" = 1
+"crates/plurxd-app/src/sharing_body.rs" = 2
 "crates/plurxd-app/src/sharing_client.rs" = 10
-"crates/plurxd-app/src/sharing_direct_client.rs" = 5
-"crates/plurxd-app/src/sharing_playback_client.rs" = 11
+"crates/plurxd-app/src/sharing_direct_client.rs" = 3
+"crates/plurxd-app/src/sharing_playback_client.rs" = 12
 # Stranded films, test-only: 50 ms so that a file time moves on before a rename.
 "crates/plurxd-app/src/state/dv_lost_tests.rs" = 1
 "crates/plurxd-app/src/state/fragment_index_validation_tests.rs" = 1
@@ -7687,6 +7688,7 @@ pattern = "use\\s+tokio::time"
 "crates/plurxd-admission/src/request_helpers.rs" = 1
 # Binge: the poller paces polls by tokio::time::Instant. No process.
 "crates/plurxd-app/src/binge.rs" = 1
+"crates/plurxd-app/src/sharing_body.rs" = 1
 "crates/plurxd-base/src/progress.rs" = 1
 "crates/plurxd-http/src/http/hls/tests/authority_recovery.rs" = 1
 "crates/plurxd-http/src/http/shared_receiver_playback.rs" = 1
@@ -8523,7 +8525,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-app/src/sharing_asset_client.rs" = 3
 "crates/plurxd-app/src/sharing_client.rs" = 5
 "crates/plurxd-app/src/sharing_direct_client.rs" = 1
-"crates/plurxd-app/src/sharing_playback_client.rs" = 7
+"crates/plurxd-app/src/sharing_playback_client.rs" = 10
 "crates/plurxd-app/src/watched.rs" = 1
 "crates/plurxd-base/src/mkv_sparse.rs" = 2
 "crates/plurxd-base/src/online_subtitles.rs" = 2
@@ -8631,7 +8633,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-http/src/http/shared_receiver_ingress.rs" = 4
 "crates/plurxd-http/src/http/shared_receiver_ingress_custody.rs" = 1
 "crates/plurxd-http/src/http/shared_receiver_orphans.rs" = 6
-"crates/plurxd-http/src/http/shared_receiver_playback.rs" = 2
+"crates/plurxd-http/src/http/shared_receiver_playback.rs" = 3
 # Includes the fixture-only split HTTP client.
 "crates/plurxd-http/src/http/shared_source_activity_tests.rs" = 1
 "crates/plurxd-http/src/http/shared_source_assets.rs" = 29
@@ -8641,10 +8643,10 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-http/src/http/shared_source_forwarding.rs" = 16
 "crates/plurxd-http/src/http/shared_source_forwarding_tests.rs" = 14
 "crates/plurxd-http/src/http/shared_source_ingress.rs" = 1
-"crates/plurxd-http/src/http/shared_source_playback.rs" = 9
+"crates/plurxd-http/src/http/shared_source_playback.rs" = 10
 # The held-Body Start test reads its HTTP response status once; it launches no process (+1).
 # Unadmitted End tests read HTTP response statuses; they launch no process (+5).
-"crates/plurxd-http/src/http/shared_source_playback/tests.rs" = 103
+"crates/plurxd-http/src/http/shared_source_playback/tests.rs" = 104
 "crates/plurxd-http/src/http/shared_source_playback/tests/captions.rs" = 2
 "crates/plurxd-http/src/http/shared_source_playback/tests/census_order.rs" = 1
 "crates/plurxd-http/src/http/shared_source_playback/tests/resume.rs" = 1
