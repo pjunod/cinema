@@ -220,6 +220,24 @@ impl ReceiverStartActor {
                 &forwarded,
             ))
             .await;
+        // A validated HTTP 200 control receipt can itself end this exact
+        // session. Seal it before a lease wait or a viewer timeout can
+        // discard that evidence. Only the closed refusal is returned here.
+        let receipt = match receipt.map(|receipt| receipt.into_outcome()) {
+            Ok(Err(refusal))
+                if matches!(
+                    refusal.code,
+                    SharedControlRefusalCode::SessionEnded | SharedControlRefusalCode::OwnerLost
+                ) =>
+            {
+                self.begin_retirement(
+                    Arc::new(state.clone()),
+                    plurx_core::sharing_receiver_retirement::ReceiverRetirementReason::Revoked,
+                );
+                return Ok(SharedControlAnswer::Refused(refusal));
+            }
+            other => other,
+        };
         if let Err(error) = &receipt {
             self.observe_terminal(state, error)?;
         }
@@ -254,7 +272,7 @@ impl ReceiverStartActor {
                 }));
             }
         };
-        Ok(match receipt.into_outcome() {
+        Ok(match receipt {
             Ok(response) => {
                 let rebound = rebind_to_receiver(response, tuple, request)
                     .ok_or(ReceiverStartError::Unresolved)?;
@@ -844,20 +862,7 @@ pub(super) async fn receiver_control(
                 )
             }
         }
-        SharedControlAnswer::Refused(refusal) => {
-            if matches!(
-                refusal.code,
-                SharedControlRefusalCode::SessionEnded | SharedControlRefusalCode::OwnerLost
-            ) {
-                // The Source session is gone; B's relay retires through its
-                // one owner and confirmed End.
-                actor.begin_retirement(
-                    state,
-                    plurx_core::sharing_receiver_retirement::ReceiverRetirementReason::Revoked,
-                );
-            }
-            refusal_response(&refusal, &tuple)
-        }
+        SharedControlAnswer::Refused(refusal) => refusal_response(&refusal, &tuple),
         SharedControlAnswer::Unsupported => control_error(
             StatusCode::UNPROCESSABLE_ENTITY,
             "shared_control_unsupported",
@@ -885,7 +890,7 @@ pub(super) async fn receiver_control(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::playback_control::{ControlBootstrap, PROTOCOL_V1};
 
@@ -899,7 +904,7 @@ mod tests {
         }
     }
 
-    fn request(tuple: &ReceiverTuple) -> ControlRequestV1 {
+    pub(in super::super) fn request(tuple: &ReceiverTuple) -> ControlRequestV1 {
         use crate::playback_control as pc;
         ControlRequestV1 {
             intent: None,

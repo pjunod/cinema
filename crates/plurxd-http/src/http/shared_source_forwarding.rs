@@ -2123,6 +2123,10 @@ fn encode_control(parts: axum::http::response::Parts, bytes: Bytes) -> Result<Ve
         .extensions
         .get::<crate::sharing_client::persistence::Terminal>()
     {
+        // Older ingress decoders relay every header except hop-by-hop
+        // fields. Nominate the marker inside the signed envelope so their
+        // existing end_to_end filter also removes it.
+        headers.push(("connection".to_owned(), OWNER_TERMINAL.to_owned()));
         headers.push((OWNER_TERMINAL.to_owned(), code.code().to_owned()));
     }
     if headers.len() > 64 {
@@ -3100,6 +3104,38 @@ mod tests {
         assert!(remote_operation_allowed(&pending, Operation::Status));
         assert!(!remote_operation_allowed(&pending, Operation::Resources));
     }
+    #[test]
+    fn shared_review_old_ingress_keeps_signed_status_marker_private() {
+        use crate::sharing_client::persistence::Terminal;
+        for terminal in [Terminal::Ended, Terminal::Superseded] {
+            let (mut parts, _) = Response::new(Body::empty()).into_parts();
+            parts.extensions.insert(terminal);
+            parts.headers.insert("x-ordinary", "kept".parse().unwrap());
+            let wire = encode_control(
+                parts,
+                Bytes::from_static(br#"{"state":"unresolved","incarnation_id":"fixture"}"#),
+            )
+            .unwrap();
+            // The base decoder appends every signed header, then only
+            // applies the ordinary hop-by-hop filter.
+            let reply: ControlReply = serde_json::from_slice(&wire).unwrap();
+            let mut headers = HeaderMap::new();
+            for (key, value) in reply.headers {
+                headers.append(
+                    axum::http::HeaderName::try_from(key).unwrap(),
+                    value.parse().unwrap(),
+                );
+            }
+            let legacy = end_to_end(&headers);
+            assert_eq!(legacy["x-ordinary"], "kept");
+            assert!(!legacy.contains_key(OWNER_TERMINAL));
+            assert!(!legacy.contains_key("connection"));
+            let current = decode_control(&wire).unwrap();
+            assert_eq!(current.extensions().get::<Terminal>(), Some(&terminal));
+            assert_eq!(current.headers(), &legacy);
+        }
+    }
+
     #[tokio::test]
     async fn signed_control_projection_preserves_complete_body_and_headers() {
         let original = Response::builder()

@@ -1,6 +1,7 @@
 //! A local stand-in for the own-node control socket only. The two real
 //! HTTP servers, pin verification, peer identity, stores and owners stay in path.
 use super::*;
+use crate::http::sharing_playback_wire::SharedControlRefusalCode as Code;
 use crate::http::{
     shared_receiver_fixture::{b_request, real_receiver_fixture},
     shared_source_playback::SourceFixtureMode,
@@ -48,6 +49,7 @@ async fn local_carrier(mut stream: UnixStream, target: SocketAddr) -> std::io::R
 
 #[derive(Default)]
 struct Outage {
+    control: Option<Code>,
     offline: AtomicBool,
     media_calls: AtomicUsize,
     stall_status: AtomicBool,
@@ -69,6 +71,24 @@ impl Outage {
             self.probe.cancel();
             self.shutdown.cancelled().await;
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        if let ("control", Some(terminal)) = (operation, self.control) {
+            let bytes = axum::body::to_bytes(request.into_body(), 128 * 1024)
+                .await
+                .unwrap();
+            let input: Value = serde_json::from_slice(&bytes).unwrap();
+            let code = if self.revoke.load(Ordering::Acquire) {
+                self.entered.cancel();
+                self.release.cancelled().await;
+                terminal
+            } else {
+                Code::StaleControl
+            };
+            return axum::Json(serde_json::json!({
+                "reference":input["reference"], "request_id":input["session"]["request_id"],
+                "incarnation_id":input["incarnation_id"], "session_id":input["session_id"],
+                "control_epoch":input["control_epoch"], "refusal":{"code":code,"retry_after_ms":null}
+            })).into_response();
         }
         if matches!(operation, "resources" | "direct") {
             self.media_calls.fetch_add(1, Ordering::Relaxed);
@@ -94,15 +114,22 @@ impl Outage {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shared_review_owner_serves_after_twenty_seconds_and_retires_on_revocation() {
-    Box::pin(exercise_owner(false)).await;
+    Box::pin(exercise_owner(false, None)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shared_review_direct_terminal_precedes_recheck_and_waiter_drop() {
-    Box::pin(exercise_owner(true)).await;
+    Box::pin(exercise_owner(true, None)).await;
 }
 
-async fn exercise_owner(direct: bool) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shared_review_control_receipt_retires_before_recheck_and_waiter_drop() {
+    for terminal in [Code::SessionEnded, Code::OwnerLost] {
+        Box::pin(exercise_owner(false, Some(terminal))).await;
+    }
+}
+
+async fn exercise_owner(direct: bool, control: Option<Code>) {
     let mode = if direct {
         SourceFixtureMode::Direct
     } else {
@@ -144,7 +171,10 @@ async fn exercise_owner(direct: bool) {
             spki_sha256: tls.status().unwrap().0,
         })
         .await;
-    let faults = Arc::new(Outage::default());
+    let faults = Arc::new(Outage {
+        control,
+        ..Default::default()
+    });
     let injected = faults.clone();
     let router = crate::http::sharing::peer_router((*fixture.source.state).clone()).layer(
         axum::middleware::from_fn(move |req: Request<Body>, next: axum::middleware::Next| {
@@ -202,7 +232,7 @@ async fn exercise_owner(direct: bool) {
     let get = || b_request(address, true, "GET", &url, login, Vec::new());
     faults.stall_status.store(true, Ordering::Release);
     let (_, prior, _) = actor.current_delivery_attachment(state).await.unwrap();
-    if !direct {
+    if !direct && control.is_none() {
         for object in ["seg99999.m4s", "subs/2/seg00000.vtt"] {
             let (status, _, bytes) = b_request(
                 address,
@@ -250,17 +280,42 @@ async fn exercise_owner(direct: bool) {
         actor.0.contact.last_progress_at().unwrap() > before,
         "the media writer recorded progress"
     );
-    if direct {
+    if direct || control.is_some() {
         // Stall a real probe and park the exact owner lock between dispatch
-        // and the authenticated media reply. Cancellation must not hide it.
+        // and the authenticated reply. Cancellation must not hide it.
         tokio::time::timeout(Duration::from_secs(12), faults.probe.cancelled())
             .await
             .unwrap();
+        let send_control = || async {
+            let tuple = actor.receiver_tuple().unwrap();
+            let request = control::tests::request(&tuple);
+            actor
+                .shared_control(
+                    state,
+                    &tuple,
+                    &request,
+                    Instant::now() + Duration::from_secs(5),
+                )
+                .await
+        };
+        if control.is_some() {
+            let Ok(control::SharedControlAnswer::Refused(stale)) = send_control().await else {
+                panic!("expected validated nonterminal control refusal")
+            };
+            assert_eq!(stale.code, Code::StaleControl);
+            assert!(!actor.0.stop.is_cancelled());
+        }
         faults.revoke.store(true, Ordering::Release);
-        let mut reader = Box::pin(get());
+        let mut reader = Box::pin(async {
+            if direct {
+                let _ = get().await;
+            } else {
+                let _ = send_control().await;
+            }
+        });
         tokio::select! {
             _=faults.entered.cancelled() => {},
-            _=&mut reader => panic!("direct exchange did not park"),
+            _=&mut reader => panic!("peer exchange did not park"),
         }
         let held = actor.0.lease_observation.lock().await;
         faults.release.cancel();
