@@ -2,9 +2,11 @@
 import importlib.machinery
 import importlib.util
 import json
+import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import Mock, call, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -12,6 +14,102 @@ LOADER = importlib.machinery.SourceFileLoader("shared_link_matrix", str(ROOT / "
 matrix = importlib.util.module_from_spec(importlib.util.spec_from_loader(LOADER.name, LOADER))
 LOADER.exec_module(matrix)
 ENDS = (("source", "peer-a"), ("receiver", "peer-b"))
+
+
+class ReceiptTests(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.paths = [self.root / name for name in matrix.TITLES]
+        self.output = self.root / "overall.jsonl"
+        self.lab = self.root / "lab.json"
+        self.reference = dict(import_id="i", server_id="s", catalogue_epoch="e", library_id="l", item_id="item")
+        self.titles = {name: dict(file_id=str(i), reference=self.reference)
+                       for i, name in enumerate(matrix.TITLES, 1)}
+        self.shared = dict(origin="https://receiver.example", source=ENDS[0], receiver=ENDS[1], series="e" * 64)
+
+    def run_lab(self, output, title=None):
+        titles = self.titles if title is None else {title: self.titles[title]}
+        self.lab.write_text(json.dumps(dict(self.shared, titles=titles)))
+        args = ["matrix", "--lab", str(self.lab), "--head", "a" * 40, "--output", str(output)]
+        if title:
+            args.extend(["--title", title])
+        api = MagicMock()
+        browser = api.sync_playwright.return_value.__enter__.return_value.chromium.launch.return_value
+        browser.version = "123"
+        with patch.dict(sys.modules, {"playwright.sync_api": api}), patch.object(sys, "argv", args), \
+                patch.dict(matrix.os.environ, PLURX_MATRIX_VIEWER_TOKEN="private"), \
+                patch.object(matrix.os, "geteuid", return_value=1000), patch.object(matrix.signal, "signal"), \
+                patch.object(matrix, "run_cell", side_effect=self.pass_cell), patch("sys.stdout"):
+            self.assertEqual(matrix.main(), 0)
+
+    @staticmethod
+    def pass_cell(browser, config, token, title, rate, row):
+        row.update(result="pass", stage="outage", wire=[dict(bytes=100), dict(bytes=200)],
+                   first_s=2, played_s=600, seek_s=2, quality_s=2, outage_s=20,
+                   outage_drops=1, recovery_s=3, advance_s=22)
+
+    def stage(self):
+        for title, path in zip(matrix.TITLES, self.paths):
+            self.run_lab(path, title)
+
+    def test_serial_and_default_cover_same_matrix_and_keep_private_lab_data_out(self):
+        self.stage()
+        full = self.root / "full"
+        self.run_lab(full)
+        with patch.object(sys, "argv", ["matrix", "--merge", *map(str, reversed(self.paths)),
+                                        "--output", str(self.output)]):
+            self.assertEqual(matrix.main(), 0)
+        for path in [full, self.output]:
+            data = path.read_text()
+            rows = [json.loads(line) for line in data.splitlines()]
+            self.assertEqual([(r["title"], r["mbps"]) for r in rows], list(matrix.CASES))
+            self.assertEqual({r["config_sha256"] for r in rows}, {matrix.fingerprint(self.shared)})
+            for private in ("private", "receiver.example", "file_id", "item_id", self.shared["series"]):
+                self.assertNotIn(private, data)
+        with self.assertRaises(FileExistsError):
+            matrix.merge(self.paths, self.output)
+
+    def test_one_title_requires_series_and_matching_catalogue(self):
+        name = matrix.TITLES[0]
+        with self.assertRaises(ValueError):
+            matrix.selection(dict(titles={name: self.titles[name]}), name)
+        with self.assertRaises(ValueError):
+            matrix.selection(dict(self.shared, titles=self.titles), name)
+        with self.assertRaises(ValueError):
+            matrix.selection(dict(self.shared, titles={name: self.titles[name]}), None)
+
+    def test_merge_rejects_missing_duplicate_and_mixed_receipts_before_writing(self):
+        self.stage()
+        for paths in (self.paths[:2], [*self.paths[:2], self.paths[0]], [*self.paths[:2], self.root / "absent"]):
+            with self.assertRaises((ValueError, FileNotFoundError)):
+                matrix.merge(paths, self.output)
+        path = self.paths[1]
+        lines = path.read_text().splitlines()
+        for malformed in (lines[:2], lines + lines[:1], [lines[0], lines[0], lines[2]], [*lines[:2], "{"]):
+            path.write_text("\n".join(malformed))
+            with self.assertRaises(ValueError):
+                matrix.merge(self.paths, self.output)
+        for change in (dict(head="b" * 40), dict(config_sha256="b" * 64), dict(client="124"), dict(mbps=50.0),
+                       dict(loss_percent=2), dict(delay_ms=0), dict(title="other"), dict(result="unknown"),
+                       dict(wire=[]), dict(stage="play")):
+            row = dict(json.loads(lines[1]), **change)
+            path.write_text("\n".join([lines[0], json.dumps(row), lines[2]]))
+            with self.assertRaises(ValueError):
+                matrix.merge(self.paths, self.output)
+        self.assertFalse(self.output.exists())
+
+    def test_merge_retains_invalid_or_failed_verdicts(self):
+        self.stage()
+        for verdict in ("invalid", "fail"):
+            path = self.paths[0]
+            rows = [json.loads(line) for line in path.read_text().splitlines()]
+            rows[1].update(result=verdict, reason="triage")
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            output = self.root / verdict
+            self.assertEqual(matrix.merge(self.paths, output), 1)
+            self.assertEqual(json.loads(output.read_text().splitlines()[1]), rows[1])
 
 
 class LinkTests(unittest.TestCase):
