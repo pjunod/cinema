@@ -64,9 +64,9 @@ impl ReceiverStartActor {
         self.0
             .requests
             .direct
-            .open(demand.clone(), deadline, async move {
+            .open(demand.clone(), deadline, move |wait| async move {
                 actor
-                    .open_source_direct_owned(&state, &demand, lifetime, deadline)
+                    .open_source_direct_owned(&state, &demand, lifetime, deadline, &wait)
                     .await
             })
             .await
@@ -77,30 +77,33 @@ impl ReceiverStartActor {
         demand: &DirectByteRequest,
         lifetime: Arc<dyn Send + Sync>,
         deadline: Instant,
+        wait: &budget::SourceWait,
     ) -> Result<crate::sharing_client::SourcePeerDirect, ReceiverStartError> {
         let (_, _, received) = self.current_delivery_attachment(state).await?;
         let direct = received
             .direct()
             .cloned()
             .ok_or(ReceiverStartError::Unsupported)?;
-        let (mut peer, _) = self
-            .channel(state, &received)
-            .media(self.channel_request(lifetime, deadline))
+        let (mut peer, _) = wait
+            .during(
+                self.channel(state, &received)
+                    .media(self.channel_request(lifetime, deadline)),
+            )
             .await
             .map_err(|error| self.dial_failure(error))?;
         let negotiated = self.observe_peer(&mut peer);
         let known = received
             .lineage()
             .map_err(|_| ReceiverStartError::Unresolved)?;
-        let opened = peer
-            .file_direct(
+        let opened = wait
+            .during(peer.file_direct(
                 &received.credential,
                 &received.viewer_hash,
                 &self.0.peer_session,
                 &known,
                 demand,
                 &direct,
-            )
+            ))
             .await
             .map_err(|error| live_failure(negotiated, error));
         // Source IO can park. Reobserve the original B login, exact route,

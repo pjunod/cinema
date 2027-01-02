@@ -175,7 +175,15 @@ fn live_failure(negotiated: bool, error: crate::sharing_client::PeerError) -> Re
     }
 }
 
-fn retry_response(retry: LiveRetry) -> axum::response::Response {
+fn wait_timeout(wait: &budget::SourceWait) -> ReceiverStartError {
+    if wait.active() {
+        ReceiverStartError::PeerUnavailable
+    } else {
+        ReceiverStartError::Unknown
+    }
+}
+
+pub(super) fn retry_response(retry: LiveRetry) -> axum::response::Response {
     use axum::{
         http::{header, StatusCode},
         response::IntoResponse,
@@ -1821,9 +1829,9 @@ impl ReceiverStartActor {
         self.0
             .requests
             .media
-            .open(key, deadline, async move {
+            .open(key, deadline, move |wait| async move {
                 actor
-                    .open_source_resource_owned(&state, &resource, range, lifetime, deadline)
+                    .open_source_resource_owned(&state, &resource, range, lifetime, deadline, &wait)
                     .await
             })
             .await
@@ -1839,6 +1847,7 @@ impl ReceiverStartActor {
         range: Option<plurxd_app::sharing_client::ResourceRange>,
         lifetime: Arc<dyn Send + Sync>,
         deadline: Instant,
+        wait: &budget::SourceWait,
     ) -> Result<
         (
             plurxd_app::sharing_client::SourceResourceHead,
@@ -1851,8 +1860,8 @@ impl ReceiverStartActor {
             .lineage()
             .map_err(|_| ReceiverStartError::Unresolved)?;
         let channel = self.channel(state, &received);
-        let opened = channel
-            .resource(ChannelResource {
+        let opened = wait
+            .during(channel.resource(ChannelResource {
                 request: self.channel_request(lifetime, deadline),
                 credential: &received.credential,
                 viewer: &received.viewer_hash,
@@ -1860,7 +1869,7 @@ impl ReceiverStartActor {
                 known: &known,
                 resource,
                 range,
-            })
+            }))
             .await;
         if let Some(at) = channel.last_authenticated_at() {
             // Other sessions can use this channel. Transport contact alone

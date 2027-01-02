@@ -8653,6 +8653,8 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 # answer to a forwarded Start; they launch no process.
 "crates/plurxd-http/src/http/shared_receiver_ingress.rs" = 4
 "crates/plurxd-http/src/http/shared_receiver_ingress_custody.rs" = 2
+# The two T1 deadline tests read HTTP response status.
+"crates/plurxd-http/src/http/shared_receiver_join.rs" = 2
 "crates/plurxd-http/src/http/shared_receiver_orphans.rs" = 6
 # T1 checks the HTTP response status.
 "crates/plurxd-http/src/http/shared_receiver_playback.rs" = 7

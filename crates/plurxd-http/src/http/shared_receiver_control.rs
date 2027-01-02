@@ -86,14 +86,16 @@ impl ReceiverStartActor {
         let lifetime: Arc<dyn Send + Sync> = self.0.bodies.reserve()?;
         let actor = self.clone();
         let state = state.clone();
+        let wait = budget::SourceWait::default();
+        wait.attach();
         tokio::spawn(async move {
             let custody = lifetime.clone();
             let result = tokio::time::timeout_at(
                 deadline.into(),
-                actor.shared_vod_status_owned(&state, lifetime, deadline),
+                actor.shared_vod_status_owned(&state, lifetime, deadline, &wait),
             )
             .await
-            .unwrap_or(Err(ReceiverStartError::PeerUnavailable));
+            .unwrap_or_else(|_| Err(wait_timeout(&wait)));
             drop(custody);
             result
         })
@@ -106,24 +108,27 @@ impl ReceiverStartActor {
         state: &AppState,
         lifetime: Arc<dyn Send + Sync>,
         deadline: Instant,
+        wait: &budget::SourceWait,
     ) -> Result<SharedVodStatus, ReceiverStartError> {
         let (_, _, received) = self.current_delivery_attachment(state).await?;
-        let mut peer = self
-            .channel(state, &received)
-            .status(self.channel_request(lifetime, deadline))
+        let mut peer = wait
+            .during(
+                self.channel(state, &received)
+                    .status(self.channel_request(lifetime, deadline)),
+            )
             .await
             .map_err(|error| self.dial_failure(error))?;
         let known = received
             .lineage()
             .map_err(|_| ReceiverStartError::Unresolved)?;
         self.observe_peer(&mut peer);
-        let receipt = peer
-            .file_vod_status(
+        let receipt = wait
+            .during(peer.file_vod_status(
                 &received.credential,
                 &received.viewer_hash,
                 &self.0.peer_session,
                 &known,
-            )
+            ))
             .await
             .map_err(|error| live_failure(peer.answer_persistence(), error));
         // Source IO can park; the original login and exact binding must still
@@ -149,14 +154,16 @@ impl ReceiverStartActor {
         let state = state.clone();
         let tuple = tuple.clone();
         let request = request.clone();
+        let wait = budget::SourceWait::default();
+        wait.attach();
         tokio::spawn(async move {
             let custody = lifetime.clone();
             let result = tokio::time::timeout_at(
                 deadline.into(),
-                actor.shared_control_owned(&state, &tuple, &request, lifetime, deadline),
+                actor.shared_control_owned(&state, &tuple, &request, lifetime, deadline, &wait),
             )
             .await
-            .unwrap_or(Err(ReceiverStartError::PeerUnavailable));
+            .unwrap_or_else(|_| Err(wait_timeout(&wait)));
             drop(custody);
             result
         })
@@ -171,6 +178,7 @@ impl ReceiverStartActor {
         request: &ControlRequestV1,
         lifetime: Arc<dyn Send + Sync>,
         deadline: Instant,
+        wait: &budget::SourceWait,
     ) -> Result<SharedControlAnswer, ReceiverStartError> {
         // The Source-facing steps below that answer `control_unavailable`
         // name themselves here, as Start and status already do.
@@ -187,26 +195,27 @@ impl ReceiverStartActor {
             .lineage()
             .map_err(|_| ReceiverStartError::Unresolved)?;
         let forwarded = translate_to_source(request, &received)?;
-        let mut peer =
-            self.channel(state, &received)
-                .control(self.channel_request(
+        let mut peer = wait
+            .during(self.channel(state, &received).control(
+                self.channel_request(
                     lifetime,
                     deadline.min(
                         Instant::now() + crate::sharing::control_wire::SOURCE_CONTROL_PEER_BUDGET,
                     ),
-                ))
-                .await
-                .map_err(|error| self.dial_failure(error))
-                .inspect_err(refused("verified_peer"))?;
+                ),
+            ))
+            .await
+            .map_err(|error| self.dial_failure(error))
+            .inspect_err(refused("verified_peer"))?;
         self.observe_peer(&mut peer);
-        let receipt = peer
-            .file_control(
+        let receipt = wait
+            .during(peer.file_control(
                 &received.credential,
                 &received.viewer_hash,
                 &self.0.peer_session,
                 &known,
                 &forwarded,
-            )
+            ))
             .await;
         self.current_delivery_attachment(state)
             .await
