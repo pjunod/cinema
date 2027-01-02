@@ -2235,7 +2235,7 @@ pattern = "publication_ready_at_ms"
 "crates/plurxd-http/src/http/jellyfin/transport.rs" = 1
 "crates/plurxd-http/src/http/shared_receiver_fixture.rs" = 1
 "crates/plurxd-http/src/http/shared_receiver_orphans.rs" = 2
-"crates/plurxd-http/src/http/shared_receiver_playback.rs" = 1
+"crates/plurxd-http/src/http/shared_receiver_playback.rs" = 2
 "crates/plurxd-http/src/http/shared_source_playback/tests.rs" = 1
 "crates/plurxd-media-core/src/media_sessions.rs" = 19
 "crates/plurxd-media-core/src/media_sessions/cleanup_tests.rs" = 13
@@ -2651,6 +2651,8 @@ pattern = "terminal_reason"
 "crates/plurxd-http/src/http/hls/tests/chunk_03.rs" = 1
 "crates/plurxd-http/src/http/hls/tests/chunk_04.rs" = 6
 "crates/plurxd-http/src/http/internal_media_sessions.rs" = 2
+# Non-owner deadline fixture uses a synthetic active route with no terminal decision.
+"crates/plurxd-http/src/http/shared_receiver_playback.rs" = 1
 "crates/plurxd-http/src/http/shared_source_activity_tests.rs" = 1
 "crates/plurxd-http/src/http/shared_source_superseded.rs" = 1
 "crates/plurxd-media-core/src/media_sessions.rs" = 5
@@ -5635,7 +5637,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/http/shared_receiver_ingress_custody.rs" = 13
 "crates/plurxd-http/src/http/shared_receiver_join.rs" = 5
 "crates/plurxd-http/src/http/shared_receiver_orphans.rs" = 9
-"crates/plurxd-http/src/http/shared_receiver_playback.rs" = 20
+"crates/plurxd-http/src/http/shared_receiver_playback.rs" = 23
 "crates/plurxd-http/src/http/shared_receiver_retirement.rs" = 7
 # One absolute viewer timer bounds admission through publication of the response head.
 "crates/plurxd-http/src/http/shared_request_budget.rs" = 1
@@ -5644,10 +5646,10 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 # +5: the idle tests' bounded waits (four timeouts) and one 5 ms observation poll. Test-only.
 "crates/plurxd-http/src/http/shared_source_direct_tests.rs" = 17
 # The optional refusal-stage probe protects the original Start dispatch reserve.
-"crates/plurxd-http/src/http/shared_source_forwarding.rs" = 20
+"crates/plurxd-http/src/http/shared_source_forwarding.rs" = 17
 # run 9504 follow-up: the_ladder waits for the stopped encode's CPU and every_delivery for the completed copy producer (+4).
 # The slow nonowner Start holds the owner's preparation past the peer liveness window with one sleep (+1).
-"crates/plurxd-http/src/http/shared_source_forwarding_tests.rs" = 18
+"crates/plurxd-http/src/http/shared_source_forwarding_tests.rs" = 19
 # One timeout_at bounds an unadmitted End's fence by the request deadline; it is awaited in the handler (+1).
 "crates/plurxd-http/src/http/shared_source_ingress.rs" = 9
 "crates/plurxd-http/src/http/shared_source_playback.rs" = 9
@@ -8641,7 +8643,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-http/src/http/shared_receiver_ingress.rs" = 4
 "crates/plurxd-http/src/http/shared_receiver_ingress_custody.rs" = 2
 "crates/plurxd-http/src/http/shared_receiver_orphans.rs" = 6
-"crates/plurxd-http/src/http/shared_receiver_playback.rs" = 4
+"crates/plurxd-http/src/http/shared_receiver_playback.rs" = 6
 # Includes the fixture-only split HTTP client.
 "crates/plurxd-http/src/http/shared_source_activity_tests.rs" = 1
 "crates/plurxd-http/src/http/shared_source_assets.rs" = 29
@@ -8649,7 +8651,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 # +1: matches `.status()` by shape on an HTTP response; no process is launched.
 "crates/plurxd-http/src/http/shared_source_direct_tests.rs" = 21
 "crates/plurxd-http/src/http/shared_source_forwarding.rs" = 16
-"crates/plurxd-http/src/http/shared_source_forwarding_tests.rs" = 14
+"crates/plurxd-http/src/http/shared_source_forwarding_tests.rs" = 16
 "crates/plurxd-http/src/http/shared_source_ingress.rs" = 1
 "crates/plurxd-http/src/http/shared_source_playback.rs" = 10
 # The held-Body Start test reads its HTTP response status once; it launches no process (+1).

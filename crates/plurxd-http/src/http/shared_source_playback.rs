@@ -48,6 +48,14 @@ pub(crate) struct SourceStartRegistry {
     entries: std::sync::Mutex<Vec<std::sync::Arc<SourceStartEntry>>>,
     settled: std::sync::Mutex<std::collections::VecDeque<std::sync::Arc<SourceStartEntry>>>,
     #[cfg(test)]
+    member_auth_pause: crate::seam_hooks::PauseSlot,
+    #[cfg(test)]
+    member_range_pause: crate::seam_hooks::PauseSlot,
+    #[cfg(test)]
+    signed_custody_retries: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    member_handler_calls: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
     discovery_pause: crate::seam_hooks::PauseSlot,
     #[cfg(test)]
     preparation_finished_pause: crate::seam_hooks::PauseSlot,

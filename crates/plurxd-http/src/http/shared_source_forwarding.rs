@@ -897,6 +897,17 @@ async fn bounded_for<T: Serialize>(
             forwarding_failure(_error)
         })
 }
+// The owner subtracts a member transit reserve, then needs another
+// reserve to sign its answer. Refuse before creating a fresh obligation
+// when the request cannot possibly cover both.
+fn custody_remaining(deadline: Instant) -> Result<u32, ApiError> {
+    let ms = remaining(deadline)?;
+    if u128::from(ms) <= (budget::TRANSIT * 2).as_millis() {
+        return Err(super::live_refusal_retry());
+    }
+    Ok(ms)
+}
+
 async fn custody(
     state: &AppState,
     held: &HeldObligation,
@@ -914,7 +925,7 @@ async fn custody(
             ingress: held.ingress.clone(),
             action,
         },
-        remaining_ms: remaining(deadline)?,
+        remaining_ms: custody_remaining(deadline)?,
         hop: 1,
     };
     let response = bounded(
@@ -925,6 +936,21 @@ async fn custody(
         deadline,
     )
     .await?;
+    // bounded() has verified this member's exact response, including
+    // the status and body. An unsigned 503 never reaches this branch.
+    if response.status == StatusCode::SERVICE_UNAVAILABLE
+        && matches!(
+            serde_json::from_slice(&response.body),
+            Ok(CustodyReply::Unresolved)
+        )
+    {
+        #[cfg(test)]
+        state
+            .source_http_starts
+            .signed_custody_retries
+            .fetch_add(1, Ordering::Relaxed);
+        return Err(super::live_refusal_retry());
+    }
     if !response.status.is_success() {
         return Err(unavailable());
     }
@@ -1192,6 +1218,7 @@ async fn register(
         if entries.len() >= HELD_MAX {
             return Err(unavailable());
         }
+        custody_remaining(deadline)?;
         let obligation = driver
             .prepare_obligation(
                 &mut guard,
@@ -1839,32 +1866,66 @@ fn record_forwarded_start(owner_node_id: &str, decoded: &Result<Response, ApiErr
         ),
     }
 }
+/// Before exact authentication the envelope may only shorten a wait.
+/// Decode the full wire and validate its operation cap after authentication.
+fn member_deadline(hop: &budget::MemberHop, body: &[u8]) -> Result<Instant, ApiError> {
+    #[derive(Deserialize)]
+    struct Allowance {
+        remaining_ms: u32,
+    }
+    if body.len() > MAX_WIRE_BYTES {
+        return Err(invalid());
+    }
+    let allowance: Allowance = serde_json::from_slice(body).map_err(|_| invalid())?;
+    Ok(hop.deadline(allowance.remaining_ms))
+}
+
+async fn member_check<T>(
+    deadline: Instant,
+    check: impl std::future::Future<Output = Result<T, ApiError>>,
+) -> Result<T, ApiError> {
+    if Instant::now() >= deadline {
+        return Err(super::live_refusal_retry());
+    }
+    let value = tokio::time::timeout_at(deadline.into(), check)
+        .await
+        .map_err(|_| super::live_refusal_retry())??;
+    if Instant::now() >= deadline {
+        return Err(super::live_refusal_retry());
+    }
+    Ok(value)
+}
+
 async fn authenticate(
     state: &AppState,
     headers: &HeaderMap,
     path: &'static str,
     body: &[u8],
+    deadline: Instant,
 ) -> Result<plurx_core::cluster::membership_types::InternalPeerAuth, ApiError> {
     let auth = crate::http::peer_transport::exact_auth_from_headers(headers)
         .ok_or(ApiError::Unauthorized)?;
-    if body.len() > MAX_WIRE_BYTES
-        || !matches!(
-            tokio::time::timeout(
-                Duration::from_secs(9),
-                state
-                    .cluster
-                    .authentication()
-                    .authorize_exact_request(&auth, "POST", path, body)
-            )
-            .await,
-            Ok(Ok(true))
-        )
-    {
-        #[cfg(test)]
-        eprintln!("Source internal authentication refused path={path}");
+    if body.len() > MAX_WIRE_BYTES {
         return Err(ApiError::Unauthorized);
     }
-    Ok(auth)
+    member_check(deadline.min(Instant::now() + budget::CONTROL), async {
+        #[cfg(test)]
+        if path == FORWARD_PATH {
+            state.source_http_starts.member_auth_pause.hold().await;
+        }
+        if !matches!(
+            state
+                .cluster
+                .authentication()
+                .authorize_exact_request(&auth, "POST", path, body)
+                .await,
+            Ok(true)
+        ) {
+            return Err(ApiError::Unauthorized);
+        }
+        Ok(auth)
+    })
+    .await
 }
 async fn signed(
     state: &AppState,
@@ -1873,6 +1934,20 @@ async fn signed(
     status: StatusCode,
     body: Vec<u8>,
     deadline: Instant,
+) -> Result<Response, ApiError> {
+    let response = signed_member_reply(state, auth, path, status, body)?;
+    remaining(deadline)?;
+    Ok(response)
+}
+
+// A timeout has already spent the work allowance. Signing its bounded
+// refusal uses the reserved transit time and grants no further work.
+fn signed_member_reply(
+    state: &AppState,
+    auth: &plurx_core::cluster::membership_types::InternalPeerAuth,
+    path: &'static str,
+    status: StatusCode,
+    body: Vec<u8>,
 ) -> Result<Response, ApiError> {
     if body.len() > MAX_REPLY_BYTES {
         return Err(unavailable());
@@ -1885,7 +1960,6 @@ async fn signed(
         &payload,
     );
     let signature = signature.map_err(|_| unavailable())?;
-    remaining(deadline)?;
     Response::builder()
         .status(status)
         .header("content-type", "application/json")
@@ -1978,19 +2052,25 @@ async fn trusted_receiver_range(
     sender: &str,
     ingress: &ForwardIngress,
     body: &[u8],
+    deadline: Instant,
 ) -> Result<bool, ApiError> {
-    let range = super::receiver_presentation::internal_range(body)?;
-    if range
-        && (sender != ingress.node_id
-            || !state
-                .store
-                .source_copy_coordination_boot_capable(sender, ingress.driver.boot_id)
-                .await
-                .map_err(|_| unavailable())?)
-    {
-        return Err(unavailable());
-    }
-    Ok(range)
+    member_check(deadline, async {
+        #[cfg(test)]
+        state.source_http_starts.member_range_pause.hold().await;
+        let range = super::receiver_presentation::internal_range(body)?;
+        if range
+            && (sender != ingress.node_id
+                || !state
+                    .store
+                    .source_copy_coordination_boot_capable(sender, ingress.driver.boot_id)
+                    .await
+                    .map_err(|_| unavailable())?)
+        {
+            return Err(unavailable());
+        }
+        Ok(range)
+    })
+    .await
 }
 async fn receive_at(
     state: AppState,
@@ -2001,7 +2081,8 @@ async fn receive_at(
     path: &'static str,
     trace: &mut RefusalTrace,
 ) -> Result<Response, ApiError> {
-    let auth = authenticate(&state, &headers, path, &body).await?;
+    let inherited = member_deadline(&hop, &body)?;
+    let auth = authenticate(&state, &headers, path, &body, inherited).await?;
     trace.at("forward.envelope");
     let wire: ForwardRequest = serde_json::from_slice(&body).map_err(|_| invalid())?;
     trace.request_id = Some(wire.authority.request_id);
@@ -2013,8 +2094,7 @@ async fn receive_at(
         return Err(unavailable());
     }
     trace.at("forward.deadline");
-    let deadline =
-        received_deadline(wire.remaining_ms, op.budget())?.min(hop.deadline(wire.remaining_ms));
+    let deadline = received_deadline(wire.remaining_ms, op.budget())?.min(inherited);
     remaining(deadline)?;
     trace.at("forward.credit");
     let permit = match credit(op) {
@@ -2060,9 +2140,13 @@ async fn receive_at(
             &auth.node_id,
             &wire.ingress,
             wire.canonical_body.as_bytes(),
+            deadline,
         )
         .await?
     };
+    if Instant::now() >= deadline {
+        return Err(super::live_refusal_retry());
+    }
     trace.at("forward.owner_request");
     let mut request = Request::builder()
         .method("POST")
@@ -2084,15 +2168,19 @@ async fn receive_at(
     let connection = connection.ok_or_else(unavailable)?;
     request.extensions_mut().insert(connection);
     trace.at("forward.owner_deadline");
-    let response = tokio::time::timeout_at(
-        tokio::time::Instant::from_std(deadline),
-        super::peer_router(state.clone())
+    let response = member_check(deadline, async {
+        #[cfg(test)]
+        state
+            .source_http_starts
+            .member_handler_calls
+            .fetch_add(1, Ordering::Relaxed);
+        Ok(super::peer_router(state.clone())
             .with_state(state.clone())
-            .oneshot(request),
-    )
-    .await
-    .map_err(|_| super::live_refusal_retry())?
-    .unwrap_or_else(|never| match never {});
+            .oneshot(request)
+            .await
+            .unwrap_or_else(|never| match never {}))
+    })
+    .await?;
     trace.at("forward.signed_reply");
     if op.media() {
         // Admission finished. Keep the actor's guarded response intact.
@@ -2113,10 +2201,11 @@ async fn receive_at(
 pub(crate) async fn prepare(
     State(state): State<AppState>,
     headers: HeaderMap,
+    hop: budget::MemberHop,
     body: Bytes,
 ) -> Response {
     let mut trace = RefusalTrace::new("prepare.authenticate");
-    match prepare_inner(state, headers, body, &mut trace).await {
+    match prepare_inner(state, headers, hop, body, &mut trace).await {
         Ok(response) => response,
         Err(error) => trace.refuse(PREPARE_PATH, error),
     }
@@ -2124,11 +2213,12 @@ pub(crate) async fn prepare(
 async fn prepare_inner(
     state: AppState,
     headers: HeaderMap,
+    hop: budget::MemberHop,
     body: Bytes,
     trace: &mut RefusalTrace,
 ) -> Result<Response, ApiError> {
-    let began = Instant::now();
-    let auth = authenticate(&state, &headers, PREPARE_PATH, &body).await?;
+    let inherited = member_deadline(&hop, &body)?;
+    let auth = authenticate(&state, &headers, PREPARE_PATH, &body, inherited).await?;
     trace.at("prepare.envelope");
     let wire: FreshRequest = serde_json::from_slice(&body).map_err(|_| invalid())?;
     trace.request_id = Some(wire.authority.request_id);
@@ -2149,8 +2239,7 @@ async fn prepare_inner(
         return Err(unavailable());
     }
     trace.at("prepare.deadline");
-    let deadline = received_deadline(wire.remaining_ms, wire.operation.budget())?
-        .min(began + Duration::from_millis(u64::from(wire.remaining_ms - 100)));
+    let deadline = received_deadline(wire.remaining_ms, wire.operation.budget())?.min(inherited);
     remaining(deadline)?;
     trace.at("prepare.credit_reply");
     // As at the control path: a full owner pool answers typed, signed.
@@ -2208,6 +2297,7 @@ async fn prepare_inner(
         &auth.node_id,
         &wire.ingress,
         wire.canonical_body.as_bytes(),
+        deadline,
     )
     .await?;
     trace.at("prepare.start_deadline");
@@ -2254,10 +2344,11 @@ async fn prepare_inner(
 pub(crate) async fn register_http(
     State(state): State<AppState>,
     headers: HeaderMap,
+    hop: budget::MemberHop,
     body: Bytes,
 ) -> Response {
     let mut trace = RefusalTrace::new("custody.authenticate");
-    match custody_inner(state, headers, body, REGISTER_PATH, &mut trace).await {
+    match custody_inner(state, headers, hop, body, REGISTER_PATH, &mut trace).await {
         Ok(response) => response,
         Err(error) => trace.refuse(REGISTER_PATH, error),
     }
@@ -2265,10 +2356,11 @@ pub(crate) async fn register_http(
 pub(crate) async fn ack_http(
     State(state): State<AppState>,
     headers: HeaderMap,
+    hop: budget::MemberHop,
     body: Bytes,
 ) -> Response {
     let mut trace = RefusalTrace::new("custody.authenticate");
-    match custody_inner(state, headers, body, ACK_PATH, &mut trace).await {
+    match custody_inner(state, headers, hop, body, ACK_PATH, &mut trace).await {
         Ok(response) => response,
         Err(error) => trace.refuse(ACK_PATH, error),
     }
@@ -2276,12 +2368,13 @@ pub(crate) async fn ack_http(
 async fn custody_inner(
     state: AppState,
     headers: HeaderMap,
+    hop: budget::MemberHop,
     body: Bytes,
     path: &'static str,
     trace: &mut RefusalTrace,
 ) -> Result<Response, ApiError> {
-    let began = Instant::now();
-    let auth = authenticate(&state, &headers, path, &body).await?;
+    let inherited = member_deadline(&hop, &body)?;
+    let auth = authenticate(&state, &headers, path, &body, inherited).await?;
     trace.at("custody.envelope");
     let wire: CustodyRequest = serde_json::from_slice(&body).map_err(|_| invalid())?;
     trace.request_id = Some(wire.authority.request_id);
@@ -2309,32 +2402,74 @@ async fn custody_inner(
         Operation::End
     })?;
     trace.at("custody.deadline");
-    let deadline = received_deadline(wire.remaining_ms, Operation::Start.budget())?
-        .min(began + Duration::from_millis(u64::from(wire.remaining_ms - 100)));
-    remaining(deadline)?;
+    let deadline = received_deadline(wire.remaining_ms, Operation::Start.budget())?.min(inherited);
+    if remaining(deadline).is_err() {
+        return signed_member_reply(
+            &state,
+            &auth,
+            path,
+            StatusCode::SERVICE_UNAVAILABLE,
+            self::wire(&CustodyReply::Unresolved)?,
+        );
+    }
     trace.at("custody.ledger_write");
-    let result = tokio::time::timeout_at(
-        tokio::time::Instant::from_std(deadline),
+    let result = member_check(
+        deadline,
         super::apply_forward_custody(&state, &wire.authority, &wire.custody, deadline),
     )
-    .await
-    .map_err(|_| unavailable())??;
+    .await;
     trace.at("custody.signed_reply");
-    signed(
-        &state,
-        &auth,
-        path,
-        StatusCode::OK,
-        self::wire(&result)?,
-        deadline,
-    )
-    .await
+    let (status, reply) = match result {
+        Ok(reply) => (StatusCode::OK, reply),
+        Err(error) if error.code() == Some(crate::sharing_client::SOURCE_LIVE_RETRY_CODE) => {
+            (StatusCode::SERVICE_UNAVAILABLE, CustodyReply::Unresolved)
+        }
+        Err(error) => return Err(error),
+    };
+    signed_member_reply(&state, &auth, path, status, self::wire(&reply)?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use axum::http::header;
+
+    #[test]
+    fn channel_member_register_requires_two_reserves_and_verified_retry() {
+        let short = custody_remaining(Instant::now() + Duration::from_millis(150))
+            .expect_err("insufficient member budget");
+        assert_eq!(
+            short.code(),
+            Some(crate::sharing_client::SOURCE_LIVE_RETRY_CODE)
+        );
+        assert!(custody_remaining(Instant::now() + Duration::from_secs(1)).is_ok());
+        let unsigned = forwarding_failure(
+            crate::http::peer_transport::PeerTransportError::UnauthenticatedStatus(503),
+        );
+        assert_ne!(
+            unsigned.code(),
+            short.code(),
+            "an unsigned refusal proves nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn channel_member_check_expires_before_owner_dispatch() {
+        let entered = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_millis(50);
+        let result = member_check(deadline, std::future::pending::<Result<(), ApiError>>()).await;
+        assert_eq!(
+            result.expect_err("delayed check").code(),
+            Some(crate::sharing_client::SOURCE_LIVE_RETRY_CODE)
+        );
+        assert!(member_check(deadline, async {
+            entered.store(true, Ordering::Release);
+            Ok(())
+        })
+        .await
+        .is_err());
+        assert!(!entered.load(Ordering::Acquire));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn shared_source_forwarding_releases_open_credit_before_long_body() {
@@ -3159,12 +3294,7 @@ async fn locate_received(
     }
     let deadline = received_deadline(wire.remaining_ms, Duration::from_secs(9))?
         .min(began + Duration::from_millis(u64::from(wire.remaining_ms - 100)));
-    let auth = tokio::time::timeout_at(
-        tokio::time::Instant::from_std(deadline),
-        authenticate(state, headers, LOCATE_PATH, body),
-    )
-    .await
-    .map_err(|_| unavailable())??;
+    let auth = authenticate(state, headers, LOCATE_PATH, body, deadline).await?;
     let filesystem_requested = locate_filesystem_requested(headers);
     let permit = credit(Operation::Start)?;
     let observation = tokio::time::timeout_at(

@@ -2671,10 +2671,6 @@ pub(crate) async fn receiver_media(
     mut request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    use axum::{
-        http::{Method, StatusCode},
-        response::IntoResponse,
-    };
     // This layer sits on the router nested at /api/v1, which strips the
     // prefix from the request URI; the public path is the original one.
     let original = request
@@ -2712,45 +2708,69 @@ pub(crate) async fn receiver_media(
         Some(object) => super::slow_delivery::mark(response, session, object),
         None => response,
     };
-    let actor = state.sharing.receiver_starts.by_session(session_id);
-    if actor.is_none()
-        && suffix == "control"
-        && request.method() == Method::POST
-        && request.uri().query().is_none()
-        && state
-            .sharing
-            .receiver_starts
-            .settled_acknowledgement_replies(session_id)
-    {
-        // The commit that retired this session may have lost its answer.
-        let (parts, body) = request.into_parts();
-        let Ok(bytes) = axum::body::to_bytes(body, 64 * 1024).await else {
-            return control::invalid_control_body();
+    let Some(actor) = state.sharing.receiver_starts.by_session(session_id) else {
+        let lookup = crate::media_sessions::read_media_session_route(
+            &*state.store,
+            crate::media_sessions::RouteReadSite::Verdict,
+            session,
+        );
+        return match nonowner_head(&state, session_id, suffix, request, lookup).await {
+            Ok(local) => next.run(local).await,
+            Err(response) => marked(response),
         };
-        if let Some(replay) = control::settled_acknowledgement_replay(
-            &state.sharing.receiver_starts,
-            session_id,
-            &bytes,
-        ) {
-            return replay;
+    };
+    let clock = request.extensions().get::<Budget>().copied();
+    let head = receiver_media_actor(state, actor, suffix, request);
+    marked(match clock {
+        Some(clock) => clock.receiver_head(head).await,
+        None => head.await, // DELETE keeps its existing settlement contract.
+    })
+}
+/// Discovery and relay share the viewer clock. Return the request for
+/// ordinary local playback so the downstream handler runs outside it.
+async fn nonowner_head<E>(
+    state: &AppState,
+    session_id: Uuid,
+    suffix: &str,
+    mut request: axum::extract::Request,
+    lookup: impl std::future::Future<Output = Result<Option<plurx_core::domain::MediaSessionRoute>, E>>,
+) -> Result<axum::extract::Request, axum::response::Response> {
+    use axum::{
+        http::{Method, StatusCode},
+        response::IntoResponse,
+    };
+    let clock = request.extensions().get::<Budget>().copied();
+    let resolve = async {
+        if suffix == "control"
+            && request.method() == Method::POST
+            && request.uri().query().is_none()
+            && state
+                .sharing
+                .receiver_starts
+                .settled_acknowledgement_replies(session_id)
+        {
+            // The commit that retired this session may have lost its answer.
+            let (parts, body) = request.into_parts();
+            let Ok(bytes) = axum::body::to_bytes(body, 64 * 1024).await else {
+                return Err(control::invalid_control_body());
+            };
+            if let Some(replay) = control::settled_acknowledgement_replay(
+                &state.sharing.receiver_starts,
+                session_id,
+                &bytes,
+            ) {
+                return Err(replay);
+            }
+            request = axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes));
         }
-        request = axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes));
-    }
-    if actor.is_none() {
         if suffix.is_empty()
             && request.method() == Method::DELETE
             && request.uri().query().is_none()
             && state.sharing.receiver_starts.confirmed_end(session_id)
         {
-            return StatusCode::NO_CONTENT.into_response();
+            return Err(StatusCode::NO_CONTENT.into_response());
         }
-        match crate::media_sessions::read_media_session_route(
-            &*state.store,
-            crate::media_sessions::RouteReadSite::Verdict,
-            session,
-        )
-        .await
-        {
+        match lookup.await {
             Ok(Some(route)) => {
                 // Only the explicit remote discriminant is inspected here;
                 // neither a row nor its recipe creates a playback authority.
@@ -2760,26 +2780,24 @@ pub(crate) async fn receiver_media(
                         value.get("kind").and_then(|kind| kind.as_str()) == Some("remote_source")
                     });
                 if remote {
-                    return marked(forwarding::relay_public(state, route, request).await);
+                    return Err(forwarding::relay_public(state.clone(), route, request).await);
                 }
             }
-            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            Err(_) => return Err(StatusCode::SERVICE_UNAVAILABLE.into_response()),
             Ok(None) => {}
         }
-        return next.run(request).await;
+        Ok(request)
+    };
+    match clock {
+        Some(clock) => tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(clock.0.into()) => Err(StatusCode::SERVICE_UNAVAILABLE.into_response()),
+            result = resolve => result,
+        },
+        None => resolve.await, // DELETE keeps the full settlement path.
     }
-    let clock = request.extensions().get::<Budget>().copied();
-    let head = receiver_media_actor(
-        state,
-        actor.expect("actual receiver actor"),
-        suffix,
-        request,
-    );
-    marked(match clock {
-        Some(clock) => clock.receiver_head(head).await,
-        None => head.await, // DELETE keeps its existing settlement contract.
-    })
 }
+
 /// The Source HLS resource a viewer's public B request names.
 ///
 /// A native HLS element cannot set headers, so the web player carries its
@@ -3208,6 +3226,93 @@ impl ReceiverStartRegistry {
 mod tests {
 
     use super::*;
+    #[tokio::test]
+    async fn channel_nonowner_deadline_covers_discovery_and_partial_control() {
+        use axum::{
+            body::{Body, Bytes},
+            http::{Request, StatusCode},
+        };
+        use plurx_core::domain::MediaSessionRoute;
+        let state = crate::http::source_actor_test_state();
+        let id = Uuid::new_v4();
+        let request = |method: &str, suffix: &str, body: Body| {
+            let mut request = Request::builder()
+                .method(method)
+                .uri(format!("/api/v1/hls/{id}/{suffix}"))
+                .header("x-plurx-budget-ms", "500")
+                .body(body)
+                .expect("viewer request");
+            if !suffix.is_empty() {
+                let clock =
+                    Budget::viewer(request.headers(), request.extensions(), budget::CONTROL);
+                request.extensions_mut().insert(clock);
+            }
+            request
+        };
+        let segment = || request("GET", "seg00001.m4s", Body::empty());
+        let parked = nonowner_head(
+            &state,
+            id,
+            "seg00001.m4s",
+            segment(),
+            std::future::pending::<Result<_, ()>>(),
+        );
+        let response = tokio::time::timeout(Duration::from_secs(1), parked)
+            .await
+            .expect("blocked route bounded")
+            .expect_err("route expired");
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        let route = MediaSessionRoute {
+            recovery_epoch: String::new(),
+            incarnation_id: Uuid::new_v4().to_string(),
+            session_id: id.to_string(),
+            principal: PlaybackPrincipal::LocalUser { user_id: 7 },
+            playback_id: "relay".into(),
+            request_fingerprint: "a".repeat(64),
+            owner_node_id: "other".into(),
+            owner_epoch: 1,
+            lease_expires_at_ms: 10_000,
+            state: "active".into(),
+            terminal_reason: None,
+            publication_ready_at_ms: 0,
+            recipe_json: r#"{"kind":"remote_source"}"#.into(),
+            response_json: "{}".into(),
+            produced_playable_through_ms: 0,
+            fetched_through_ms: 0,
+            media_origin_ms: 0,
+            media_sequence: 0,
+            discontinuity_sequence: 0,
+            updated_at_ms: 1,
+            drain_deadline_ms: None,
+        };
+        use futures_util::StreamExt;
+        let chunks =
+            futures_util::stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(b"{"))])
+                .chain(futures_util::stream::pending());
+        let control = request("POST", "control", Body::from_stream(chunks));
+        let deadline = control.extensions().get::<Budget>().expect("clock").0;
+        let partial = nonowner_head(&state, id, "control", control, async {
+            Ok::<_, ()>(Some(route))
+        });
+        let response = tokio::time::timeout(Duration::from_secs(1), partial)
+            .await
+            .expect("blocked control bounded")
+            .expect_err("control expired");
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(Instant::now() >= deadline);
+        for (suffix, local) in [
+            ("seg00001.m4s", segment()),
+            ("", request("DELETE", "", Body::empty())),
+        ] {
+            assert!(
+                nonowner_head(&state, id, suffix, local, async { Ok::<_, ()>(None) })
+                    .await
+                    .is_ok()
+            );
+        }
+    }
+
     /// Safari's native HLS element cannot set headers, so the web player
     /// carries its login as `?token=` on every playlist URL it fetches
     /// (`core/api.js` `tok`, `player.js` `nativeHlsResourceUrl`). A shared
