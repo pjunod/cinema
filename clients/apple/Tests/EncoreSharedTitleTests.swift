@@ -475,12 +475,21 @@ final class EncoreSharedTitleTests: XCTestCase {
                                    "original_kbps": 66000, "link_bound": true, "original_fits": false]]
         let screen = try show(7, in: films, layout: layout)
         try await wait("The remote has an Original action") { self.controls(screen)["shared:original"] != nil }
+        // Let the page finish its initial Play focus request before simulating
+        // the move to Original. A focus change revokes an in-flight preparation.
+        try await settle(0.95)
         let nav = screen.navigation
         let scope = nav.activeScope
         // This isolated home host has no sign-in or PIN presentation.
         nav.presentationBlocked = { false }
         XCTAssertTrue(nav.focusControl(scope: scope, key: "shared:original"))
-        nav.nativeControlFocus(scope: scope, key: "shared:original", focused: true)
+        // SwiftUI applies the request on the next update. A host without
+        // native focus needs the same confirmation as a focused button.
+        try await settle(0.4)
+        if nav.focusedKey != "shared:original" {
+            nav.nativeControlFocus(scope: scope, key: "shared:original", focused: true)
+        }
+        XCTAssertEqual(nav.focusedKey, "shared:original")
         let entry = try XCTUnwrap(controls(screen)["shared:original"])
         XCTAssertNil(entry.admission())
         let before = nav.context
