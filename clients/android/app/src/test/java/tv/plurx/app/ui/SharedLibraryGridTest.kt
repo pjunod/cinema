@@ -38,7 +38,6 @@ import java.net.InetSocketAddress
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.add
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -217,18 +216,13 @@ class SharedLibraryGridTest {
         Session.origin = origin; Session.token = "viewer"
         vm.setLibraryPresentation(presentation)
         InstrumentationRegistry.getInstrumentation().setInTouchMode(touch)
-        val projections = if (comparison == null) emptyMap() else {
-            val sample = (limitsFixture().getValue("imports") as kotlinx.serialization.json.JsonObject).getValue("maya")
-            val reply = tv.plurx.app.data.sharingJson.decodeFromJsonElement<tv.plurx.app.data.ShareLimitsReply>(sample)
-            mapOf(row.identity to CatalogueLimits(reply.effective, reply.source))
-        }
         restored.setContent {
             val input = LocalInputModeManager.current
             if (!touch) SideEffect { input.requestInputMode(InputMode.Keyboard) }
             rig.nav = rememberNavController()
             PlurxTheme(ThemeId.Marquee, comparison ?: Appearance.Dark) {
                 Surface(color = MaterialTheme.colorScheme.background) {
-                    CompositionLocalProvider(LocalViewModelStoreOwner provides process, LocalCatalogueLimits provides projections) { MainNav(vm, MutableStateFlow(null), {}, MutableStateFlow(null), {}, controller = rig.nav) }
+                    CompositionLocalProvider(LocalViewModelStoreOwner provides process) { MainNav(vm, MutableStateFlow(null), {}, MutableStateFlow(null), {}, controller = rig.nav) }
                 }
             }
         }
@@ -285,8 +279,10 @@ class SharedLibraryGridTest {
     private fun limitedGrid(mode: Appearance) {
         comparison = mode
         library(touch = true)
-        awaits("Up to 1080p · 20 Mb/s on this share")
-        awaits("4K → 1080p")
+        // No C6 projection on this receiver. Exercise the normal navigation scope.
+        assertTrue(rig.shows("Paper Lanterns"))
+        assertFalse(rig.shows("Up to 1080p · 20 Mb/s on this share"))
+        assertFalse(rig.shows("4K → 1080p"))
         keep("05-" + mode.name.lowercase())
         assertTrue("Catalogue must not consult sharing management: $privilegedReads", privilegedReads.isEmpty())
     }

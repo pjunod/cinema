@@ -273,19 +273,13 @@ class SharedTitlePageTest {
         AppViewModel::class.java.getDeclaredField("origin").apply { isAccessible = true }.set(vm, origin)
         Session.origin = origin; Session.token = "viewer"
         InstrumentationRegistry.getInstrumentation().setInTouchMode(touch)
-        // The typed refusal is only a code. Track the assigned share projection separately.
-        val catalogue = if (example == "not_offered") {
-            val defaults = tv.plurx.app.data.sharingJson.decodeFromJsonElement<tv.plurx.app.data.SharedDefaults>(limitsFixture().getValue("defaults"))
-            val source = defaults.source_default.copy(when_over_limit = "dont_offer")
-            mapOf(SharedTitles.library to CatalogueLimits(defaults.receiver_default, source))
-        } else emptyMap()
         restored.setContent {
             val input = LocalInputModeManager.current
             if (!touch) SideEffect { input.requestInputMode(InputMode.Keyboard) }
             rig.nav = rememberNavController()
             PlurxTheme(ThemeId.Marquee, appearance) {
                 Surface(color = MaterialTheme.colorScheme.background) {
-                    CompositionLocalProvider(LocalViewModelStoreOwner provides process, LocalCatalogueLimits provides catalogue) { MainNav(vm, MutableStateFlow(null), {}, MutableStateFlow(null), {}, controller = rig.nav) }
+                    CompositionLocalProvider(LocalViewModelStoreOwner provides process) { MainNav(vm, MutableStateFlow(null), {}, MutableStateFlow(null), {}, controller = rig.nav) }
                 }
             }
         }
@@ -349,7 +343,7 @@ class SharedTitlePageTest {
         until(expected) { rig.shows(expected) || rig.shows("Couldn't check right now") }
         assertTrue("$expected; asked $asked; shown ${words()}", rig.shows(expected))
         if (example == "not_offered") {
-            assertTrue(words().any { "allows up to 1080p" in it && "allow 4K or conversion" in it })
+            assertTrue(words().any { "Ask Dana to review the share limits" in it && "allow 4K" !in it })
         }
         assertTrue(sessions.isEmpty())
         keep("$number-" + if (light) "light" else "dark")

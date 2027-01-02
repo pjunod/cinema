@@ -37,12 +37,13 @@ class SharedLimitsScreenshotTest {
     private var mode by mutableStateOf(Appearance.Dark)
     private val names = listOf("maya", "tom", "alex", "dana", "rob")
     private fun id(name: String) = "11111111-1111-4111-8111-11111111111" + names.indexOf(name)
+    @Volatile private var savedDefaults: String? = null
     private fun endpoint(path: String): String {
         val key = names.firstOrNull { path.endsWith("/${id(it)}/limits") }
         val code = "0123456789abcdef"
         return when {
             key != null -> data.getValue(if ("exports" in path) "exports" else "imports").jsonObject.getValue(key).toString()
-            path.endsWith("/sharing/limits") -> data.getValue("defaults").toString()
+            path.endsWith("/sharing/limits") -> savedDefaults ?: data.getValue("defaults").toString()
             "/sharing/imports/" in path && (path.endsWith("/assignments") || path.endsWith("/libraries")) -> {
                 val uuid = path.substringBeforeLast('/').substringAfterLast('/')
                 val users = if (uuid == id("maya")) "[1,2,3]" else if (uuid == id("tom")) "[1]" else "[1,2]"
@@ -81,6 +82,9 @@ class SharedLimitsScreenshotTest {
         val http = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
         http.createContext("/") { exchange ->
             calls += exchange.requestURI.path
+            if (exchange.requestMethod == "PUT" && exchange.requestURI.path.endsWith("/sharing/limits")) {
+                savedDefaults = exchange.requestBody.bufferedReader().use { it.readText() }
+            }
             val bytes = endpoint(exchange.requestURI.path).toByteArray()
             exchange.responseHeaders.add("Content-Type", "application/json")
             exchange.sendResponseHeaders(200, bytes.size.toLong())
@@ -128,9 +132,41 @@ class SharedLimitsScreenshotTest {
     }
 
     @Test @Config(qualifiers = "sw800dp-w1280dp-h1400dp-port-mdpi")
+    fun saveDefaultsUpdatesExistingSummaryWithoutClosingTheEditor() {
+        management()
+        compose.onAllNodesWithText("Limits")[3].performScrollTo().performClick()
+        rig.await("Limits for Dana's Cinema")
+        compose.onNode(hasClickAction() and hasText("Set for this share")).performScrollTo().performClick()
+        compose.onNodeWithText("Use my default (1080p)  ▾").performScrollTo().assertExists()
+        compose.onAllNodesWithText("1080p  ▾")[0].performScrollTo().performClick()
+        compose.onNodeWithText("720p").performClick()
+        compose.onAllNodesWithText("Save limits")[0].performScrollTo().performClick()
+        rig.await("Use my default (720p)  ▾")
+        compose.onAllNodesWithText("Up to 720p").assertCountEquals(1)
+        compose.onNodeWithText("Limits for Dana's Cinema").assertExists()
+    }
+
+    @Test @Config(qualifiers = "sw800dp-w1280dp-h1400dp-port-mdpi")
+    fun summariesIncludeSingleFieldPoliciesFromTheOtherServer() {
+        rig.host { PlurxTheme(ThemeId.Classic, mode) { Surface {
+            androidx.compose.foundation.layout.Column {
+                listOf(SharedLimits(max_streams = 1), SharedLimits(allow_dv_processing = false),
+                    SharedLimits(when_over_limit = "dont_offer"), SharedLimits()).forEach { policy ->
+                    ShareLimitsSummary("Maya", false, ShareLimitsReply(effective = SharedLimits(max_height = 720),
+                        generation = 1uL, source_limits = sharingJson.encodeToJsonElement(policy)))
+                }
+            }
+        } } }
+        rig.settle()
+        for (fact in listOf("1 stream", "DV processing", "Don't offer", "No limits")) {
+            compose.onAllNodesWithText(fact).assertCountEquals(1)
+        }
+    }
+
+    @Test @Config(qualifiers = "sw800dp-w1280dp-h1400dp-port-mdpi")
     fun managementPages() {
         management()
-        capture("01", "Sharing management")
+        capture("01", "Playback limits")
         capture("03", "Libraries shared with you")
         compose.onAllNodesWithText("Limits")[4].performScrollTo().performClick()
         rig.await("Limits for Rob's Cinema")

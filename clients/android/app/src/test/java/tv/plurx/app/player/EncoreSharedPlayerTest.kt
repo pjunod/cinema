@@ -15,6 +15,8 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performTouchInput
@@ -166,7 +168,7 @@ class EncoreSharedPlayerTest {
     }
 
     private var comparison: Appearance? = null
-    private fun decision() = JsonObject(Json.parseToJsonElement(f.decision("remux")).jsonObject + mapOf(
+    private fun decision() = JsonObject(Json.parseToJsonElement(f.decision(if (comparison == null) "remux" else "transcode")).jsonObject + mapOf(
         "audio" to buildJsonArray {
             add(buildJsonObject { put("index", 1); put("codec", "eac3"); put("channels", 6); put("language", "en"); put("default", true) })
             add(buildJsonObject { put("index", 2); put("codec", "aac"); put("channels", 2); put("language", "de") })
@@ -440,15 +442,33 @@ class EncoreSharedPlayerTest {
         rig.focus("Quality")
         rig.press(Key.DirectionCenter)
         until("quality summary") { rig.shows("1080p · 12 Mb/s") }
-        assertTrue(rig.shows("Maya's Cinema allows up to 1080p, 20 Mb/s."))
+        assertTrue(rig.shows("Maya's Cinema allows up to 1080p and 20 Mb/s, without Dolby Vision."))
         repeat(4) { rig.settle() }
         keep("06-quality-" + mode.name.lowercase(), still = true)
         rig.pressBack()
         rig.focus("More")
         rig.press(Key.DirectionCenter)
         until("playback info") { rig.shows("Limited by") }
+        assertTrue(rig.shows("Method"))
+        assertTrue(rig.shows("Transcode"))
+        assertTrue(rig.shows("Reason"))
+        assertTrue(rig.shows("Maya's Cinema allows up to 1080p and 20 Mb/s, without Dolby Vision."))
         repeat(4) { rig.settle() }
         keep("06-info-" + mode.name.lowercase(), still = true)
+    }
+
+    @Test @Config(qualifiers = "w412dp-h892dp-port-mdpi")
+    fun phoneDoesNotAdvertiseAProhibitedOriginal() {
+        comparison = Appearance.Light
+        open(touch = true, appearance = Appearance.Light)
+        rig.tap("Quality")
+        until("actual phone quality choices") { rig.shows("1080p · 12 Mb/s") }
+        val blocked = compose.onNodeWithText("Original")
+        blocked.assertIsNotEnabled()
+        blocked.performTouchInput { click(center) }
+        rig.settle()
+        blocked.assertIsNotEnabled()
+        assertTrue(rig.shows("1080p · 12 Mb/s"))
     }
 
     @Test fun limitsPanelLight() = limitsPanel(Appearance.Light)

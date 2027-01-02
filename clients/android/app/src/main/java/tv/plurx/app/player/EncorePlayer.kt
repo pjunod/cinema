@@ -901,7 +901,7 @@ internal fun EncoreSharedPlayer(controller: SharedPlayerController, plan: Shared
                     EncoreReadable {
                         Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
                             Text("Playback info", color = OnBg, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-                            SharedPlaybackInfoRows(current.limitDecision(), current.linkFit(), serverName, OnBg, Muted)
+                            SharedPlaybackInfoRows(current, serverName, OnBg, Muted)
                             Text(status ?: if (direct) "Direct Play" else "Nothing reported yet", color = Muted, fontSize = 13.sp, lineHeight = 17.sp)
                         }
                     }

@@ -11,6 +11,7 @@ import org.junit.Assert.*
 import org.junit.Test
 import tv.plurx.app.data.*
 import tv.plurx.app.player.qualityFooter
+import tv.plurx.app.player.qualityRestriction
 import tv.plurx.app.player.sharedInfoRows
 import tv.plurx.app.player.sharedQualityRows
 
@@ -93,39 +94,108 @@ class SharedLimitsTest {
             limits?.let { put("limits", it) }
         }.toString())
         val legacy = decision(null)
-        assertTrue(legacy.preview("Rob", true).detail.orEmpty().contains(LegacyLimits))
-        assertEquals(LegacyLimits, sharedInfoRows(null, legacy.linkFit(), "Rob").toMap()["Limited by"])
+        assertTrue(legacy.preview("Rob", PlaybackQuality.Auto).detail.orEmpty().contains(LegacyLimits))
+        assertEquals(LegacyLimits, sharedInfoRows(legacy, "Rob").toMap()["Limited by"])
         val processing = decision(buildJsonObject {
             put("effective", buildJsonObject { put("allow_dv_processing", false) })
             put("bound_by", buildJsonObject { put("allow_dv_processing", "source") })
             put("reduced", buildJsonArray { add("dv_processing") })
         })
         assertTrue(sharedQualityRows(processing, PlaybackQuality.Auto, "Rob") {}.first { it.label == "Original" }.enabled)
-        val refusal = refusalPreview("sharing_limits_not_offered", "Dana's Cinema", SharedLimits(max_height = 1080), 2160)
+        val refusal = refusalPreview("sharing_limits_not_offered", "Dana's Cinema")
         assertEquals("Over Dana's limits", refusal.badge)
-        val unnamedCap = refusalPreview("sharing_limits_not_offered", "Dana's Cinema", height = 2160)
-        assertTrue(unnamedCap.detail.orEmpty().contains("allow 4K or conversion"))
-        assertFalse(unnamedCap.detail.orEmpty().contains("1080p"))
-        assertTrue(refusal.detail.orEmpty().contains("allow 4K or conversion"))
+        assertTrue(refusal.detail.orEmpty().contains("review the share limits"))
+        assertFalse(refusal.detail.orEmpty().contains("4K"))
+        val unknown = refusalPreview("sharing_limits_unsatisfiable", "Dana's Cinema")
+        assertTrue(unknown.refused)
+        assertFalse(unknown.detail.orEmpty().contains("Dana"))
+        assertFalse(unknown.detail.orEmpty().contains("administrator"))
+    }
+
+    @Test fun manualRequestsDoNotPredictTheGenericTranscode() {
+        val low = SharedSelection(PlaybackQuality.Q480, 1, 2)
+        val high = low.copy(quality = PlaybackQuality.Q1080)
+        assertEquals(low.decisionQuery(), high.decisionQuery())
+        val decision = sampleDecision("limited")
+        for (selection in listOf(low, high)) {
+            val preview = decision.preview("Maya", selection.quality)
+            val height = selection.controlSelection().getValue("quality").jsonObject.getValue("height").jsonPrimitive.int
+            assertEquals("Requested " + pixels(height), preview.title)
+            assertNull(preview.fit)
+            assertTrue(preview.after.isEmpty())
+            assertFalse(preview.offerOriginal)
+            assertFalse(preview.detail.orEmpty().contains("12 Mb/s"))
+        }
+    }
+
+    @Test fun originalUsesTheSameRestrictionsInBothSurfaces() {
+        val link = sampleDecision("link_bound")
+        fun altered(policy: SharedLimits, vararg fields: String) = SharedDecision.decode(buildJsonObject {
+            link.wire.forEach { (name, value) -> if (name != "limits") put(name, value) }
+            put("limits", sharingJson.encodeToJsonElement(SharedLimitDecision(policy, mapOf(
+                "max_height" to "receiver", "max_bitrate_kbps" to "source", "allow_dv_processing" to "source",
+            ), fields.toList())))
+        }.toString())
+        fun allowed(decision: SharedDecision, expected: Boolean) {
+            assertEquals(expected, decision.preview("Tom", PlaybackQuality.Auto).offerOriginal)
+            assertEquals(expected, decision.qualityRestriction(PlaybackQuality.Original, "Tom") == null)
+        }
+        allowed(altered(SharedLimits(allow_dv_processing = false), "dv_processing"), true)
+        val receiver = altered(SharedLimits(max_height = 1080))
+        allowed(receiver, false)
+        assertEquals("This server allows up to 1080p.", receiver.qualityFooter("Tom"))
+        val rate = altered(SharedLimits(max_bitrate_kbps = 20000))
+        allowed(rate, false)
+        assertEquals("Tom allows up to 20 Mb/s.", rate.qualityFooter("Tom"))
+        allowed(altered(SharedLimits(max_height = 1080, max_bitrate_kbps = 20000), "dv_processing"), false)
+    }
+
+    @Test fun visionOnlyRestrictionIsVisibleWithSatisfiedNumericCaps() {
+        val limited = sampleDecision("limited")
+        val rules = requireNotNull(limited.limitDecision())
+        val vision = SharedDecision.decode(buildJsonObject {
+            limited.wire.forEach { (name, value) -> if (name != "limits") put(name, value) }
+            put("limits", sharingJson.encodeToJsonElement(rules.copy(
+                effective = rules.effective.copy(max_height = 2160, max_bitrate_kbps = 80000), reduced = listOf("dolby_vision"))))
+        }.toString())
+        val reason = "Maya doesn't allow Dolby Vision."
+        assertEquals(reason, vision.qualityFooter("Maya"))
+        val info = sharedInfoRows(vision, "Maya").toMap()
+        assertEquals("Transcode", info["Method"])
+        assertEquals(reason, info["Reason"])
+    }
+
+    @Test fun changingDefaultsPreservesDraftGenerationAndExplicitFields() {
+        val base = SharedLimits(max_height = 1080)
+        val changed = SharedDefaults(base.copy(max_height = 720), SharedLimits(max_height = 480))
+        val row = ShareLimitsReply(effective = base, generation = 7uL)
+        assertEquals(720, row.withDefaults(changed, true).effective.max_height)
+        assertEquals(480, row.withDefaults(changed, false).effective.max_height)
+        val override = row.copy(limits = SharedLimits(max_height = 2160), effective = SharedLimits(max_height = 2160))
+        assertSame(override, override.withDefaults(null, true))
+        val refreshed = override.withDefaults(changed, true)
+        assertEquals(2160, refreshed.effective.max_height)
+        assertEquals(override.limits, refreshed.limits)
+        assertEquals(7uL, refreshed.generation)
     }
 
     @Test fun verdictAndQualityFollowDecision() {
-        val original = sampleDecision("original").preview("Rob", true)
+        val original = sampleDecision("original").preview("Rob", PlaybackQuality.Auto)
         assertTrue(original.title.contains("original"))
         assertFalse(original.offerOriginal)
         val limited = sampleDecision("limited")
-        val preview = limited.preview("Maya", true)
+        val preview = limited.preview("Maya", PlaybackQuality.Auto)
         assertTrue(preview.title.contains("1080p"))
         assertTrue(preview.badge.orEmpty().contains("Maya"))
         assertTrue(preview.detail.orEmpty().contains("Dolby Vision"))
         assertFalse(preview.offerOriginal)
         val auto = sampleDecision("link_bound")
-        assertTrue(auto.preview("Tom", true).offerOriginal)
-        assertFalse(auto.preview("Tom", false).offerOriginal)
+        assertTrue(auto.preview("Tom", PlaybackQuality.Auto).offerOriginal)
+        assertFalse(auto.preview("Tom", PlaybackQuality.Original).offerOriginal)
         assertTrue(refusalPreview("sharing_limits_not_offered", "Dana").refused)
         assertFalse(refusalPreview("sharing_share_streams_full", "Dana").refused)
-        assertFalse(sampleDecision("unmeasured").preview("Alex", true).fit!!.measured)
-        val info = sharedInfoRows(limited.limitDecision(), limited.linkFit(), "Maya").toMap()
+        assertFalse(sampleDecision("unmeasured").preview("Alex", PlaybackQuality.Auto).fit!!.measured)
+        val info = sharedInfoRows(limited, "Maya").toMap()
         assertTrue(info.getValue("Limited by").contains("Maya"))
         assertTrue(info.getValue("Link from sharer").contains("38 Mb/s"))
         var changes = 0
@@ -133,7 +203,7 @@ class SharedLimitsTest {
         val blocked = choices.first { it.label.startsWith("Original") }
         assertFalse(blocked.enabled)
         assertTrue(blocked.detail.orEmpty().contains("4K Dolby Vision 78 Mb/s"))
-        assertEquals("Maya allows up to 1080p, 20 Mb/s.", limited.qualityFooter("Maya"))
+        assertEquals("Maya allows up to 1080p and 20 Mb/s, without Dolby Vision.", limited.qualityFooter("Maya"))
         assertTrue(choices.first().detail.orEmpty().contains("1080p · 12 Mb/s"))
         assertFalse(choices.any { it.label.contains("1440p") || it.label.startsWith("4K") })
         assertTrue(info.getValue("Limited by").contains("This server (none)"))

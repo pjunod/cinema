@@ -107,6 +107,21 @@ internal fun SharedSharingManagementScreen(onBack: () -> Unit) {
         Text("Sharing management", style = MaterialTheme.typography.headlineMedium)
         if (draft == null) Text("Sharing authorization changed or was refused. Leave and reopen management.")
         else {
+            Text("Private network", style = MaterialTheme.typography.titleLarge)
+            Text("Connect this server's Tailscale account once. The API key is encrypted on this server and never shared with recipients.")
+            TextButton(onClick = { uriHandler.openUri("https://login.tailscale.com/admin/settings/keys") }) { Text("Create a Tailscale user API key") }
+            OutlinedTextField(value = networkDraft?.invitation ?: "", onValueChange = { networkSecrets.edit(invitation = it) }, label = { Text("Tailscale API key") }, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
+            Button(enabled = !busy && !networkDraft?.invitation.isNullOrEmpty(), onClick = { scope.launch {
+                val requested = networkSecrets.snapshot() ?: return@launch
+                networkSecrets.clear(requested.revision)
+                run { client -> client.authorizeNetwork(requested.invitation); client.requireCurrent(); message = "Tailscale account connected on this Cinema server." }
+            } }) { Text("Connect Tailscale account") }
+            if (networkWaiting) {
+                networkReasons.forEach { Text(it) }
+                Text(if (networkLinks.isEmpty()) (if (networkReasons.isEmpty()) "Cinema authorized the Tailscale connection with the saved API key. " else "") + "Import continues automatically when it can connect." else "Authorize with the Tailscale account used by the importing Cinema server. Import continues automatically.")
+                networkLinks.forEach { share -> TextButton(onClick = { uriHandler.openUri(share.url) }) { Text("Authorize connection to ${share.fqdn}") } }
+                TextButton(onClick = { networkWaiting = false; networkLinks = emptyList() }) { Text("Cancel connection") }
+            }
             PlaybackDefaults(entry, onSaved = { defaults = it })
             Text("Libraries shared with you", style = MaterialTheme.typography.titleLarge)
             Text("From other Cinemas. Choose who on this server can watch each one.")
@@ -174,21 +189,6 @@ internal fun SharedSharingManagementScreen(onBack: () -> Unit) {
                 require(cursor !in cursors); val page = client.exports(cursor); client.requireCurrent()
                 if (secrets.snapshot() != null && nextExport == cursor) { cursors += cursor; val known = exports.map { it.grant.id }.toSet(); exports += page.rows.filter { it.grant.id !in known }; nextExport = page.next?.takeUnless { it in cursors } }
             } } }) { Text("Load more recipients") } }
-            Text("Private network", style = MaterialTheme.typography.titleLarge)
-            Text("Connect this server's Tailscale account once. The API key is encrypted on this server and never shared with recipients.")
-            TextButton(onClick = { uriHandler.openUri("https://login.tailscale.com/admin/settings/keys") }) { Text("Create a Tailscale user API key") }
-            OutlinedTextField(value = networkDraft?.invitation ?: "", onValueChange = { networkSecrets.edit(invitation = it) }, label = { Text("Tailscale API key") }, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
-            Button(enabled = !busy && !networkDraft?.invitation.isNullOrEmpty(), onClick = { scope.launch {
-                val requested = networkSecrets.snapshot() ?: return@launch
-                networkSecrets.clear(requested.revision)
-                run { client -> client.authorizeNetwork(requested.invitation); client.requireCurrent(); message = "Tailscale account connected on this Cinema server." }
-            } }) { Text("Connect Tailscale account") }
-            if (networkWaiting) {
-                networkReasons.forEach { Text(it) }
-                Text(if (networkLinks.isEmpty()) (if (networkReasons.isEmpty()) "Cinema authorized the Tailscale connection with the saved API key. " else "") + "Import continues automatically when it can connect." else "Authorize with the Tailscale account used by the importing Cinema server. Import continues automatically.")
-                networkLinks.forEach { share -> TextButton(onClick = { uriHandler.openUri(share.url) }) { Text("Authorize connection to ${share.fqdn}") } }
-                TextButton(onClick = { networkWaiting = false; networkLinks = emptyList() }) { Text("Cancel connection") }
-            }
             Text("Invitations", style = MaterialTheme.typography.titleLarge)
             Text("Select this server's movie/show libraries. An invitation grants no access until the recipient's pairing code is explicitly approved.")
             libraries.forEach { library ->

@@ -55,7 +55,9 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -262,9 +264,14 @@ internal fun EncoreSheet(title: String, tabs: List<EncorePanelTab>, onClose: () 
             choices.forEach { choice ->
                 androidx.compose.runtime.key(tab, choice.key) {
                     EncoreSheetRow(
-                        choice.label, choice.detail, choice.selected,
-                        menu.action("$tab:${choice.key}", choice.label) { choice.activate().also { if (!many && it == RemoteOutcome.Applied) menu.close() } },
-                    ) { menu.physicalInput(); choice.activate(); if (!many) menu.close() }
+                        choice.label, choice.detail, choice.selected, enabled = choice.enabled,
+                        modifier = menu.action("$tab:${choice.key}", choice.label) {
+                            if (!choice.enabled) RemoteOutcome.Unavailable else choice.activate().also { if (!many && it == RemoteOutcome.Applied) menu.close() }
+                        },
+                    ) {
+                        menu.physicalInput()
+                        if (choice.activate() == RemoteOutcome.Applied && !many) menu.close()
+                    }
                 }
             }
             if (choices.isEmpty()) tabs[tab].note?.let { Text(it, color = Muted, fontSize = 14.sp, modifier = Modifier.padding(12.dp)) }
@@ -275,16 +282,25 @@ internal fun EncoreSheet(title: String, tabs: List<EncorePanelTab>, onClose: () 
 
 /** One line of a sheet: what it does or is, more about it, and a tick on the current choice. */
 @Composable
-internal fun EncoreSheetRow(label: String, detail: String?, chosen: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) = Row(
+internal fun EncoreSheetRow(
+    label: String, detail: String?, chosen: Boolean, modifier: Modifier = Modifier,
+    enabled: Boolean = true, onClick: () -> Unit,
+) = Row(
     modifier.fillMaxWidth().clip(encoreCorner()).background(if (chosen) SurfaceHi else SurfaceColor)
-        .semantics { selected = chosen }
-        .clickable(role = Role.Button, onClick = onClick)
+        .semantics(mergeDescendants = true) {
+            selected = chosen
+            if (!enabled) {
+                disabled()
+                role = Role.Button
+            }
+        }
+        .then(if (enabled) Modifier.clickable(role = Role.Button, onClick = onClick) else Modifier)
         .heightIn(min = 56.dp).padding(horizontal = 12.dp, vertical = 8.dp),
     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp),
 ) {
     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
-        Text(label, color = OnBg, fontSize = 15.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold)
+        Text(label, color = if (enabled) OnBg else Muted, fontSize = 15.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold)
         detail?.let { Text(it, color = Muted, fontSize = 13.sp, lineHeight = 17.sp) }
     }
-    if (chosen) Icon(Icons.Filled.Check, contentDescription = null, tint = Accent, modifier = Modifier.size(22.dp))
+    if (chosen) Icon(Icons.Filled.Check, contentDescription = null, tint = if (enabled) Accent else Muted, modifier = Modifier.size(22.dp))
 }

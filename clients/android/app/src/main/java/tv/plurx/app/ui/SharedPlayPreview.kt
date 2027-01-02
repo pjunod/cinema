@@ -14,6 +14,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.CancellationException
 import tv.plurx.app.data.*
 import tv.plurx.app.player.PreplayTracks
+import tv.plurx.app.player.qualityRestriction
 import tv.plurx.app.ui.components.TvTextButton
 
 internal fun SharedLimitDecision.explanation(server: String): String {
@@ -39,7 +40,11 @@ internal fun SharedLimitDecision.explanation(server: String): String {
         val cap = amounts.joinToString(" and ", prefix = "up to ").takeIf { amounts.isNotEmpty() }
         val excluding = denied.joinToString(" or ", prefix = "without ").takeIf { denied.isNotEmpty() }
         val rule = listOfNotNull(cap, excluding).joinToString(", ")
-        if (rule.isEmpty()) "$who sets this limit." else "$who allows $rule."
+        when {
+            rule.isEmpty() -> "$who sets this limit."
+            cap == null -> "$who doesn't allow " + denied.joinToString(" or ") + "."
+            else -> "$who allows $rule."
+        }
     }
 }
 
@@ -68,26 +73,28 @@ internal data class PlayPreview(
     val tvSummary: String? = null,
 )
 
-internal fun refusalPreview(code: String?, server: String, policy: SharedLimits? = null, height: Int? = null): PlayPreview {
+internal fun refusalPreview(code: String?, server: String): PlayPreview {
     val who = server.removeSuffix("'s Cinema").removeSuffix("’s Cinema")
     return when (code) {
         "sharing_share_streams_full" -> PlayPreview("Couldn't check right now", "Share busy",
             "All streams on this share are in use. Try again when a stream finishes or ask the sharer to allow more streams.")
-        "sharing_limits_not_offered" -> {
-            val cap = policy?.max_height
-            val resolution = if (cap != null && height != null && height > cap) " allows up to ${pixels(cap)} and" else ""
-            val request = height?.takeIf { it in 1..65535 }?.let(::pixels) ?: "this title"
-            PlayPreview("Can't play on this share", "Over $who's limits",
-                "$server$resolution does not convert titles that are over its limits. Ask $who to allow $request or conversion for your share.", refused = true)
-        }
+        // C5 supplies a refusal code without a binding field, amount or (for unsatisfiable) party.
+        "sharing_limits_not_offered" -> PlayPreview("Can't play on this share", "Over $who's limits",
+            "$server does not convert titles over its limits. Ask $who to review the share limits or enable conversion.", refused = true)
         "sharing_limits_unsatisfiable" -> PlayPreview("Can't play on this share", "Playback limits",
-            "$server can't produce a version within the limits. Ask the sharer or this server's administrator to raise the limits.", refused = true)
+            "No version fits the current limits. Try a different version of this title.", refused = true)
         else -> PlayPreview("Couldn't check right now")
     }
 }
 
-internal fun SharedDecision.preview(server: String, auto: Boolean, file: MediaFileDto? = null): PlayPreview {
+internal fun SharedDecision.preview(server: String, quality: PlaybackQuality, file: MediaFileDto? = null): PlayPreview {
     val limits = limitDecision()
+    // The decision query can force conversion but cannot name a rung. Only Start selects it.
+    quality.rungHeight?.let { height ->
+        return PlayPreview("Requested " + pixels(height), "Manual quality",
+            qualityRestriction(quality, server) ?: "The server checks this selection when playback starts.",
+            legacy = limits == null)
+    }
     val fit = linkFit()
     val reduced = limits?.reduced.orEmpty()
     val original = method != "transcode" && reduced.isEmpty() && fit?.link_bound != true
@@ -145,7 +152,8 @@ internal fun SharedDecision.preview(server: String, auto: Boolean, file: MediaFi
         if (limits == null) add(LegacyLimits)
     }
     return PlayPreview(title, badge, note.joinToString(" ").ifBlank { null }, fit,
-        auto && fit?.link_bound == true && fit.original_fits == false && reduced.isEmpty() && limits != null, originalLinkName = server.takeIf { original },
+        quality == PlaybackQuality.Auto && fit?.link_bound == true && fit.original_fits == false &&
+            limits != null && qualityRestriction(PlaybackQuality.Original, server) == null, originalLinkName = server.takeIf { original },
         before = from, after = to, path = path, reduced = reduced.isNotEmpty(), legacy = limits == null, tvSummary = linkReason)
 }
 
@@ -242,19 +250,18 @@ internal fun rememberFilePreview(
     val selection = SharedSelection(quality, tracks.audio?.toInt(), tracks.subtitle?.index?.toInt())
     val app = LocalContext.current.applicationContext
     val session = Session.playbackAuthorization().generation
-    val source = LocalCatalogueLimits.current[shared.item.library]?.source
-    val preview by key(shared, selection, session, serverName, file?.height, file?.hdr_format, source) {
+    val preview by key(shared, selection, session, serverName, file?.height, file?.hdr_format) {
         produceState<PlayPreview?>(null) {
             value = try {
                 val context = PlaybackFileContext.authenticatedDetail(shared.item, shared.file_id)
                 shared.validate(context)
                 check(Session.playbackAuthorization().generation == session)
                 val result = SharedDecisionClient.create().decision(context, app, selection.decisionQuery())
-                result.decision.preview(serverName, quality == PlaybackQuality.Auto, file)
+                result.decision.preview(serverName, quality, file)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                refusalPreview((failure as? RefusalException)?.code, serverName, policy = source, height = file?.height?.toInt())
+                refusalPreview((failure as? RefusalException)?.code, serverName)
             }
         }
     }

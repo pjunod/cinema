@@ -59,8 +59,13 @@ internal fun LimitSummary(value: SharedLimits, suffix: String? = null) {
         value.max_bitrate_kbps?.let { LimitPill(rate(it)) }
         value.allow_hdr?.let { LimitPill("HDR", !it, LimitTone.Hdr) }
         value.allow_dolby_vision?.let { LimitPill("DV", !it, LimitTone.Vision) }
-        if (value.allow_dv_processing == true) LimitPill("DV processing", tone = LimitTone.Hdr)
-        if (value.max_height == null && value.max_bitrate_kbps == null && value.allow_hdr == null && value.allow_dolby_vision == null) LimitPill("No limits")
+        value.allow_dv_processing?.let { LimitPill("DV processing", !it, LimitTone.Hdr) }
+        value.max_streams?.let { LimitPill(if (it == 1) "1 stream" else "$it streams") }
+        when (value.when_over_limit) {
+            "dont_offer" -> LimitPill("Don't offer", tone = LimitTone.Warning)
+            "convert" -> LimitPill("Convert")
+        }
+        if (value == SharedLimits()) LimitPill("No limits")
         suffix?.let { Text(it, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant) }
     }
 }
@@ -154,11 +159,31 @@ internal fun LimitFields(
 internal fun DefaultLimitFields(value: SharedDefaults, entry: FocusRequester, change: (SharedDefaults) -> Unit) {
     Text("Playback limits", style = MaterialTheme.typography.titleLarge)
     Text("Optional. Shared titles travel over the internet, so a limit can keep playback smooth. Each share can have its own.")
-    Text("When others watch your libraries", style = MaterialTheme.typography.titleMedium)
-    LimitFields(value.source_default, true, entry = entry) { change(value.copy(source_default = it)) }
-    HorizontalDivider()
-    Text("When this server watches shared libraries", style = MaterialTheme.typography.titleMedium)
-    LimitFields(value.receiver_default, false) { change(value.copy(receiver_default = it)) }
+    @Composable fun fields(source: Boolean, modifier: Modifier) {
+        Column(modifier, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            if (source) {
+                Text("When others watch your libraries", style = MaterialTheme.typography.titleMedium)
+                LimitFields(value.source_default, true, entry = entry) { change(value.copy(source_default = it)) }
+            } else {
+                Text("When this server watches shared libraries", style = MaterialTheme.typography.titleMedium)
+                LimitFields(value.receiver_default, false) { change(value.copy(receiver_default = it)) }
+            }
+        }
+    }
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        if (maxWidth >= 840.dp) {
+            Row(horizontalArrangement = Arrangement.spacedBy(20.dp)) {
+                fields(true, Modifier.weight(1f))
+                fields(false, Modifier.weight(1f))
+            }
+        } else {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                fields(true, Modifier.fillMaxWidth())
+                HorizontalDivider()
+                fields(false, Modifier.fillMaxWidth())
+            }
+        }
+    }
     Text("Applies to everyone on this server. Each person can still pick a lower Quality on their own device. The other Cinema's limits apply as well; the stricter one wins.")
 }
 
@@ -199,6 +224,15 @@ internal fun PlaybackDefaults(entry: FocusRequester, onSaved: (SharedDefaults) -
             }
         }
     }
+}
+
+internal fun SharedDefaults.forSide(source: Boolean) = if (source) source_default else receiver_default
+
+/** Only presentation inherits edits to the saved policy. PUT must use the generation the editor opened. */
+internal fun ShareLimitsReply.withDefaults(defaults: SharedDefaults?, source: Boolean): ShareLimitsReply {
+    if (defaults == null) return this
+    val base = defaults.forSide(source)
+    return copy(effective = limits?.inherit(base) ?: base)
 }
 
 @Composable
@@ -277,7 +311,7 @@ internal fun ShareLimitsRow(id: String, name: String, source: Boolean, defaults:
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             val current = row
             if (current != null) {
-                ShareLimitsSummary(name, source, current)
+                ShareLimitsSummary(name, source, current.withDefaults(defaults, source))
                 if (editing) {
                     HorizontalDivider()
                     ShareLimitsEditor(name, source, current, defaults, draft, busy, stale,
@@ -306,8 +340,9 @@ internal fun ShareLimitsEditor(
         change(if (override) draft ?: current.limits ?: SharedLimits() else null)
     }
     draft?.let { value ->
-        val base = if (source) defaults?.source_default else defaults?.receiver_default
-        LimitFields(value, source, base ?: current.effective) { if (!busy) change(it) }
+        val base = defaults?.forSide(source)
+        if (base == null) Text("Reload playback limits to see inherited values.")
+        else LimitFields(value, source, base) { if (!busy) change(it) }
     }
     Text(if (source) "Applies from the next title they start." else "Applies from the next title you start.")
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

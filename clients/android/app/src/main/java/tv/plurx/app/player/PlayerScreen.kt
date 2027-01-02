@@ -3917,7 +3917,7 @@ internal fun PlayerScreen(vm: AppViewModel, plan: tv.plurx.app.data.SharedPlayba
             if (showInfo) androidx.compose.material3.AlertDialog(
                 onDismissRequest = { showInfo = false },
                 title = { Text("Playback info") },
-                text = { SharedPlaybackInfoRows(decision.limitDecision(), decision.linkFit(), sharer) },
+                text = { SharedPlaybackInfoRows(decision, sharer) },
                 confirmButton = { androidx.compose.material3.TextButton(onClick = { showInfo = false }) { Text("Close") } },
             )
             tv.plurx.app.diagnostics.DiagnosticReportButton(category="playback")
