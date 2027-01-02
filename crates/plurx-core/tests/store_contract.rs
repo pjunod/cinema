@@ -812,6 +812,7 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "supersede_whole_file_subtitle_jobs",
     "analysis_completions_executed_by",
     "analysis_source_admission",
+    "copy_index_v3_candidates",
     // Both-backend title publication/cancellation/reprobe and priority
     // contracts in store_contract/dv_title_jobs.rs exercise these five.
     // The source-fenced FEL verdict, staleness and pre-v4 retirement
@@ -15545,7 +15546,16 @@ async fn rewind_empty_managed_subtitle_extension(client: &Client) {
 /// coordination owner before removing any of its dependencies.
 #[cfg(feature = "hiqlite-contract-tests")]
 async fn replicated_coordination_drops(client: &Client) -> Vec<String> {
-    let expected = queue_fixture::source_extensions_fixture::coordination_tail_witness();
+    // The file lookup is installed after the coordination tables. Verify
+    // its exact definition and remove it in the same transaction as its table.
+    let mut expected = queue_fixture::source_extensions_fixture::coordination_tail_witness();
+    expected.push((
+        "index".to_owned(),
+        "copy_index_v3_by_file".to_owned(),
+        "CREATE INDEX copy_index_v3_by_file ON copy_index_v3_heads(catalog_namespace,file_id)"
+            .to_owned(),
+    ));
+    expected.sort();
     let actual: Vec<_> = client
         .query_consistent(
             "SELECT type,name,sql FROM sqlite_master WHERE sql IS NOT NULL AND \
@@ -15596,6 +15606,7 @@ async fn replicated_coordination_drops(client: &Client) -> Vec<String> {
         .filter(|(kind, _, _)| kind == "trigger")
         .map(|(_, name, _)| format!(r#"DROP TRIGGER "{}""#, name.replace('"', r#""""#)))
         .collect();
+    drops.push("DROP INDEX copy_index_v3_by_file".into());
     let tables = [
         "analysis_coordination_source_interests",
         "copy_source_designation_bindings",
@@ -24797,7 +24808,10 @@ fn contract_inventory_matches_every_store_method() {
     // IDs and file paths for the duplicate-show finder. Named in MEDIA_METHODS,
     // covered on both backends by scan_identity_repair_contract. No new trait or
     // supertrait of `Store`.
-    assert_eq!(declared.len(), 737, "review the Store method count");
+    // 737 -> 738: copy_index_v3_candidates reads the shared heads for
+    // preparation. Named in BACKGROUND_JOB_METHODS and exercised by
+    // coverage_needs_a_holder_and_the_exact_observed_object_for_the_owners_head.
+    assert_eq!(declared.len(), 738, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"

@@ -1331,7 +1331,18 @@ async fn brokered_packet_probe(
     cap: usize,
     fold: Option<plurx_core::process::bounded::StdoutFold>,
 ) -> std::io::Result<plurx_core::process::bounded::Output> {
-    use plurx_core::process::{bounded, source_lifetime, ChildWork};
+    let work = crate::process_control::ChildWork::background("fragment index packet probe");
+    brokered_probe(command, timeout, cap, fold, work).await
+}
+
+async fn brokered_probe(
+    command: &mut tokio::process::Command,
+    timeout: Duration,
+    cap: usize,
+    fold: Option<plurx_core::process::bounded::StdoutFold>,
+    work: crate::process_control::ChildWork,
+) -> std::io::Result<plurx_core::process::bounded::Output> {
+    use plurx_core::process::{bounded, source_lifetime};
 
     // Only the broker URL is an input. Avoid the daemon's ambient cwd for
     // an absolute probe while preserving relative tool resolution.
@@ -1340,7 +1351,6 @@ async fn brokered_packet_probe(
     }
     let manifest = crate::producer_spawn::Descriptors::default()
         .prepare(command, crate::producer_spawn::ChildStdios::CAPTURED)?;
-    let work = ChildWork::background("fragment index packet probe");
     source_lifetime::brokered(async {
         match fold {
             Some(fold) => {
@@ -1470,12 +1480,20 @@ async fn held_source_probe_json_with_limits(
             "-show_chapters",
             input.url(),
         ]);
-        let output = metadata_probe_output(command, timeout, max_bytes, label, cancel, work).await;
-        input
-            .close_and_wait()
-            .await
-            .map_err(|error| format!("joining held probe source input: {error}"))?;
-        return String::from_utf8(output?.stdout)
+        let output =
+            brokered_metadata_probe_output(command, timeout, max_bytes, label, cancel, work).await;
+        // FFprobe can report success on an early EOF. A partial document
+        // must not turn a lost source read into a permanent media decision.
+        let interrupted = input.source_read_failed();
+        let joined = input.close_and_wait().await;
+        let output = output?;
+        joined.map_err(|error| format!("joining held probe source input: {error}"))?;
+        if interrupted {
+            return Err(HeldProbeError::Interrupted(
+                "source read interrupted during index metadata probe".to_owned(),
+            ));
+        }
+        return String::from_utf8(output.stdout)
             .map_err(|error| format!("ffprobe returned non-UTF-8 JSON: {error}").into());
     }
 
@@ -1544,6 +1562,59 @@ async fn held_source_probe_json_with_limits(
         String::from_utf8(output.stdout)
             .map_err(|error| format!("ffprobe returned non-UTF-8 JSON: {error}").into())
     }
+}
+
+/// A background index read shares the packet probe's source owner. Its child
+/// must stop with the reader, and only a verified, credited hold suspends
+/// the probe deadline. The bounded runner also reaps on cancellation.
+async fn brokered_metadata_probe_output(
+    mut command: tokio::process::Command,
+    timeout: Duration,
+    max_bytes: u64,
+    label: &'static str,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+    work: crate::process_control::ChildWork,
+) -> Result<BoundedOutput, HeldProbeError> {
+    let cap = usize::try_from(max_bytes.saturating_add(1))
+        .map_err(|error| HeldProbeError::Failed(error.to_string()))?;
+    let probe = brokered_probe(&mut command, timeout, cap, None, work);
+    let result = match cancel {
+        Some(token) => plurx_core::process::bounded::cancellable(token.clone(), probe).await,
+        None => probe.await,
+    };
+    let output = result.map_err(|error| match error.kind() {
+        std::io::ErrorKind::TimedOut => HeldProbeError::Timeout(format!(
+            "{label} timed out after {} seconds",
+            timeout.as_secs()
+        )),
+        std::io::ErrorKind::Interrupted => {
+            HeldProbeError::Interrupted(format!("{label} cancelled"))
+        }
+        _ => HeldProbeError::Failed(format!("{label}: {error}")),
+    })?;
+    // The runner drains both pipes, retaining one extra byte to distinguish
+    // exact-fit output from a truncated document. Never accept a prefix.
+    let bytes = if output.stdout.len() as u64 > max_bytes || output.stderr.len() as u64 > max_bytes
+    {
+        Err(format!(
+            "{label} exceeded its output bound of {max_bytes} bytes"
+        ))
+    } else {
+        Ok(BoundedOutput {
+            stdout: output.stdout,
+            stderr: plurx_core::process::redact_loopback_capabilities(&String::from_utf8_lossy(
+                &output.stderr,
+            ))
+            .into_bytes(),
+        })
+    };
+    held_probe_outcome(
+        label,
+        BoundedCommandOutcome {
+            status: output.status,
+            output: bytes,
+        },
+    )
 }
 
 /// [`bounded_command_output_cancellable`] for the metadata probe, keeping

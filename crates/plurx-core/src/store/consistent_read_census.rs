@@ -102,7 +102,8 @@ const CONSISTENT_READ_SITES: &[(&str, usize)] = &[
     // The trigger that settles an answered request's waiter checks its text.
     // The table of lost Dolby Vision conversions checks its committed shape:
     // one more.
-    ("hiqlite.rs", 142),
+    // The v3 per-file lookup verifies committed DDL before installation.
+    ("hiqlite.rs", 143),
     // Dispatch installation and lost-ack reconciliation share one catalog probe.
     ("hiqlite/dispatch_turns.rs", 1),
     // Two rating-cache reads and three person-owned list membership/page reads.
@@ -643,6 +644,7 @@ const NOT_A_STORE_METHOD: &[(&str, &str)] = &[
     ("binge_schema_installed", STARTUP),
     ("apply_indexes_schema_version", STARTUP),
     ("later_run_index_count", STARTUP),
+    ("has_copy_index_file_lookup", STARTUP),
     ("has_dvr_recording_airing_index", STARTUP),
     ("subtitle_translation_index_count", STARTUP),
     ("has_waiter_consumer_index", STARTUP),

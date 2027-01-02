@@ -943,6 +943,123 @@ const ARTIFACT_JSON: &str = "json_object('blob_sha256',artifact.blob_sha256,'con
 const HEAD_READABLE: &str =
     "head.state='healthy' AND head.published_generation=head.desired_generation";
 
+/// Metadata needed to ask whether a v3 copy head can serve an observed object.
+/// Both receipt versions are explicit: a sampled v2 receipt cannot authorise
+/// a shared v3 head, even on a codec whose v2 recipe accepts samples.
+#[derive(Clone, Serialize)]
+pub struct CopyIndexV3Probe {
+    pub file_id: i64,
+    pub size: i64,
+    pub mtime: i64,
+    pub object: String,
+    pub full: String,
+    pub video: String,
+}
+
+/// The exact source key alone cannot find a peer's publication. Restrict
+/// the file batch before ranking origin heads or looking for receipts.
+pub(super) const FILE_HEAD_INDEX: &str =
+    "CREATE INDEX copy_index_v3_by_file ON copy_index_v3_heads(catalog_namespace,file_id)";
+
+/// Item detail can have hundreds of parts. Probe the heads for the whole
+/// chunk in one snapshot, using only metadata. Return the candidate contract
+/// keys by input slot so the local engine can apply its own refusal list.
+/// The owner is independent of the peer limit and needs no content receipt.
+/// A different object (even one on this node) needs a current full receipt
+/// and cannot revive the object this reader quarantined.
+pub(super) async fn candidates<T: super::background_jobs::QueueSql>(
+    store: &T,
+    node: &str,
+    probes: &[CopyIndexV3Probe],
+    authoritative: bool,
+) -> Result<Vec<Vec<String>>, StoreError> {
+    use super::background_jobs::{decode, encode};
+    if probes.len() > super::FRAGMENT_INDEX_STATUS_CHUNK {
+        return Err(invalid());
+    }
+    if probes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let body = encode(&serde_json::json!({"node":node,"probes":probes}))?;
+    let sql = format!(
+        r#"WITH probes AS MATERIALIZED (
+            SELECT p.key AS slot, json_extract(p.value,'$.file_id') AS file_id,
+                json_extract(p.value,'$.size') AS size, json_extract(p.value,'$.mtime') AS mtime,
+                json_extract(p.value,'$.object') AS object_version,
+                json_extract(p.value,'$.full') AS full_version,
+                json_extract(p.value,'$.video') AS video, json_extract($1,'$.node') AS node
+            FROM json_each($1,'$.probes') p
+        ), matching AS MATERIALIZED (
+            SELECT p.slot, head.source_key, head.catalog_namespace, head.file_id,
+                head.contract_version, head.state, head.desired_generation, head.published_generation,
+                head.blob_sha256, head.contract_key, head.updated_at_ms,
+                head.origin_node_id=p.node AND head.object_version=p.object_version AS own
+            FROM copy_index_v3_heads head
+            JOIN probes p ON head.file_id=p.file_id AND head.source_size=p.size
+                AND head.source_mtime=p.mtime AND head.raw_video_identity=p.video
+            WHERE head.catalog_namespace=(SELECT value FROM settings WHERE key='instance.id')
+              AND head.contract_version={contract}
+              AND head.file_id IN (SELECT file_id FROM probes)
+        ), ranked AS (
+            SELECT head.*, row_number() OVER (
+                PARTITION BY head.slot ORDER BY head.updated_at_ms DESC,head.source_key
+            ) AS position FROM matching head WHERE {HEAD_READABLE}
+        )
+        SELECT json_array(head.slot,artifact.contract_key) AS result_json
+        FROM ranked head
+        JOIN copy_index_v3_artifacts artifact ON artifact.contract_key=head.contract_key
+          AND artifact.blob_sha256=head.blob_sha256 AND artifact.catalog_namespace=head.catalog_namespace
+          AND artifact.file_id=head.file_id AND artifact.contract_version=head.contract_version
+        JOIN probes p ON p.slot=head.slot
+        LEFT JOIN cluster_fragment_index_sources receipt ON receipt.node_id=p.node
+          AND receipt.file_id=p.file_id AND receipt.object_version=p.full_version
+          AND receipt.source_size=p.size AND receipt.source_mtime=p.mtime
+        LEFT JOIN copy_index_source_attestations proof ON proof.origin_node_id=p.node
+          AND proof.file_id=p.file_id AND proof.object_version=p.object_version
+          AND proof.source_size=p.size AND proof.source_mtime=p.mtime
+        WHERE (head.own OR (head.position<={MAX_FILE_HEADS}
+          AND artifact.source_sha256=coalesce(lower(receipt.source_sha256),proof.source_sha256)
+          AND NOT EXISTS(SELECT 1 FROM matching bad WHERE bad.slot=head.slot AND bad.own
+             AND bad.state='quarantined' AND bad.blob_sha256=head.blob_sha256)))
+          AND EXISTS(SELECT 1 FROM copy_index_v3_locations loc
+            WHERE loc.contract_key=head.contract_key AND loc.blob_sha256=head.blob_sha256
+            AND (loc.node_id=p.node OR {member}))"#,
+        contract = super::FRAGMENT_INDEX_CONTRACT,
+        member = holder_is_member("loc"),
+    );
+    let rows = store.queue_sql(sql, body, false, authoritative).await?;
+    let mut answer = vec![Vec::new(); probes.len()];
+    for row in rows {
+        let (slot, key): (usize, String) = decode(&row)?;
+        answer.get_mut(slot).ok_or_else(invalid)?.push(key);
+    }
+    Ok(answer)
+}
+
+impl super::CatalogueReader {
+    /// Display hints only. Starting playback still verifies the source and blob.
+    pub async fn copy_index_v3_candidates(
+        &self,
+        node: &str,
+        probes: &[CopyIndexV3Probe],
+    ) -> Result<Vec<Vec<String>>, StoreError> {
+        #[cfg(feature = "hiqlite-store")]
+        {
+            let local_node = node.to_owned();
+            let batch = probes.to_vec();
+            if let Some(answer) = self
+                .bounded(move |store| async move {
+                    candidates(store.as_ref(), &local_node, &batch, false).await
+                })
+                .await
+            {
+                return Ok(answer);
+            }
+        }
+        self.authority.copy_index_v3_candidates(node, probes).await
+    }
+}
+
 fn variant_body(contract_key: &str, blob_sha256: &str) -> Result<serde_json::Value, StoreError> {
     if !digest(contract_key) || !digest(blob_sha256) {
         return Err(invalid());

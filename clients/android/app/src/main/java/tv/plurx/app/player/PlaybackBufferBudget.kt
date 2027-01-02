@@ -31,17 +31,19 @@ internal fun playbackBufferTargetBytes(
 /**
  * The runway the byte budget leaves a playing player. Media3 fails a player
  * as stuck once it holds under half a second and is not loading, so the
- * exception has to open well before that: the rest of a keyframe group has
- * to arrive before the playhead does. A group at the ceiling leaves one
- * target's worth to load, and five seconds at that group's own bitrate
+ * exception has to open well before that: the rest of a fragment has to
+ * arrive before the playhead does. A fragment at the ceiling leaves one
+ * target's worth to load, and five seconds at the film's own bitrate
  * covers it. Live keeps under its four-second minimum buffer.
  */
 internal fun playbackRunwayFloorUs(live: Boolean): Long = if (live) 2_000_000L else 5_000_000L
 
 /**
  * How far a player short of its runway may load past its target: twice it.
- * On a 256 MiB heap that is 64 MiB, a ten-second keyframe group at about
- * 53 Mbit/s; a larger group still ends playback. Only a player told to play
+ * On a 256 MiB heap that is 64 MiB. A larger fragment still ends playback:
+ * WandaVision S01E02 from a server that sent whole keyframe groups did, at
+ * 64.6 MiB. The server's one-second fragments keep below it
+ * unless copied sound starts seconds after the pictures. Only a player told to play
  * takes it, so with a paused successor at its own target the two hold at
  * most three targets, three eighths of the heap.
  */

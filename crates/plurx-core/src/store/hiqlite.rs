@@ -2869,6 +2869,7 @@ impl HiqliteAuthStore {
                 super::analysis_history_sweep::VERSION,
             ))
         },
+        |store, admission, _| Box::pin(store.install_copy_index_file_lookup(admission)),
         |store, admission, _| Box::pin(store.install_dvr_recording_airing_index(admission)),
         |store, admission, _| Box::pin(store.install_subtitle_translation_indexes(admission)),
         |store, admission, _| Box::pin(store.install_waiter_consumer_index(admission)),
@@ -6460,6 +6461,40 @@ impl HiqliteAuthStore {
         result?;
         Err(StoreError::Migration(
             "activity later-run index install did not settle".into(),
+        ))
+    }
+
+    async fn has_copy_index_file_lookup(&self) -> Result<bool, StoreError> {
+        let rows = self
+            .client()
+            // authority: the committed catalog decides whether the index must be installed.
+            .query_consistent_map::<CountRow, _>(
+                "has_copy_index_file_lookup",
+                "SELECT count(*) AS count FROM sqlite_master WHERE type='index' AND sql=$1",
+                params!(super::copy_index_v3::FILE_HEAD_INDEX),
+            )
+            .await?;
+        Ok(matches!(rows.as_slice(), [row] if row.count == 1))
+    }
+
+    async fn install_copy_index_file_lookup(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        admit_schema_migration(admission)?;
+        if self.has_copy_index_file_lookup().await? {
+            return Ok(());
+        }
+        let sql = super::copy_index_v3::FILE_HEAD_INDEX;
+        validate_sql(sql)?;
+        admit_schema_migration(admission)?;
+        let installed = self.schema_migration_transaction([(sql, params!())]).await;
+        if self.has_copy_index_file_lookup().await? {
+            return Ok(());
+        }
+        installed?;
+        Err(StoreError::Migration(
+            "shared copy head index install did not settle".into(),
         ))
     }
 

@@ -270,48 +270,60 @@ pub async fn status(
 
     let probe = state.store.get_file_probe_json(id).await?;
     let chapters = super::dto::chapters_from_probe_json(probe.as_deref());
-    let mut playback = if !crate::copyseg::supports(file.video_codec.as_deref()) {
-        fact(
+    let unavailable = || fact("unknown", "File is missing or changed since its last scan");
+    let playback = match object_version {
+        None => unavailable(),
+        Some(_) if !crate::copyseg::supports(file.video_codec.as_deref()) => fact(
             "unsupported",
             "This codec uses another playback route; a VOD copy index is not applicable",
-        )
-    } else {
-        let identities = crate::fragindex::video_identities(
-            &file,
-            probe.as_deref(),
-            crate::ffmpeg::has_dovi_rpu().await,
-            state.transcode.dv_convert_enabled().await,
-        );
-        let mut ready = 0;
-        let mut refused = Vec::new();
-        for video in &identities {
-            let identity = crate::fragindex::identity_for(&file, *video);
-            if state.store.fragment_index(id, &identity).await?.is_some()
-                || state.transcode.cluster_index_available(&file, *video).await
-            {
-                ready += 1;
-            } else if let Some(outcome) = state.store.fragment_index_outcome(id, &identity).await? {
-                refused.push(outcome);
+        ),
+        Some(version) => {
+            let identities = crate::fragindex::video_identities(
+                &file,
+                probe.as_deref(),
+                crate::ffmpeg::has_dovi_rpu().await,
+                state.transcode.dv_convert_enabled().await,
+            );
+            let version = crate::fragment_index_cluster::copy_object_version(&file, version);
+            let lookups: Vec<_> = identities
+                .iter()
+                .map(|video| (&file, *video, version.clone()))
+                .collect();
+            let shared = state
+                .transcode
+                .cluster_index_availability(&state.catalogue, &lookups)
+                .await;
+            let mut ready = 0;
+            let mut refused = Vec::new();
+            for (video, available) in identities.iter().zip(shared) {
+                let identity = crate::fragindex::identity_for(&file, *video);
+                if available || state.store.fragment_index(id, &identity).await?.is_some() {
+                    ready += 1;
+                } else if let Some(outcome) =
+                    state.store.fragment_index_outcome(id, &identity).await?
+                {
+                    refused.push(outcome);
+                }
             }
-        }
-        if !identities.is_empty() && ready == identities.len() {
-            fact(
-                "ready",
-                "VOD HLS indexes are ready for every required delivery route",
-            )
-        } else if let Some((terminal, reason)) =
-            super::browse::index_refusal_summary(&refused, crate::state::clock_ms())
-        {
-            fact(if terminal { "attention" } else { "pending" }, reason)
-        } else {
-            analysis_fact(
-                &history,
-                "fragment_index",
+            if !identities.is_empty() && ready == identities.len() {
                 fact(
-                    "pending",
-                    format!("{ready} of {} delivery routes prepared", identities.len()),
-                ),
-            )
+                    "ready",
+                    "VOD HLS indexes are ready for every required delivery route",
+                )
+            } else if let Some((terminal, reason)) =
+                super::browse::index_refusal_summary(&refused, crate::state::clock_ms())
+            {
+                fact(if terminal { "attention" } else { "pending" }, reason)
+            } else {
+                analysis_fact(
+                    &history,
+                    "fragment_index",
+                    fact(
+                        "pending",
+                        format!("{ready} of {} delivery routes prepared", identities.len()),
+                    ),
+                )
+            }
         }
     };
     let annotation = state
@@ -338,8 +350,7 @@ pub async fn status(
         )
     };
     if !current {
-        playback = fact("unknown", "File is missing or changed since its last scan");
-        markers = playback.clone();
+        markers = unavailable();
     }
 
     let metadata_fact = if item.artwork_error.is_some() {
