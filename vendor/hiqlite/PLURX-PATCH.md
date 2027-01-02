@@ -1,7 +1,7 @@
 # Vendored Hiqlite 0.14.0
 
 This directory is the crates.io `hiqlite` 0.14.0 package, licensed under
-Apache-2.0. Plurx carries forty-eight patches for clustered deployments. An
+Apache-2.0. Plurx carries forty-nine patches for clustered deployments. An
 upstream release can retire the sixteen generic bugs and the one dependency-only
 constraint. Thirty-one patches encode Plurx policies.
 
@@ -59,6 +59,7 @@ made-up URL and prevents the fork from being declared fully tracked.
 | 46 | A sharing membership outcome is judged on metrics that show it applied | plurx policy | — | Never; the outcome check belongs to Plurx's sharing membership intents. Retire it with them. |
 | 47 | A retried promotion finishes one that stopped between its two entries | generic bug | pending M6 | Upstream release completes an applied joint configuration when `become_member` is asked again for a node that already votes in it. |
 | 48 | A promotion proposes only the node it adds | generic bug | pending M6 | Upstream release adds a voter as a delta, or refuses while another node's removal is half done. |
+| 49 | The write-ahead log is checkpointed off the apply path and its file is kept | plurx policy | — | Never; Plurx bounds the wait of a leader proof behind one apply. Retire it once upstream checkpoints outside the writer and keeps the log file. |
 
 - `NodeConfig` selects the local node by `Node::id` and rejects duplicate ids.
   Raft ids are durable identities, so a roster such as `1, 3` is valid when an
@@ -894,12 +895,28 @@ patch description remains the historical/local contract; row 19 stays
   `a_promotion_does_not_return_the_vote_an_interrupted_removal_took` test
   covers it.
   Files: `src/helpers.rs`, `src/network/management.rs`.
+- SQLite's automatic checkpoint no longer runs inside an apply, and the log
+  file is no longer cut back to 16 KiB after each one. On a disk kept busy by
+  other processes the kernel made those writes wait, so statements of a few
+  hundred steps took 1.1 to 1.5 seconds and every leader proof behind them
+  timed out. The writer's commit hook now wakes a second connection on its own
+  thread at the same 4,000 pages, and the kept file is overwritten instead of
+  allocated again. The writer checkpoints inline only from 64,000 pages, in
+  case the other thread's passes fail, and a log file over 8,000 pages is still
+  cut back. Either change alone left stalls over 100 ms in all four runs of a
+  loaded benchmark; both together left none.
+  The tests in `checkpointer.rs` cover the handover, the reuse, the inline
+  bound and the close.
+  Files: `src/store/state_machine/sqlite/checkpointer.rs`, and
+  `src/store/state_machine/sqlite/mod.rs`,
+  `src/store/state_machine/sqlite/state_machine.rs` and
+  `src/store/state_machine/sqlite/writer.rs`.
 
 Remove this vendor when both halves of its exit hold. First, the rows an
 upstream release can retire (rows 1, 8, 9, 10, 11, 17, 18, 19, 26, 28, 32, 34, 36, 41, 43, 47 and 48: the
 `generic bug` and `dependency-only` kinds) have met their drop conditions in
 releases Plurx has upgraded to. Second, none of the `plurx policy` rows
-(rows 2, 3, 4, 5, 6, 7, 12, 13, 14, 15, 16, 20, 21, 22, 23, 24, 25, 27, 29, 30, 31, 33, 35, 37, 38, 39, 40, 42, 44, 45 and 46)
+(rows 2, 3, 4, 5, 6, 7, 12, 13, 14, 15, 16, 20, 21, 22, 23, 24, 25, 27, 29, 30, 31, 33, 35, 37, 38, 39, 40, 42, 44, 45, 46 and 49)
 still needs a patch. Their drop condition is `Never` by design (ARCHITECTURE §7 decision 10), so no
 upstream release retires them on its own: a policy row leaves only when
 upstream offers a way to express it without patching this source, or when the
