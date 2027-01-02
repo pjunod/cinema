@@ -681,8 +681,13 @@ fn an_unreadable_recovery_memory_lets_the_trial_run_but_never_grants_after_it() 
             recovery_admission(Evidence::Unavailable(reason), AdmissionStage::BeforeTrial),
             Ok(Admission::Unproven)
         );
-        assert!(
-            recovery_admission(Evidence::Unavailable(reason), AdmissionStage::AfterTrial).is_err()
+        let failure = recovery_admission(Evidence::Unavailable(reason), AdmissionStage::AfterTrial)
+            .expect_err("unreadable evidence cannot authorize playback");
+        assert_eq!(
+            matches!(failure, AdmissionFailure::RecoveryDeadline(_)),
+            reason.is_deadline(),
+            "{}",
+            reason.label()
         );
     }
     assert!(recovery_admission(Evidence::Rejected, AdmissionStage::BeforeTrial).is_err());
@@ -815,6 +820,7 @@ pub(in crate::http::hls) enum PeerAnswer {
     Staged,
     /// The worker ran the trial and could not produce the recipe.
     RecipeUnverified,
+    RecoveryDeadline,
     /// The worker had no room after all.
     Refused,
     /// The attempt failed and its close was never confirmed.
@@ -839,6 +845,9 @@ impl PeerStage for AnsweringPeers<'_> {
             .push(workers.iter().map(|peer| peer.node_id.clone()).collect());
         match &self.answer {
             PeerAnswer::Staged => Ok(super::super::preparation::PreparationStageOutcome::Staged),
+            PeerAnswer::RecoveryDeadline => Err(DeferredFelPeerFailure::RecoveryDeadline(
+                "deadline_route_read".into(),
+            )),
             PeerAnswer::RecipeUnverified => {
                 assert!(recipe_unverified(Some("processed_recipe_unverified")));
                 run.recipe_refused(workers[0].worker);
@@ -1354,7 +1363,7 @@ fn an_unreadable_recovery_memory_names_the_read_that_missed() {
         ProcessedRecoveryEvidence as Evidence, RecoveryUnavailable,
     };
     // A deadline names the read it cut, and keeps the deadline wording.
-    let Err(deadline) = recovery_admission(
+    let Err(AdmissionFailure::RecoveryDeadline(deadline)) = recovery_admission(
         Evidence::Unavailable(RecoveryUnavailable::DeadlineSourceIdentity),
         AdmissionStage::AfterTrial,
     ) else {
@@ -1366,7 +1375,7 @@ fn an_unreadable_recovery_memory_names_the_read_that_missed() {
         "{deadline}"
     );
     // An answered miss is not called a deadline.
-    let Err(answered) = recovery_admission(
+    let Err(AdmissionFailure::Refused(answered)) = recovery_admission(
         Evidence::Unavailable(RecoveryUnavailable::RouteLeaseExpired),
         AdmissionStage::AfterTrial,
     ) else {

@@ -2107,10 +2107,7 @@ where
                 proven_before = false;
             }
             Err(reason) => {
-                tracing::warn!(target: "plurxd::http::hls", session = %session, %reason,
-                    "processed upgrade not admitted before its trial; the ordinary session keeps playing");
-                run.skipped(&reason);
-                return "admission_refused";
+                return reason.finish(run);
             }
         }
     }
@@ -2372,6 +2369,9 @@ where
                             return "not_staged";
                         }
                         Err(error) => {
+                            if let DeferredFelPeerFailure::RecoveryDeadline(reason) = error {
+                                return AdmissionFailure::RecoveryDeadline(reason).finish(run);
+                            }
                             if matches!(error, DeferredFelPeerFailure::TooLate) {
                                 // A peer with room is still to be asked, also
                                 // when this node never fits the trial.
@@ -2445,8 +2445,7 @@ where
             )
             .await
             {
-                run.skipped(&reason);
-                return "admission_refused";
+                return reason.finish(run);
             }
         }
         let cancellation = pending.cancellation_token();
@@ -2539,10 +2538,7 @@ where
         )
         .await
         {
-            tracing::warn!(target: "plurxd::http::hls", session = %session, %reason,
-                "processed upgrade not admitted; the ordinary session keeps playing");
-            run.skipped(&reason);
-            return "admission_refused";
+            return reason.finish(run);
         }
     }
     if let Err(reason) = trial_proved_production(&candidate) {
@@ -2703,6 +2699,8 @@ pub(in crate::http::hls) enum DeferredFelPeerFailure {
     TooLate,
     /// An earlier attempt may still hold a peer's capacity.
     EarlierAttemptOpen,
+    /// The coordinator timed out reading its own playback evidence.
+    RecoveryDeadline(String),
     AdmissionRefused(String),
     Unverified(String),
 }
@@ -2730,6 +2728,7 @@ impl DeferredFelPeerFailure {
                 "An earlier attempt at a peer has not finished closing.",
                 "the previous deferred FEL request is neither closed nor expired",
             ),
+            Self::RecoveryDeadline(detail) => ("Recovery evidence will be checked again.", detail),
             Self::AdmissionRefused(detail) => {
                 ("An eligible peer also refused FEL admission.", detail)
             }
@@ -2919,7 +2918,11 @@ async fn ask_peers(
             workers: &workers,
         })
         .await;
-    if answer.is_err() && !pending.cancelled() {
+    if answer
+        .as_ref()
+        .is_err_and(|error| !matches!(error, DeferredFelPeerFailure::RecoveryDeadline(_)))
+        && !pending.cancelled()
+    {
         run.peers_failed(&workers);
     }
     answer
@@ -3150,11 +3153,12 @@ async fn stage_remote_fel_after_capacity_refusal(
                     deadline,
                 )
                 .await
-                .map_err(|error| {
-                    if !pending.cancelled() {
+                .inspect_err(|error| {
+                    if !pending.cancelled()
+                        && !matches!(error, DeferredFelPeerFailure::RecoveryDeadline(_))
+                    {
                         run.peer_failed(peer);
                     }
-                    DeferredFelPeerFailure::Unverified(error)
                 });
             }
             Err(failure) => {
@@ -3188,7 +3192,7 @@ async fn stage_verified_remote_fel(
     prepared: super::create::AdaptiveOriginPrepared,
     requested_ms: i64,
     deadline: tokio::time::Instant,
-) -> Result<super::preparation::PreparationStageOutcome, String> {
+) -> Result<super::preparation::PreparationStageOutcome, DeferredFelPeerFailure> {
     let ready = async {
         let (start, end) = prepared
             .prepared_window_ms
@@ -3225,9 +3229,16 @@ async fn stage_verified_remote_fel(
             AdmissionStage::AfterTrial,
         )
         .await
-        // This playback's own evidence is against the recipe that worker
-        // makes, however much capacity it has, or could not be read.
-        .inspect_err(|_| run.recipe_refused(worker))?;
+        // A local deadline says nothing about the worker's recipe or capacity.
+        .map_err(|failure| match failure {
+            AdmissionFailure::RecoveryDeadline(reason) => {
+                DeferredFelPeerFailure::RecoveryDeadline(reason)
+            }
+            AdmissionFailure::Refused(reason) => {
+                run.recipe_refused(worker);
+                DeferredFelPeerFailure::Unverified(reason)
+            }
+        })?;
         let verified_entry = requested_ms..end;
         let (rendezvous_ms, _) = tokio::time::timeout_at(
             deadline,
@@ -3354,17 +3365,49 @@ pub(in crate::http) fn link_admission(
     }
 }
 
+/// A missed read cannot authorize a switch. Only a fresh attempt can
+/// establish that the same viewer still owns an admissible recipe.
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::http) enum AdmissionFailure {
+    RecoveryDeadline(String),
+    Refused(String),
+}
+
+impl AdmissionFailure {
+    fn finish(self, run: &UpgradeRun) -> &'static str {
+        match self {
+            Self::RecoveryDeadline(reason) => {
+                tracing::info!(target: "plurxd::http::hls", %reason,
+                    "processed upgrade awaits a fresh recovery check");
+                STORE_UNAVAILABLE
+            }
+            Self::Refused(reason) => {
+                tracing::warn!(target: "plurxd::http::hls", session = %run.session_id, %reason,
+                    "processed upgrade not admitted; the ordinary session keeps playing");
+                run.skipped(&reason);
+                "admission_refused"
+            }
+        }
+    }
+}
+
+impl From<String> for AdmissionFailure {
+    fn from(reason: String) -> Self {
+        Self::Refused(reason)
+    }
+}
+
 /// How one recovery-memory read bears on a processed recipe at one stage.
 pub(in crate::http) fn recovery_admission(
     evidence: super::candidate_recovery::ProcessedRecoveryEvidence,
     stage: AdmissionStage,
-) -> Result<Admission, String> {
+) -> Result<Admission, AdmissionFailure> {
     use super::candidate_recovery::ProcessedRecoveryEvidence as Evidence;
     match (evidence, stage) {
         (Evidence::Admissible, _) => Ok(Admission::Proven),
-        (Evidence::Rejected, _) => {
-            Err("this playback's recovery evidence rejects the processed recipe".into())
-        }
+        (Evidence::Rejected, _) => Err(AdmissionFailure::Refused(
+            "this playback's recovery evidence rejects the processed recipe".into(),
+        )),
         (Evidence::Unavailable(reason), AdmissionStage::BeforeTrial) => {
             crate::playback_control::record_processed_recovery_unavailable(reason, false);
             Ok(Admission::Unproven)
@@ -3376,10 +3419,15 @@ pub(in crate::http) fn recovery_admission(
             } else {
                 ""
             };
-            Err(format!(
+            let detail = format!(
                 "this playback's recovery evidence for the processed recipe could not be read{cut} ({})",
                 reason.label()
-            ))
+            );
+            Err(if reason.is_deadline() {
+                AdmissionFailure::RecoveryDeadline(detail)
+            } else {
+                AdmissionFailure::Refused(detail)
+            })
         }
     }
 }
@@ -3417,7 +3465,7 @@ async fn admit_processed_candidate(
     route: &MediaSessionRoute,
     candidate: &plurx_core::playback::candidate::QualityCandidate,
     stage: AdmissionStage,
-) -> Result<Admission, String> {
+) -> Result<Admission, AdmissionFailure> {
     let advisory = crate::media_pool::create_stage_deadline(std::time::Duration::from_millis(500));
     let network = intent.network.as_ref();
     // Recovery memory is keyed by the viewer's network identity. Without one
@@ -3475,7 +3523,7 @@ async fn admit_processed_candidate(
     if super::create::processed_candidate_kept(&admitted, candidate).is_some() {
         Ok(admission)
     } else {
-        Err("Auto's link evidence for this playback does not admit the processed candidate's bitrate".into())
+        Err(AdmissionFailure::Refused("Auto's link evidence for this playback does not admit the processed candidate's bitrate".into()))
     }
 }
 

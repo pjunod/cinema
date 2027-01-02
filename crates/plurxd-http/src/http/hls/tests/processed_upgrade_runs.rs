@@ -1554,6 +1554,20 @@ impl FullNode {
     }
 }
 
+#[tokio::test]
+async fn a_recovery_read_deadline_leaves_the_same_peer_eligible_on_the_next_exchange() {
+    use super::processed_upgrade::tests::PeerAnswer;
+    let dir = crate::test_tempdir().expect("state dir");
+    let node = FullNode::new(dir.path(), "peer-recovery-deadline").await;
+    node.advertise("a-peer", uuid::Uuid::new_v4(), 0).await;
+    node.play_to(30_000).await;
+    assert_eq!(node.exchange(PeerAnswer::RecoveryDeadline).await, Some("store_unavailable"));
+    assert_eq!(node.exchange(PeerAnswer::Staged).await, Some("staged"));
+    assert_eq!(node.asked(), [["a-peer"], ["a-peer"]]);
+    assert_eq!(node.local_trials(), 1);
+    super::processed_upgrade::cancel_for_session(&node.session);
+}
+
 /// The node is out of threads. The upgrade waits while every peer is busy,
 /// spends no second trial on that, and goes to the peer that becomes free;
 /// the viewer's status follows.
