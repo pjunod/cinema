@@ -821,11 +821,7 @@ impl PeerConnection {
                 .ready()
                 .await
                 .map_err(|_| PeerError::Unavailable)?;
-            let response = self
-                .sender
-                .send_request(request)
-                .await
-                .map_err(|_| PeerError::Unavailable)?;
+            let response = self.live_exchange(request, false).await?;
             let status = response.status();
             let retry_after = response.headers().get(header::RETRY_AFTER).cloned();
             let bytes = axum::body::to_bytes(
@@ -1378,10 +1374,7 @@ impl PeerConnection {
                 .ready()
                 .await
                 .map_err(|_| PeerError::Unavailable)?;
-            self.sender
-                .send_request(request)
-                .await
-                .map_err(|_| PeerError::Unavailable)
+            self.live_exchange(request, range.is_some()).await
         })
         .await
         .map_err(|_| PeerError::Unavailable)??;
@@ -1514,6 +1507,7 @@ pub(super) mod resource_tests {
                 port: 443,
                 spki_sha256: "a".repeat(64),
             });
+            peer.persistence = range.is_some();
             let mut headers = self.headers.clone();
             let total = self.total;
             tokio::spawn(async move {
@@ -1815,6 +1809,82 @@ pub(super) mod resource_tests {
             server,
         )
     }
+    #[tokio::test]
+    async fn shared_persistence_handshake_and_truncated_playlist() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for negotiated in [false, true] {
+            let (mut peer, mut server) = wire_peer().await;
+            peer.verified_endpoint = Some(Endpoint {
+                ipv4: "100.64.0.1".parse().unwrap(),
+                ipv6: None,
+                ts_fqdn: "source.fixture.ts.net".into(),
+                port: 443,
+                spki_sha256: "a".repeat(64),
+            });
+            let (session, known, _, mut headers) = fixture();
+            let expected = SharingIdentity {
+                server_id: session.reference.server_id,
+                catalogue_epoch: session.reference.catalogue_epoch,
+                created_at_ms: 0,
+            };
+            let features = if negotiated {
+                vec![persistence::FEATURE]
+            } else {
+                vec![]
+            };
+            let identity =
+                json!({"server_id":expected.server_id, "catalogue_epoch":expected.catalogue_epoch,
+                "protocol_min":1,"protocol_max":1,"features":features,"name":"fixture"})
+                .to_string();
+            let resource =
+                plurx_core::sharing_resources::SharingHlsResource::parse("index.m3u8").unwrap();
+            headers.remove("etag");
+            headers.insert("cinemashare-resource", resource.as_str().parse().unwrap());
+            headers.insert(
+                "content-type",
+                HeaderValue::from_static("application/vnd.apple.mpegurl"),
+            );
+            let serving = tokio::spawn(async move {
+                let mut request = [0; 4096];
+                let n = server.read(&mut request).await.unwrap();
+                assert!(std::str::from_utf8(&request[..n])
+                    .unwrap()
+                    .starts_with("GET /sharing/v1/identity "));
+                server.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{identity}",identity.len()).as_bytes()).await.unwrap();
+                let n = server.read(&mut request).await.unwrap();
+                let text = std::str::from_utf8(&request[..n]).unwrap();
+                assert_eq!(
+                    text.contains("x-plurx-receiver-persistence: v1"),
+                    negotiated
+                );
+                let mut reply = "HTTP/1.1 200 OK\r\n".to_owned();
+                for (name, value) in headers.iter() {
+                    reply.push_str(&format!("{}: {}\r\n", name, value.to_str().unwrap()));
+                }
+                reply.push_str("\r\n#EXTM3U\n");
+                server.write_all(reply.as_bytes()).await.unwrap();
+                server.shutdown().await.unwrap();
+            });
+            peer.verify_identity(&expected).await.unwrap();
+            let contact = persistence::Contact::default();
+            peer.observe_answers(&contact);
+            let result = peer
+                .file_resource(
+                    &Secret::from_cleartext("fixture credential"),
+                    &"b".repeat(64),
+                    &session,
+                    &known,
+                    &resource,
+                )
+                .await;
+            serving.await.unwrap();
+            assert!(contact.last_authenticated_at().is_some());
+            assert!(contact.last_progress_at().is_none());
+            // T2 bounds both legacy and negotiated playlist bodies.
+            assert!(matches!(result, Err(PeerError::Unavailable)));
+        }
+    }
+
     #[tokio::test]
     async fn sharing_resource_http_429_preserves_bounded_retry_and_other_refusals() {
         for (status, retry_after, expected) in [
@@ -2622,11 +2692,7 @@ impl PeerConnection {
                 .ready()
                 .await
                 .map_err(|_| PeerError::Unavailable)?;
-            let response = self
-                .sender
-                .send_request(request)
-                .await
-                .map_err(|_| PeerError::Unavailable)?;
+            let response = self.live_exchange(request, false).await?;
             let status = response.status();
             let retry_after = response.headers().get(header::RETRY_AFTER).cloned();
             let bytes = axum::body::to_bytes(

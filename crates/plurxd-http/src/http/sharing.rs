@@ -196,7 +196,20 @@ async fn peer_fallback(uri: Uri) -> ApiError {
         failure(StatusCode::NOT_FOUND, "sharing_not_found")
     }
 }
-async fn peer_guard(
+#[path = "shared_answer.rs"]
+pub(super) mod answer;
+
+async fn peer_guard(state: State<AppState>, request: Request<Body>, next: Next) -> Response {
+    let negotiated = answer::negotiated(&request);
+    let response = guarded_peer_request(state, request, next).await;
+    if negotiated {
+        answer::project(response).await
+    } else {
+        response
+    }
+}
+
+async fn guarded_peer_request(
     State(state): State<AppState>,
     mut request: Request<Body>,
     next: Next,
@@ -1109,6 +1122,8 @@ pub(crate) fn peer_error_code(error: &crate::sharing_client::PeerError) -> &'sta
         PeerError::Unavailable
         | PeerError::Rejected(_)
         | PeerError::Busy { .. }
+        | PeerError::LiveTerminal(_)
+        | PeerError::LiveRetry(_)
         | PeerError::StartNotPrepared { .. }
         | PeerError::StartNotYet { .. }
         | PeerError::DolbyVisionUnsupported

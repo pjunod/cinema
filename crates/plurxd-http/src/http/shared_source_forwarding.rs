@@ -1359,6 +1359,10 @@ fn is_unassigned_retarget(body: &[u8]) -> bool {
         })
 }
 
+// This field travels inside the authenticated member reply only. It never
+// comes from an inbound request or crosses the external peer boundary.
+const OWNER_TERMINAL: &str = "x-plurx-member-status-terminal";
+
 fn decode_control(body: &[u8]) -> Result<Response, ApiError> {
     let reply: ControlReply = serde_json::from_slice(body).map_err(|_| unavailable())?;
     let status = StatusCode::from_u16(reply.status).map_err(|_| unavailable())?;
@@ -1399,14 +1403,45 @@ fn decode_control(body: &[u8]) -> Result<Response, ApiError> {
     } else {
         None
     };
+    // Older members have no marker. Their settled receipt is positive
+    // evidence, while an unresolved cleanup body alone proves nothing.
+    let cleanup = (status == StatusCode::OK)
+        .then(|| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .flatten()
+        .filter(|v| v.get("incarnation_id").is_some() && v.get("confirmation_id").is_none());
     let mut response = Response::new(Body::from(bytes));
     *response.status_mut() = status;
+    if let Some(facts) = cleanup {
+        use crate::sharing_client::persistence::Terminal;
+        let marker = reply
+            .headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(OWNER_TERMINAL))
+            .map(|(_, v)| v.as_str());
+        match (facts["state"].as_str(), marker) {
+            (Some("settled" | "unresolved"), Some("superseded")) => {
+                response.extensions_mut().insert(Terminal::Superseded);
+            }
+            (Some("settled"), _) | (Some("unresolved"), Some("ended")) => {
+                response.extensions_mut().insert(Terminal::Ended);
+            }
+            (Some("unresolved"), _) => {
+                response
+                    .extensions_mut()
+                    .insert(crate::http::sharing::answer::UnresolvedStatus);
+            }
+            _ => {}
+        }
+    }
     if let Some(code) = code {
         response
             .extensions_mut()
             .insert(crate::http::error::ApiErrorCode::new(code));
     }
     for (name, value) in reply.headers {
+        if name.eq_ignore_ascii_case(OWNER_TERMINAL) {
+            continue;
+        }
         let name = axum::http::HeaderName::try_from(name).map_err(|_| unavailable())?;
         let value = axum::http::HeaderValue::try_from(value).map_err(|_| unavailable())?;
         response.headers_mut().append(name, value);
@@ -2074,8 +2109,9 @@ async fn pack_control(response: Response, deadline: Instant) -> Result<Vec<u8>, 
 }
 
 fn encode_control(parts: axum::http::response::Parts, bytes: Bytes) -> Result<Vec<u8>, ApiError> {
-    let headers: Vec<_> = end_to_end(&parts.headers)
+    let mut headers: Vec<_> = end_to_end(&parts.headers)
         .iter()
+        .filter(|(name, _)| name.as_str() != OWNER_TERMINAL)
         .map(|(name, value)| {
             Ok((
                 name.to_string(),
@@ -2083,6 +2119,16 @@ fn encode_control(parts: axum::http::response::Parts, bytes: Bytes) -> Result<Ve
             ))
         })
         .collect::<Result<_, ApiError>>()?;
+    if let Some(code) = parts
+        .extensions
+        .get::<crate::sharing_client::persistence::Terminal>()
+    {
+        // Older ingress decoders relay every header except hop-by-hop
+        // fields. Nominate the marker inside the signed envelope so their
+        // existing end_to_end filter also removes it.
+        headers.push(("connection".to_owned(), OWNER_TERMINAL.to_owned()));
+        headers.push((OWNER_TERMINAL.to_owned(), code.code().to_owned()));
+    }
     if headers.len() > 64 {
         return Err(unavailable());
     }
@@ -3058,6 +3104,38 @@ mod tests {
         assert!(remote_operation_allowed(&pending, Operation::Status));
         assert!(!remote_operation_allowed(&pending, Operation::Resources));
     }
+    #[test]
+    fn shared_review_old_ingress_keeps_signed_status_marker_private() {
+        use crate::sharing_client::persistence::Terminal;
+        for terminal in [Terminal::Ended, Terminal::Superseded] {
+            let (mut parts, _) = Response::new(Body::empty()).into_parts();
+            parts.extensions.insert(terminal);
+            parts.headers.insert("x-ordinary", "kept".parse().unwrap());
+            let wire = encode_control(
+                parts,
+                Bytes::from_static(br#"{"state":"unresolved","incarnation_id":"fixture"}"#),
+            )
+            .unwrap();
+            // The base decoder appends every signed header, then only
+            // applies the ordinary hop-by-hop filter.
+            let reply: ControlReply = serde_json::from_slice(&wire).unwrap();
+            let mut headers = HeaderMap::new();
+            for (key, value) in reply.headers {
+                headers.append(
+                    axum::http::HeaderName::try_from(key).unwrap(),
+                    value.parse().unwrap(),
+                );
+            }
+            let legacy = end_to_end(&headers);
+            assert_eq!(legacy["x-ordinary"], "kept");
+            assert!(!legacy.contains_key(OWNER_TERMINAL));
+            assert!(!legacy.contains_key("connection"));
+            let current = decode_control(&wire).unwrap();
+            assert_eq!(current.extensions().get::<Terminal>(), Some(&terminal));
+            assert_eq!(current.headers(), &legacy);
+        }
+    }
+
     #[tokio::test]
     async fn signed_control_projection_preserves_complete_body_and_headers() {
         let original = Response::builder()

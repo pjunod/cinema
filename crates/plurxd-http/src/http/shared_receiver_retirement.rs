@@ -57,7 +57,8 @@ impl RetirementStep {
             | PeerError::SourceRefused { .. }
             | PeerError::SourceFailed { .. }
             | PeerError::Busy { .. }
-            | PeerError::StartNotPrepared { .. }
+            | PeerError::LiveTerminal(_) | PeerError::LiveRetry(_)
+        | PeerError::StartNotPrepared { .. }
         | PeerError::StartNotYet { .. }
             | PeerError::Rejected(_) => Self::Retry,
         }

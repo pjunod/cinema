@@ -292,6 +292,13 @@ pub(super) async fn receiver_effective_body(
         }
     }
     let current = current_reference(state, headers, &input.reference).await;
+    // A failed live proof must not become a cleanup-only lookup at the
+    // remote owner. It could not answer a live request.
+    let current = if path.ends_with("/status") && super::super::sharing::answer::affirmed(headers) {
+        Ok(current?)
+    } else {
+        current
+    };
     // Header interpretation follows the existing exact current grant check.
     let ready = current.is_ok() && receiver_presentation::authenticated_receiver_ready(headers);
     let dolby_vision =
@@ -1351,6 +1358,13 @@ pub(super) async fn assignment_end_uses_registered_driver(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct PublicationRefusal(pub(super) crate::transcode::source_actor::RefusalPersistence);
 impl PublicationRefusal {
+    pub(super) fn live_answer(self, headers: &HeaderMap) -> ApiError {
+        if !self.is_transient() && super::super::sharing::answer::affirmed(headers) {
+            ApiError::typed(StatusCode::GONE, "session_ended", "Shared playback ended")
+        } else {
+            self.into()
+        }
+    }
     pub(super) fn is_transient(self) -> bool {
         self.0 == crate::transcode::source_actor::RefusalPersistence::Transient
     }

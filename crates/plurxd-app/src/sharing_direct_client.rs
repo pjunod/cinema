@@ -73,10 +73,7 @@ impl PeerConnection {
                 .ready()
                 .await
                 .map_err(|_| PeerError::Unavailable)?;
-            self.sender
-                .send_request(request)
-                .await
-                .map_err(|_| PeerError::Unavailable)
+            self.live_exchange(request, true).await
         })
         .await
         .map_err(|_| PeerError::Unavailable)??;

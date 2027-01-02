@@ -450,7 +450,7 @@ pub(super) async fn published_reply(
         .await
         .map_err(|refusal| PublishedRefusal {
             transient: refusal.is_transient(),
-            answer: refusal.into(),
+            answer: refusal.live_answer(headers.raw_headers()),
         })?;
     let (start, guard) = owned
         .actor
@@ -554,6 +554,16 @@ pub(super) async fn direct_bytes(
     if !owned.actor.is_direct() {
         return Err(SourceStartFailure::Unsupported.response());
     }
+    #[cfg(test)]
+    let deadline = if state
+        .source_http_starts
+        .expire_direct_open
+        .swap(false, std::sync::atomic::Ordering::AcqRel)
+    {
+        std::time::Instant::now()
+    } else {
+        deadline
+    };
     let opened = owned
         .actor
         .open_direct(deadline)
@@ -572,7 +582,9 @@ pub(super) async fn direct_bytes(
     }
     let guard = std::sync::Arc::new(guard);
     let method = demand.method();
-    super::ingress::publication_allowed(&state, &owned.assignment).await?;
+    super::ingress::publication_allowed(&state, &owned.assignment)
+        .await
+        .map_err(|e| e.live_answer(&headers))?;
     let plan = plan_file_range(&demand.headers().map_err(|_| invalid())?, &method, length);
     let (status, planned) = file_range_head(plan, length, mime);
     let body_length = planned_body_length(plan, &method, length);

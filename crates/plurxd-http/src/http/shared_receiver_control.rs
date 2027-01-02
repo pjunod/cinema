@@ -86,14 +86,16 @@ impl ReceiverStartActor {
         let lifetime: Arc<dyn Send + Sync> = self.0.bodies.reserve()?;
         let actor = self.clone();
         let state = state.clone();
+        let wait = budget::SourceWait::default();
+        wait.attach();
         tokio::spawn(async move {
             let custody = lifetime.clone();
             let result = tokio::time::timeout_at(
                 deadline.into(),
-                actor.shared_vod_status_owned(&state, lifetime, deadline),
+                actor.shared_vod_status_owned(&state, lifetime, deadline, &wait),
             )
             .await
-            .unwrap_or(Err(ReceiverStartError::PeerUnavailable));
+            .unwrap_or_else(|_| Err(wait_timeout(&wait)));
             drop(custody);
             result
         })
@@ -106,29 +108,38 @@ impl ReceiverStartActor {
         state: &AppState,
         lifetime: Arc<dyn Send + Sync>,
         deadline: Instant,
+        wait: &budget::SourceWait,
     ) -> Result<SharedVodStatus, ReceiverStartError> {
         let (_, _, received) = self.current_delivery_attachment(state).await?;
-        let mut peer = self
-            .channel(state, &received)
-            .status(self.channel_request(lifetime, deadline))
+        let mut peer = wait
+            .during(
+                self.channel(state, &received)
+                    .status(self.channel_request(lifetime, deadline)),
+            )
             .await
-            .map_err(peer_failure)?;
+            .map_err(|error| self.dial_failure(error))?;
         let known = received
             .lineage()
             .map_err(|_| ReceiverStartError::Unresolved)?;
-        let receipt = peer
-            .file_vod_status(
+        self.observe_peer(&mut peer);
+        let receipt = wait
+            .during(peer.file_vod_status(
                 &received.credential,
                 &received.viewer_hash,
                 &self.0.peer_session,
                 &known,
-            )
-            .await
-            .map_err(|_| ReceiverStartError::Unresolved)?;
+            ))
+            .await;
+        if let Err(error) = &receipt {
+            self.observe_terminal(state, error)?;
+        }
+        let receipt = receipt.map_err(|error| live_failure(peer.answer_persistence(), error));
         // Source IO can park; the original login and exact binding must still
         // hold before any observation reaches the client.
         self.current_delivery_attachment(state).await?;
-        Ok(receipt.into_status())
+        let status = receipt?.into_status();
+        self.0.contact.session_progress();
+        Ok(status)
     }
 
     /// Translate one current-rendition exchange onto the Source tuple. Once
@@ -146,14 +157,16 @@ impl ReceiverStartActor {
         let state = state.clone();
         let tuple = tuple.clone();
         let request = request.clone();
+        let wait = budget::SourceWait::default();
+        wait.attach();
         tokio::spawn(async move {
             let custody = lifetime.clone();
             let result = tokio::time::timeout_at(
                 deadline.into(),
-                actor.shared_control_owned(&state, &tuple, &request, lifetime, deadline),
+                actor.shared_control_owned(&state, &tuple, &request, lifetime, deadline, &wait),
             )
             .await
-            .unwrap_or(Err(ReceiverStartError::PeerUnavailable));
+            .unwrap_or_else(|_| Err(wait_timeout(&wait)));
             drop(custody);
             result
         })
@@ -168,6 +181,7 @@ impl ReceiverStartActor {
         request: &ControlRequestV1,
         lifetime: Arc<dyn Send + Sync>,
         deadline: Instant,
+        wait: &budget::SourceWait,
     ) -> Result<SharedControlAnswer, ReceiverStartError> {
         // The Source-facing steps below that answer `control_unavailable`
         // name themselves here, as Start and status already do.
@@ -184,26 +198,49 @@ impl ReceiverStartActor {
             .lineage()
             .map_err(|_| ReceiverStartError::Unresolved)?;
         let forwarded = translate_to_source(request, &received)?;
-        let mut peer =
-            self.channel(state, &received)
-                .control(self.channel_request(
+        let mut peer = wait
+            .during(self.channel(state, &received).control(
+                self.channel_request(
                     lifetime,
                     deadline.min(
                         Instant::now() + crate::sharing::control_wire::SOURCE_CONTROL_PEER_BUDGET,
                     ),
-                ))
-                .await
-                .map_err(peer_failure)
-                .inspect_err(refused("verified_peer"))?;
-        let receipt = peer
-            .file_control(
+                ),
+            ))
+            .await
+            .map_err(|error| self.dial_failure(error))
+            .inspect_err(refused("verified_peer"))?;
+        self.observe_peer(&mut peer);
+        let receipt = wait
+            .during(peer.file_control(
                 &received.credential,
                 &received.viewer_hash,
                 &self.0.peer_session,
                 &known,
                 &forwarded,
-            )
+            ))
             .await;
+        // A validated HTTP 200 control receipt can itself end this exact
+        // session. Seal it before a lease wait or a viewer timeout can
+        // discard that evidence. Only the closed refusal is returned here.
+        let receipt = match receipt.map(|receipt| receipt.into_outcome()) {
+            Ok(Err(refusal))
+                if matches!(
+                    refusal.code,
+                    SharedControlRefusalCode::SessionEnded | SharedControlRefusalCode::OwnerLost
+                ) =>
+            {
+                self.begin_retirement(
+                    Arc::new(state.clone()),
+                    plurx_core::sharing_receiver_retirement::ReceiverRetirementReason::Revoked,
+                );
+                return Ok(SharedControlAnswer::Refused(refusal));
+            }
+            other => other,
+        };
+        if let Err(error) = &receipt {
+            self.observe_terminal(state, error)?;
+        }
         self.current_delivery_attachment(state)
             .await
             .inspect_err(refused("attachment_recheck"))?;
@@ -224,18 +261,37 @@ impl ReceiverStartActor {
             }
             Err(error) => {
                 super::log_source_peer_failure("control", "control_exchange", error);
+                if peer.answer_persistence()
+                    || matches!(error, crate::sharing_client::PeerError::Unavailable)
+                {
+                    return Err(live_failure(peer.answer_persistence(), error));
+                }
                 return Ok(SharedControlAnswer::Refused(SharedControlRefusal {
                     code: SharedControlRefusalCode::Unavailable,
                     retry_after_ms: Some(500),
                 }));
             }
         };
-        Ok(match receipt.into_outcome() {
-            Ok(response) => SharedControlAnswer::Accepted(Box::new(
-                rebind_to_receiver(response, tuple, request)
-                    .ok_or(ReceiverStartError::Unresolved)?,
-            )),
+        Ok(match receipt {
+            Ok(response) => {
+                let rebound = rebind_to_receiver(response, tuple, request)
+                    .ok_or(ReceiverStartError::Unresolved)?;
+                self.0.contact.session_progress();
+                SharedControlAnswer::Accepted(Box::new(rebound))
+            }
             Err(refusal) => {
+                if peer.answer_persistence()
+                    && matches!(
+                        refusal.code,
+                        SharedControlRefusalCode::Unavailable
+                            | SharedControlRefusalCode::OwnerTransition
+                    )
+                {
+                    return Err(ReceiverStartError::LiveRetry(LiveRetry {
+                        pending: false,
+                        retry_after_ms: refusal.retry_after_ms.unwrap_or(1000).clamp(1, 10000),
+                    }));
+                }
                 // Fences and rate limits are the protocol working; the rest
                 // say the Source could not serve control at all.
                 if matches!(
@@ -622,6 +678,9 @@ pub(super) async fn receiver_status(
     };
     let status = match actor.shared_vod_status(&state, deadline).await {
         Ok(status) => status,
+        Err(ReceiverStartError::PeerUnavailable) => return retry_response(LiveRetry::RECONNECTING),
+        Err(ReceiverStartError::LiveRetry(retry)) => return retry_response(retry),
+        Err(ReceiverStartError::LiveTerminal(_)) => return actor.source_ended(state),
         Err(ReceiverStartError::Capacity) => return StatusCode::TOO_MANY_REQUESTS.into_response(),
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
@@ -742,6 +801,9 @@ pub(super) async fn receiver_control(
         .await
     {
         Ok(answer) => answer,
+        Err(ReceiverStartError::PeerUnavailable) => return retry_response(LiveRetry::RECONNECTING),
+        Err(ReceiverStartError::LiveRetry(retry)) => return retry_response(retry),
+        Err(ReceiverStartError::LiveTerminal(_)) => return actor.source_ended(state),
         Err(ReceiverStartError::Capacity) => SharedControlAnswer::Refused(SharedControlRefusal {
             code: SharedControlRefusalCode::RateLimited,
             retry_after_ms: Some(500),
@@ -800,20 +862,7 @@ pub(super) async fn receiver_control(
                 )
             }
         }
-        SharedControlAnswer::Refused(refusal) => {
-            if matches!(
-                refusal.code,
-                SharedControlRefusalCode::SessionEnded | SharedControlRefusalCode::OwnerLost
-            ) {
-                // The Source session is gone; B's relay retires through its
-                // one owner and confirmed End.
-                actor.begin_retirement(
-                    state,
-                    plurx_core::sharing_receiver_retirement::ReceiverRetirementReason::Revoked,
-                );
-            }
-            refusal_response(&refusal, &tuple)
-        }
+        SharedControlAnswer::Refused(refusal) => refusal_response(&refusal, &tuple),
         SharedControlAnswer::Unsupported => control_error(
             StatusCode::UNPROCESSABLE_ENTITY,
             "shared_control_unsupported",
@@ -841,7 +890,7 @@ pub(super) async fn receiver_control(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::playback_control::{ControlBootstrap, PROTOCOL_V1};
 
@@ -855,7 +904,7 @@ mod tests {
         }
     }
 
-    fn request(tuple: &ReceiverTuple) -> ControlRequestV1 {
+    pub(in super::super) fn request(tuple: &ReceiverTuple) -> ControlRequestV1 {
         use crate::playback_control as pc;
         ControlRequestV1 {
             intent: None,

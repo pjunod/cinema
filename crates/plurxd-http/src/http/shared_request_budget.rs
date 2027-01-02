@@ -2,7 +2,13 @@
 //! Body progress is governed independently by the relay's idle rule.
 use axum::http::{Extensions, HeaderMap};
 use plurxd_app::sharing_client::REQUEST_BUDGET_HEADER;
-use std::time::{Duration, Instant};
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
 
 pub(super) const MEDIA: Duration = Duration::from_secs(8);
 pub(super) const DIRECT: Duration = crate::transcode::source_actor::SOURCE_RESOURCE_WINDOW;
@@ -39,6 +45,36 @@ impl MemberHop {
 #[derive(Clone, Copy)]
 pub(super) struct Budget(pub Instant);
 
+// One viewer waits on at most one Source open before the response head.
+// Joined viewers have separate deadlines but observe the same open. Only
+// the phase flag crosses tasks, never custody or a cancellation handle.
+tokio::task_local! {
+    static VIEWER_OPEN: std::cell::OnceCell<SourceWait>;
+}
+
+#[derive(Clone, Default)]
+pub(super) struct SourceWait(Arc<AtomicBool>);
+
+impl SourceWait {
+    pub(super) fn attach(&self) {
+        // Forwarded requests and body reopens have no viewer head timer.
+        let _ = VIEWER_OPEN.try_with(|slot| slot.set(self.clone()));
+    }
+
+    pub(super) fn active(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    pub(super) async fn during<T>(&self, io: impl std::future::Future<Output = T>) -> T {
+        self.0.store(true, Ordering::Release);
+        let result = io.await;
+        // Clear before the authority recheck. If the open itself times out,
+        // retain its last phase for the waiters racing the same deadline.
+        self.0.store(false, Ordering::Release);
+        result
+    }
+}
+
 fn provided(headers: &HeaderMap) -> Option<Duration> {
     let mut values = headers.get_all(REQUEST_BUDGET_HEADER).iter();
     let first = values.next()?;
@@ -71,11 +107,19 @@ impl Budget {
         head: impl std::future::Future<Output = axum::response::Response>,
     ) -> axum::response::Response {
         use axum::response::IntoResponse;
-        tokio::select! {
-            biased;
-            _ = tokio::time::sleep_until(self.0.into()) => axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response(),
-            response = head => response,
-        }
+        VIEWER_OPEN.scope(std::cell::OnceCell::new(), async move {
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(self.0.into()) => {
+                    if VIEWER_OPEN.with(|slot| slot.get().is_some_and(SourceWait::active)) {
+                        super::shared_receiver_playback::retry_response(crate::sharing_client::persistence::LiveRetry::RECONNECTING)
+                    } else {
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response()
+                    }
+                },
+                response = head => response,
+            }
+        }).await
     }
     pub(super) fn source(headers: &HeaderMap, extensions: &Extensions) -> Option<Self> {
         // The Receiver already subtracted the identity RTT. Reserve time

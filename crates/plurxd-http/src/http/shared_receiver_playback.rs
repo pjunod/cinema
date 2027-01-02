@@ -1,6 +1,7 @@
 //! B owns its relay attempt independently of HTTP waiters.
 use super::shared_request_budget::{self as budget, Budget};
 use super::{hls::StartResponse, sharing_playback_wire::project_shared_start_with_receiver};
+use crate::sharing_client::persistence::{Contact, LiveRetry};
 use crate::state::{clock_ms, AppState};
 use plurx_core::{
     domain::{MediaSessionActivation, MediaSessionRequestClaim, MEDIA_SESSION_PUBLICATION_BLOCKED},
@@ -72,6 +73,8 @@ pub(crate) enum ReceiverStartError {
     /// The Source could not be reached or was busy. Not this node's outage;
     /// the owner retries inside its lease.
     PeerUnavailable,
+    LiveRetry(LiveRetry),
+    LiveTerminal(crate::sharing_client::persistence::Terminal),
     /// This owner is already stopping or retiring; nothing to decide.
     Ending,
     Deadline,
@@ -160,6 +163,45 @@ pub(crate) fn delivery_observation<T>(
         Err(_) => SharingObservation::Revoked,
     }
 }
+/// A failed exchange after negotiation is transient unless the live
+/// decoder positively identified a terminal answer. Legacy peers retain
+/// the original status classification.
+fn live_failure(negotiated: bool, error: crate::sharing_client::PeerError) -> ReceiverStartError {
+    use crate::sharing_client::PeerError;
+    match error {
+        PeerError::LiveRetry(_) | PeerError::LiveTerminal(_) => peer_failure(error),
+        _ if negotiated => ReceiverStartError::PeerUnavailable,
+        _ => peer_failure(error),
+    }
+}
+
+fn wait_timeout(wait: &budget::SourceWait) -> ReceiverStartError {
+    if wait.active() {
+        ReceiverStartError::PeerUnavailable
+    } else {
+        ReceiverStartError::Unknown
+    }
+}
+
+pub(super) fn retry_response(retry: LiveRetry) -> axum::response::Response {
+    use axum::{
+        http::{header, StatusCode},
+        response::IntoResponse,
+    };
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [
+            (
+                header::RETRY_AFTER,
+                retry.retry_after_ms.div_ceil(1000).to_string(),
+            ),
+            (header::CACHE_CONTROL, "no-store".into()),
+        ],
+        axum::Json(serde_json::json!({"code":retry.code(), "retry_after_ms":retry.retry_after_ms})),
+    )
+        .into_response()
+}
+
 pub(super) fn resource_busy_response(retry_after_secs: u64) -> super::error::ApiError {
     super::error::ApiError::TypedRetry {
         status: axum::http::StatusCode::TOO_MANY_REQUESTS,
@@ -213,6 +255,8 @@ pub(super) fn log_source_peer_failure(
         _ => None,
     };
     let (error_class, http_status) = match error {
+        PeerError::LiveTerminal(code) => (code.code(), Some(410)),
+        PeerError::LiveRetry(retry) => (retry.code(), Some(503)),
         PeerError::Unavailable => ("unavailable", None),
         PeerError::IdentityMismatch => ("identity_mismatch", None),
         PeerError::ProtocolUnsupported => ("protocol_unsupported", None),
@@ -283,6 +327,8 @@ struct ReceiverStartInner {
     // Serialize actual owner observations with the SQL lease commit and its
     // retained-owner writeback. SQL remains the exact authority fence.
     lease_observation: tokio::sync::Mutex<()>,
+    contact: Contact,
+    persistence: std::sync::atomic::AtomicBool,
     start_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     stop: tokio_util::sync::CancellationToken,
     bodies: Arc<retirement::ReceiverBodyRegistry>,
@@ -1015,6 +1061,8 @@ impl ReceiverStartRegistry {
             fingerprint,
             state: Mutex::new(ReceiverStartState::default()),
             lease_observation: tokio::sync::Mutex::new(()),
+            contact: Contact::default(),
+            persistence: std::sync::atomic::AtomicBool::new(false),
             start_task: Mutex::new(None),
             stop: tokio_util::sync::CancellationToken::new(),
             bodies: Arc::new(retirement::ReceiverBodyRegistry::default()),
@@ -1042,6 +1090,61 @@ pub(crate) fn recipe_binds_file(
         && recipe.file_revision == reference.revision
 }
 impl ReceiverStartActor {
+    // The feature belongs to this verified connection. During a failed dial
+    // there is no new handshake, so use the session's last verified negotiation.
+    fn observe_peer(&self, peer: &mut crate::sharing_client::PeerConnection) -> bool {
+        peer.observe_answers(&self.0.contact);
+        let negotiated = peer.answer_persistence();
+        self.0
+            .persistence
+            .store(negotiated, std::sync::atomic::Ordering::Relaxed);
+        negotiated
+    }
+
+    // Record authenticated terminal evidence on the exact owner before
+    // another await. Dropping a waiter cannot retract it. No content or
+    // delivery proof is released here.
+    fn observe_terminal(
+        &self,
+        state: &AppState,
+        error: &crate::sharing_client::PeerError,
+    ) -> Result<(), ReceiverStartError> {
+        if let crate::sharing_client::PeerError::LiveTerminal(code) = error {
+            self.begin_retirement(
+                Arc::new(state.clone()),
+                plurx_core::sharing_receiver_retirement::ReceiverRetirementReason::Revoked,
+            );
+            return Err(ReceiverStartError::LiveTerminal(*code));
+        }
+        Ok(())
+    }
+
+    fn source_ended(&self, state: Arc<AppState>) -> axum::response::Response {
+        use axum::response::IntoResponse;
+        self.begin_retirement(
+            state,
+            plurx_core::sharing_receiver_retirement::ReceiverRetirementReason::Revoked,
+        );
+        super::error::ApiError::typed(
+            axum::http::StatusCode::GONE,
+            "session_ended",
+            "Shared playback ended",
+        )
+        .into_response()
+    }
+
+    fn dial_failure(&self, error: crate::sharing_client::PeerError) -> ReceiverStartError {
+        if self
+            .0
+            .persistence
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            ReceiverStartError::PeerUnavailable
+        } else {
+            peer_failure(error)
+        }
+    }
+
     /// A file asset requested under `session=` is bound when this live
     /// session plays exactly that file and its delivery attachment (original
     /// login and delivery grant) is still current. Answers the session's
@@ -1744,9 +1847,9 @@ impl ReceiverStartActor {
         self.0
             .requests
             .media
-            .open(key, deadline, async move {
+            .open(key, deadline, move |wait| async move {
                 actor
-                    .open_source_resource_owned(&state, &resource, range, lifetime, deadline)
+                    .open_source_resource_owned(&state, &resource, range, lifetime, deadline, &wait)
                     .await
             })
             .await
@@ -1762,6 +1865,7 @@ impl ReceiverStartActor {
         range: Option<plurxd_app::sharing_client::ResourceRange>,
         lifetime: Arc<dyn Send + Sync>,
         deadline: Instant,
+        wait: &budget::SourceWait,
     ) -> Result<
         (
             plurxd_app::sharing_client::SourceResourceHead,
@@ -1773,9 +1877,9 @@ impl ReceiverStartActor {
         let known = received
             .lineage()
             .map_err(|_| ReceiverStartError::Unresolved)?;
-        let opened = self
-            .channel(state, &received)
-            .resource(ChannelResource {
+        let channel = self.channel(state, &received);
+        let opened = wait
+            .during(channel.resource_with_origin(ChannelResource {
                 request: self.channel_request(lifetime, deadline),
                 credential: &received.credential,
                 viewer: &received.viewer_hash,
@@ -1783,27 +1887,48 @@ impl ReceiverStartActor {
                 known: &known,
                 resource,
                 range,
-            })
+            }))
             .await;
+        if let Err(plurxd_app::sharing_client::ResourceFailure::Response { error, .. }) = &opened {
+            self.observe_terminal(state, error)?;
+        }
+        if let Some(at) = channel.last_authenticated_at() {
+            // Other sessions can use this channel. Transport contact alone
+            // must never extend this session's progress window.
+            self.0.contact.observe_channel(at.into());
+        }
         // Source IO can park. Reobserve the original B login, exact route,
         // current binding and delivery grant before returning bytes or retry.
         self.current_delivery_attachment(state).await?;
-        opened.map_err(|error| match error {
-            crate::sharing_client::PeerError::Busy { retry_after_secs } => {
-                ReceiverStartError::ResourceBusy { retry_after_secs }
-            }
-            crate::sharing_client::PeerError::Rejected(
-                axum::http::StatusCode::UNPROCESSABLE_ENTITY,
-            ) if matches!(
-                resource.kind(),
-                plurx_core::sharing_resources::SharingHlsResourceKind::SubtitlePlaylist { .. }
-                    | plurx_core::sharing_resources::SharingHlsResourceKind::SubtitleSegment { .. }
-            ) =>
+        opened.map_err(|error| self.resource_failure(resource.kind(), error))
+    }
+
+    fn resource_failure(
+        &self,
+        kind: plurx_core::sharing_resources::SharingHlsResourceKind,
+        failure: plurxd_app::sharing_client::ResourceFailure,
+    ) -> ReceiverStartError {
+        use plurxd_app::sharing_client::{PeerError, ResourceFailure};
+        match failure {
+            ResourceFailure::Acquisition(error) => self.dial_failure(error),
+            ResourceFailure::Response {
+                error: PeerError::Busy { retry_after_secs },
+                ..
+            } => ReceiverStartError::ResourceBusy { retry_after_secs },
+            ResourceFailure::Response {
+                error: PeerError::Rejected(axum::http::StatusCode::UNPROCESSABLE_ENTITY),
+                negotiated,
+            } if negotiated
+                || matches!(
+                    kind,
+                    plurx_core::sharing_resources::SharingHlsResourceKind::SubtitlePlaylist { .. }
+                        | plurx_core::sharing_resources::SharingHlsResourceKind::SubtitleSegment { .. }
+                ) =>
             {
                 ReceiverStartError::Unsupported
             }
-            other => peer_failure(other),
-        })
+            ResourceFailure::Response { negotiated, error } => live_failure(negotiated, error),
+        }
     }
     async fn current_source_status(
         &self,
@@ -1853,8 +1978,9 @@ impl ReceiverStartActor {
             .await
             .map_err(|error| {
                 log_source_status_peer_failure("verified_peer", error);
-                peer_failure(error)
+                self.dial_failure(error)
             })?;
+        let negotiated = self.observe_peer(&mut peer);
         let known = received
             .lineage()
             .map_err(|_| {
@@ -1872,11 +1998,15 @@ impl ReceiverStartActor {
         )
         .await
         .map_err(|_| ReceiverStartError::PeerUnavailable)?
+        .inspect(|_| self.0.contact.session_progress())
         .map_err(|error| {
+            if let Err(terminal) = self.observe_terminal(state, &error) {
+                return terminal;
+            }
             log_source_status_peer_failure("status_exchange", error);
             #[cfg(test)]
             eprintln!("B real Source status exchange error={error:?}");
-            peer_failure(error)
+            live_failure(negotiated, error)
         })
     }
     fn close_dispatch(&self) {
@@ -2087,6 +2217,52 @@ impl Drop for ReceiverWaiter {
         self.actor.retire_if_abandoned(self.state.clone());
     }
 }
+// Poll one in-flight status call alongside the existing local renewal
+// clock. A temporary answer never authorizes media or delays local checks.
+async fn next_renewal<F, T>(
+    renewal: &mut tokio::time::Interval,
+    probes: &mut futures_util::stream::FuturesUnordered<F>,
+) -> Result<(), ReceiverStartError>
+where
+    F: std::future::Future<Output = Result<T, ReceiverStartError>>,
+{
+    use futures_util::StreamExt;
+    loop {
+        tokio::select! {
+            biased;
+            Some(answer) = probes.next(), if !probes.is_empty() => match answer {
+                Ok(_) | Err(ReceiverStartError::PeerUnavailable | ReceiverStartError::LiveRetry(_) | ReceiverStartError::Unknown) => {}
+                Err(error) => return Err(error),
+            },
+            _ = renewal.tick() => return Ok(()),
+        }
+    }
+}
+
+fn renewal_decision(
+    local: Result<(), ReceiverStartError>,
+    lease_expires_at_ms: i64,
+    now_ms: i64,
+    contact: &Contact,
+) -> Result<(), ReceiverStartError> {
+    match local {
+        Ok(()) => {}
+        Err(ReceiverStartError::Unknown) if lease_expires_at_ms > now_ms + 10_000 => {
+            tracing::warn!(target: "plurx::sharing", "receiver lease renewal deferred; retrying inside the lease");
+        }
+        Err(error) => return Err(error),
+    }
+    let grace =
+        Duration::from_millis(crate::transcode::source_actor::SOURCE_SESSION_LEASE_MS as u64);
+    if contact
+        .last_progress_at()
+        .is_none_or(|last| last.elapsed() >= grace)
+    {
+        return Err(ReceiverStartError::PeerUnavailable);
+    }
+    Ok(())
+}
+
 async fn run_owner(
     state: Arc<AppState>,
     entry: Arc<ReceiverStartInner>,
@@ -2572,12 +2748,10 @@ async fn run_owner(
         .sharing
         .receiver_starts
         .supersede_on_publication(&state, &entry);
-    // One Source round trip per lease period. The 30 s lease exchange is what
-    // answers "is the Source alive"; local revocation is enforced by each
-    // accepted connection's monitor and every viewer-visible byte by
-    // `open_source_resource_owned`. A faster Source-end signal has to come
-    // from the Source, never from a faster poll here. Daemon drain ends this
-    // owner so retirement can still send the Source its End.
+    // One outstanding status exchange at most. Never wait for the WAN
+    // before rechecking the login and renewing the exact local SQL lease.
+    let actor = ReceiverStartActor(entry.clone());
+    let mut probes = futures_util::stream::FuturesUnordered::new();
     let mut renewal = tokio::time::interval(Duration::from_secs(10));
     renewal.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -2591,24 +2765,16 @@ async fn run_owner(
                 ReceiverStartActor(entry.clone()).retire_if_abandoned(state.clone());
                 continue;
             }
-            _ = renewal.tick() => {}
+            result = next_renewal(&mut renewal, &mut probes) => result?,
         }
         // An uncommitted successor ends at its deadline on this same tick:
         // the owner returns and the begin wrapper withdraws it.
         if entry.prepared_expired(clock_ms()) {
             return Err(ReceiverStartError::Deadline);
         }
-        // One renewal. A store that cannot answer and a Source that cannot be
-        // reached are retried on the next tick while the lease can still be
-        // renewed; only then does the owner end, as an outage.
+        // A reader observes the old or new exact lease, never SQL's new
+        // lease paired with the retained owner's old one during writeback.
         let renewed: Result<(), ReceiverStartError> = async {
-            let actor = ReceiverStartActor(entry.clone());
-            actor
-                .current_source_status_owned(&state, connection_lifetime.clone())
-                .await?;
-            // The Source exchange above never holds this lock. A reader may
-            // observe the old or new exact lease, never SQL's new lease paired
-            // with the retained owner's old lease between commit and writeback.
             let _lease_observation = entry.lease_observation.lock().await;
             let (_, current_attachment, _) =
                 actor.current_delivery_attachment_locked(&state).await?;
@@ -2660,14 +2826,16 @@ async fn run_owner(
             Ok(())
         }
         .await;
-        match renewed {
-            Ok(()) => {}
-            Err(ReceiverStartError::Unknown | ReceiverStartError::PeerUnavailable)
-                if attachment.owner.lease_expires_at_ms > clock_ms() + 10_000 =>
-            {
-                tracing::warn!(target: "plurx::sharing", "receiver lease renewal deferred; retrying inside the lease");
-            }
-            Err(error) => return Err(error),
+        renewal_decision(
+            renewed,
+            attachment.owner.lease_expires_at_ms,
+            clock_ms(),
+            &entry.contact,
+        )?;
+        if probes.is_empty() {
+            probes.push(Box::pin(
+                actor.current_source_status_owned(&state, connection_lifetime.clone()),
+            ));
         }
     }
 }
@@ -3115,36 +3283,34 @@ pub(super) async fn receiver_media_actor(
         Err(ReceiverStartError::Capacity) => return resource_busy_response(1).into_response(),
         // Neither ends the session: the owner and the connection monitors
         // decide that through the lease and the outage grace.
-        Err(
-            ReceiverStartError::Unknown
-            | ReceiverStartError::PeerUnavailable
-            | ReceiverStartError::Ending,
-        ) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Err(ReceiverStartError::PeerUnavailable) => return retry_response(LiveRetry::RECONNECTING),
+        Err(ReceiverStartError::LiveRetry(retry)) => return retry_response(retry),
+        Err(ReceiverStartError::LiveTerminal(_)) => return actor.source_ended(state),
+        Err(ReceiverStartError::Unknown | ReceiverStartError::Ending) => {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response()
+        }
         Err(ReceiverStartError::ResourceBusy { retry_after_secs }) => {
             return resource_busy_response(retry_after_secs).into_response();
         }
-        Err(ReceiverStartError::Unsupported)
-            if matches!(
-                resource.kind(),
-                plurx_core::sharing_resources::SharingHlsResourceKind::SubtitlePlaylist { .. }
-                    | plurx_core::sharing_resources::SharingHlsResourceKind::SubtitleSegment { .. }
-            ) =>
-        {
+        Err(ReceiverStartError::Unsupported) => {
             return unsupported_resource(
                 &actor.0.intent.recipe.source_request_id.to_string(),
                 suffix,
                 request.uri().query(),
-                "subtitle_unsupported",
+                "resource_unsupported",
             );
         }
-        Err(_) => {
+        // Local authority failure, or the legacy peer refusal classification.
+        Err(ReceiverStartError::Refused(_)) => {
             actor.begin_retirement(
                 state,
                 plurx_core::sharing_receiver_retirement::ReceiverRetirementReason::Revoked,
             );
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
+        Err(_) => return retry_response(LiveRetry::RECONNECTING),
     };
+    let contact = actor.0.contact.clone();
     let opened = if supports_range {
         opened.with_resume(move |range| {
             let actor = actor.clone();
@@ -3178,6 +3344,9 @@ pub(super) async fn receiver_media_actor(
     let mut relayed =
         relay_log::Relayed::new(suffix, range, status.as_u16(), opened.length, relay_started);
     let stream = opened.body.into_data_stream().map(move |frame| {
+        if frame.as_ref().is_ok_and(|bytes| !bytes.is_empty()) {
+            contact.session_progress();
+        }
         let _writer_ownership = &guard;
         relayed.frame(&frame);
         frame
@@ -3416,6 +3585,189 @@ mod tests {
         sharing_receiver_sessions::{ReceiverProducerKind, RemoteSourceRecipe},
         store::sharing_catalogue::ReceiverCatalogueScope,
     };
+    #[tokio::test(start_paused = true)]
+    async fn shared_twenty_second_outage_recovers_and_media_renews_contact() {
+        let contact = Contact::default();
+        contact.session_progress();
+        let mut renewal = tokio::time::interval(Duration::from_secs(10));
+        renewal.tick().await;
+        let mut probes = futures_util::stream::FuturesUnordered::new();
+        let began = tokio::time::Instant::now();
+        // Two missed status exchanges. The second extends across a local
+        // renewal, so a serial WAN-then-SQL loop would miss this tick.
+        for (tick, wait) in [(10, 1), (20, 15)] {
+            probes.push(Box::pin(async move {
+                tokio::time::sleep(Duration::from_secs(wait)).await;
+                Err::<(), _>(ReceiverStartError::PeerUnavailable)
+            }));
+            next_renewal(&mut renewal, &mut probes).await.unwrap();
+            assert_eq!(began.elapsed().as_secs(), tick);
+            let now = (tick * 1000) as i64;
+            renewal_decision(Ok(()), now + 30_000, now, &contact).unwrap();
+        }
+        // Media at 20 s outlives the original contact's whole grace even
+        // with no intervening status reply.
+        contact.session_progress();
+        tokio::time::advance(Duration::from_secs(41)).await;
+        renewal_decision(Ok(()), 91_000, 61_000, &contact).unwrap();
+        tokio::time::advance(Duration::from_secs(19)).await;
+        assert_eq!(
+            renewal_decision(Ok(()), 110_000, 80_000, &contact),
+            Err(ReceiverStartError::PeerUnavailable)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shared_error_replies_do_not_extend_the_source_lease() {
+        let contact = Contact::default();
+        contact.session_progress();
+        let start = contact.last_progress_at();
+        for tick in 1..=6 {
+            tokio::time::advance(Duration::from_secs(10)).await;
+            // The authenticated 503 reaches the Receiver on every tick,
+            // but the Source store never confirms a live session again.
+            contact.received();
+            assert_eq!(
+                contact.last_authenticated_at(),
+                Some(tokio::time::Instant::now())
+            );
+            assert_eq!(contact.last_progress_at(), start);
+            let now = tick * 10_000;
+            let decision = renewal_decision(Ok(()), now + 30_000, now, &contact);
+            if tick < 6 {
+                decision.unwrap();
+            } else {
+                assert_eq!(decision, Err(ReceiverStartError::PeerUnavailable));
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shared_revocation_during_outage_has_no_grace() {
+        let contact = Contact::default();
+        contact.session_progress();
+        let mut renewal = tokio::time::interval(Duration::from_secs(10));
+        renewal.tick().await;
+        let mut probes = futures_util::stream::FuturesUnordered::new();
+        probes.push(std::future::pending::<Result<(), ReceiverStartError>>());
+        next_renewal(&mut renewal, &mut probes).await.unwrap();
+        let revoked = ReceiverStartError::Refused(ReceiverStartReason::AuthorityAbsent);
+        assert_eq!(
+            renewal_decision(Err(revoked), 30_000, 10_000, &contact),
+            Err(revoked)
+        );
+        assert_eq!(
+            renewal_decision(Err(ReceiverStartError::Unknown), 20_000, 10_000, &contact),
+            Err(ReceiverStartError::Unknown)
+        );
+        let terminal =
+            ReceiverStartError::LiveTerminal(crate::sharing_client::persistence::Terminal::Revoked);
+        let mut probes = futures_util::stream::FuturesUnordered::new();
+        probes.push(std::future::ready(Err::<(), _>(terminal)));
+        let before = tokio::time::Instant::now();
+        assert_eq!(next_renewal(&mut renewal, &mut probes).await, Err(terminal));
+        assert!(before.elapsed().is_zero());
+    }
+
+    #[test]
+    fn shared_review_receiver_uses_last_negotiation_only_for_acquisition() {
+        use axum::http::StatusCode;
+        use plurx_core::sharing_resources::SharingHlsResource;
+        use plurxd_app::sharing_client::{PeerError, ResourceFailure};
+        let registry = ReceiverStartRegistry::default();
+        let request = intent("attempt");
+        let (entry, _) = registry
+            .register(
+                request.clone(),
+                "attempt".into(),
+                "player",
+                &wrapper(&request),
+            )
+            .unwrap();
+        let owner = ReceiverStartActor(entry);
+        let media = SharingHlsResource::parse("seg00001.m4s").unwrap();
+        let subtitle = SharingHlsResource::parse("subs/2/seg00000.vtt").unwrap();
+        for negotiated in [true, false] {
+            owner
+                .0
+                .persistence
+                .store(!negotiated, std::sync::atomic::Ordering::Relaxed);
+            let classify = |resource: &SharingHlsResource, status| {
+                owner.resource_failure(
+                    resource.kind(),
+                    ResourceFailure::Response {
+                        negotiated,
+                        error: PeerError::Rejected(status),
+                    },
+                )
+            };
+            let refused = StatusCode::SERVICE_UNAVAILABLE;
+            let unsupported = StatusCode::UNPROCESSABLE_ENTITY;
+            assert_eq!(
+                classify(&media, refused),
+                live_failure(negotiated, PeerError::Rejected(refused))
+            );
+            assert_eq!(
+                owner.resource_failure(
+                    media.kind(),
+                    ResourceFailure::Acquisition(PeerError::Rejected(refused))
+                ),
+                live_failure(!negotiated, PeerError::Rejected(refused))
+            );
+            assert_eq!(
+                classify(&subtitle, unsupported),
+                ReceiverStartError::Unsupported
+            );
+            assert_eq!(
+                classify(&media, unsupported),
+                if negotiated {
+                    ReceiverStartError::Unsupported
+                } else {
+                    peer_failure(PeerError::Rejected(unsupported))
+                }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_live_retry_and_cut_playlist_preserve_session() {
+        use crate::sharing_client::PeerError;
+        for error in [
+            PeerError::InvalidResponse,
+            PeerError::Unavailable,
+            PeerError::Rejected(axum::http::StatusCode::BAD_GATEWAY),
+        ] {
+            assert_eq!(
+                live_failure(true, error),
+                ReceiverStartError::PeerUnavailable
+            );
+        }
+        assert!(matches!(
+            live_failure(false, PeerError::InvalidResponse),
+            ReceiverStartError::Refused(_)
+        ));
+        let cases = crate::sharing_protocol_fixture::fixture();
+        for (key, pending) in [("client", false), ("pending", true)] {
+            let expected = &cases["answer_persistence_v1"][key];
+            let response = retry_response(LiveRetry {
+                pending,
+                retry_after_ms: 1000,
+            });
+            assert_eq!(expected["status"], response.status().as_u16());
+            assert_eq!(
+                response.headers()["retry-after"],
+                expected["retry_after"].as_str().unwrap()
+            );
+            let bytes = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+                expected["body"]
+            );
+        }
+    }
+
     pub(super) fn intent(request: &str) -> ReceiverSessionIntent {
         let reference = SharedReference {
             import_id: Uuid::new_v4(),
@@ -4471,6 +4823,10 @@ pub(super) async fn test_actual_lease_commit_read_overlap(state: &AppState, sess
     );
 }
 
+#[cfg(all(test, unix))]
+#[path = "shared_receiver_outage_tests.rs"]
+mod owner_outage_tests;
+
 #[cfg(test)]
 mod outage_policy_tests {
     use super::*;
@@ -4699,12 +5055,9 @@ mod outage_policy_tests {
         assert!(monitor.contains("span.resolve("));
         assert!(monitor.contains("begin_outage_retirement"));
         assert!(!monitor.contains(".await.is_err()"));
-        let owner = between(
-            receiver,
-            "let renewed: Result<(), ReceiverStartError>",
-            "Err(error) => return Err(error),",
-        );
-        assert!(owner.contains("ReceiverStartError::Unknown | ReceiverStartError::PeerUnavailable"));
+        let owner = between(receiver, "fn renewal_decision(", "async fn run_owner(");
+        assert!(owner.contains("Err(ReceiverStartError::Unknown) if lease_expires_at_ms >"));
+        assert!(owner.contains("last_progress_at()"));
         let cuts = between(
             receiver,
             "fn retirement_cuts_transports(",
