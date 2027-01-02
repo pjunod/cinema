@@ -930,7 +930,10 @@ internal class SharedPlaybackOwner(
     }
 
     private fun answer(reply: SharedDeliveryAnswer) {
-        if (closing || stopped) return
+        // Retry can cross an existing stop. A new denial from the current
+        // attachment, decision or Start must still invalidate that attempt,
+        // even if the previous stop was itself a denial.
+        if (closing || (stopped && !reply.terminal)) return
         if (reply.retired) {
             // This is the predecessor's control reply. The successor may
             // already own the film. Let settlement replay the same commit.
@@ -981,8 +984,8 @@ internal class SharedPlaybackOwner(
     }
 
     fun mediaAnswer(reply: SharedDeliveryAnswer) {
-        if (closing || stopped) return
         if (reply.terminal) { answer(reply); return }
+        if (closing || stopped) return
         if (reply.retired) { retireBinding(); return }
         if (reply.reconnecting) {
             mediaWaiting = true
@@ -1043,11 +1046,11 @@ internal class SharedPlaybackOwner(
     /** Media3 exhausted its per-load retries. Reopen through the same budget as a stagnant clock. */
     fun rendererFailed(httpStatus: Int?, message: String?): Job? {
         val current = session ?: return null
-        if (closing || stopped) return null
         if (httpStatus == 401 || httpStatus == 403) {
             answer(SharedDeliveryAnswer(httpStatus, null))
             return null
         }
+        if (closing || stopped) return null
         val exposed = exposedSuccessor
         if (sessionEnded && exposed == null) return null
         if (current is SharedStartedDirect && (httpStatus == 404 || httpStatus == 410)) {
@@ -1176,6 +1179,18 @@ internal class SharedPlaybackOwner(
         }
     }
 
+    // Media3 listeners can run during setup, before the renderer finishes
+    // applying playWhenReady. A denial there must survive the return from
+    // attach. The caller releases the uncommitted session on failure.
+    private inline fun attachRenderer(attach: () -> Unit) {
+        val before = retirementGeneration
+        attach()
+        if (before != retirementGeneration) {
+            renderer.setPlaying(false)
+            error("Shared playback ended during renderer setup")
+        }
+    }
+
     /** Start, attach, then release the predecessor: make before break. */
     private suspend fun attach(next: SharedPlaybackPlan, positionMs: Long, playWhenReady: Boolean, permitted: () -> Boolean = { !closing }) {
         check(permitted())
@@ -1191,7 +1206,9 @@ internal class SharedPlaybackOwner(
                 started = direct
                 try {
                     check(permitted())
-                    renderer.attachDirect(client.directUrl(direct), positionMs, if (session == null) playWhenReady else intent.playbackRequested)
+                    attachRenderer {
+                        renderer.attachDirect(client.directUrl(direct), positionMs, if (session == null) playWhenReady else intent.playbackRequested)
+                    }
                     commit(next, direct, null)
                 } catch (error: Throwable) {
                     kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { runCatching { client.end(direct) } }
@@ -1221,7 +1238,9 @@ internal class SharedPlaybackOwner(
         val started = startOnce(ladder, permitted) { client.start(next.subject.context, next.request) }
         try {
             check(permitted())
-            renderer.attachHls(client.playlistUrl(started), positionMs, if (session == null) playWhenReady else intent.playbackRequested, started.start.response)
+            attachRenderer {
+                renderer.attachHls(client.playlistUrl(started), positionMs, if (session == null) playWhenReady else intent.playbackRequested, started.start.response)
+            }
             commit(next, started, SharedControlChannel(client, started, clientInstanceId,
                 sharedControlCapabilities(next.caps, preparedHandoff), prepared = preparedHandoff, onAnswer = ::answer))
             return started

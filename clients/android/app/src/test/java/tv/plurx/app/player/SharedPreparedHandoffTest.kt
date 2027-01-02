@@ -12,6 +12,7 @@ import org.junit.Assert.*
 import org.junit.Test
 import tv.plurx.app.data.PlaybackQuality
 import tv.plurx.app.data.SharedDecisionClient
+import tv.plurx.app.data.SharedDeliveryAnswer
 import tv.plurx.app.data.SharedFixture
 import tv.plurx.app.data.SharedSelection
 import java.io.IOException
@@ -35,7 +36,13 @@ class SharedPreparedHandoffTest {
         var frozen = false
         fun position() = if (active && !frozen) base + (now() - since) else base
         private fun moveTo(value: Long) { base = value; since = now() }
-        override fun attachHls(url: String, positionMs: Long, playWhenReady: Boolean, start: tv.plurx.app.data.HlsStart) { log += "attach hls $url @$positionMs"; moveTo(positionMs); active = playWhenReady }
+        var onAttach: () -> Unit = {}
+        override fun attachHls(url: String, positionMs: Long, playWhenReady: Boolean, start: tv.plurx.app.data.HlsStart) {
+            log += "attach hls $url @$positionMs"
+            moveTo(positionMs)
+            onAttach()
+            active = playWhenReady
+        }
         override fun attachDirect(url: String, positionMs: Long, playWhenReady: Boolean) { log += "attach direct $url" }
         override fun seekTo(positionMs: Long) { log += "seek $positionMs"; moveTo(positionMs) }
         override fun setPlaying(playing: Boolean) { moveTo(position()); active = playing }
@@ -691,7 +698,7 @@ class SharedPreparedHandoffTest {
         assertTrue(renderer.active)
     }
 
-    @Test fun spentBudgetStopsDeferredRendererAndRetryUsesRestoredTrack() = switched(priorRecoveries = 3) {
+    private suspend fun Switched.exhaustRenderer() {
         assertEquals(4, f.starts)
         val recovery = requireNotNull(owner.rendererFailed(502, "load failed"))
         await { recovery.isCompleted }
@@ -699,9 +706,174 @@ class SharedPreparedHandoffTest {
         assertEquals(4, f.starts)
         assertTrue(owner.exhausted.value)
         assertFalse(renderer.active)
+    }
+
+    private fun Switched.checkDeniedRetry() {
+        assertTrue(owner.revoked.value)
+        assertFalse(renderer.active)
+        assertFalse(owner.reconnecting.value)
+        assertEquals(f.session(4), owner.currentSession?.sessionId)
+        assertEquals(5, f.starts)
+        assertEquals(1, commits.size)
+        assertFalse(f.log.any { it.startsWith("attach hls") && it.contains(f.session(5)) })
+        assertEquals(1, f.log.count { it == "delete ${f.session(5)}" })
+    }
+
+    @Test fun exhaustedRetryReleasesLateStartAfterMediaDenial() = switched(priorRecoveries = 3) {
+        exhaustRenderer()
+        interruptStart(5, { retry() }) {
+            owner.mediaAnswer(SharedDeliveryAnswer(403, null))
+        }
+        checkDeniedRetry()
+    }
+
+    @Test fun exhaustedRetryRejectsRendererAuthorizationErrors() {
+        for (status in listOf(401, 403)) switched(priorRecoveries = 3) {
+            exhaustRenderer()
+            interruptStart(5, { retry() }) {
+                assertNull(owner.rendererFailed(status, "access denied"))
+            }
+            checkDeniedRetry()
+        }
+    }
+
+    @Test fun exhaustedRetryHonorsTypedTerminalMediaResponses() {
+        for (code in listOf("revoked", "ended", "superseded", "title_removed", "session_ended", "sharing_revoked")) {
+            switched(priorRecoveries = 3) {
+                exhaustRenderer()
+                interruptStart(5, { retry() }) {
+                    val status = if (code == "session_ended") 410 else 404
+                    owner.mediaAnswer(SharedDeliveryAnswer(status, code, persistence = "terminal"))
+                    // The same player error also reaches the decoder callback.
+                    assertNull(owner.rendererFailed(status, code))
+                    owner.mediaAnswer(SharedDeliveryAnswer(200, null))
+                }
+                checkDeniedRetry()
+            }
+        }
+    }
+
+    @Test fun exhaustedRetryRecordsDenialFromStartItself() {
+        for (status in listOf(401, 403, 404)) switched(priorRecoveries = 3) {
+            exhaustRenderer()
+            f.startStatus = { status }
+            f.startReply = { _, _ -> """{"code":"title_removed","persistence":"terminal"}""" }
+            val request = owner.launch { retry() }
+            await { request.isCompleted }
+            assertTrue(owner.revoked.value)
+            assertFalse(renderer.active)
+            assertEquals(5, f.starts)
+            assertFalse(f.log.contains("delete ${f.session(5)}"))
+        }
+    }
+
+    @Test fun exhaustedRetryDenialDuringDecisionPreventsStart() = switched(priorRecoveries = 3) {
+        exhaustRenderer()
+        val deciding = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        f.decisionWire = {
+            deciding.countDown()
+            check(release.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            f.decision("remux")
+        }
+        val request = owner.launch { retry() }
+        try {
+            await { deciding.count == 0L }
+            owner.mediaAnswer(SharedDeliveryAnswer(401, null))
+        } finally { release.countDown() }
+        await { request.isCompleted }
+        assertTrue(owner.revoked.value)
+        assertFalse(renderer.active)
+        assertEquals(4, f.starts)
+    }
+
+    @Test fun exhaustedRetryDropsQueuedRequestOnNewDenial() = switched(priorRecoveries = 3) {
+        exhaustRenderer()
+        lateinit var queued: kotlinx.coroutines.Job
+        interruptStart(5, { retry() }) {
+            queued = owner.launch { retry() }
+            advance(0)
+            owner.mediaAnswer(SharedDeliveryAnswer(403, null))
+            owner.rendererFailed(403, "same denial")
+        }
+        await { queued.isCompleted }
+        checkDeniedRetry()
+    }
+
+    @Test fun exhaustedRetryHonorsRepeatedDenialThenAllowsFreshAuthorization() = switched(priorRecoveries = 3) {
+        exhaustRenderer()
+        owner.mediaAnswer(SharedDeliveryAnswer(403, null))
+        interruptStart(5, { retry() }) {
+            owner.mediaAnswer(SharedDeliveryAnswer(403, null))
+        }
+        checkDeniedRetry()
+        owner.retry()
+        assertEquals(f.session(6), owner.currentSession?.sessionId)
+        assertFalse(owner.revoked.value)
+        assertFalse(owner.exhausted.value)
+        assertTrue(renderer.active)
+        assertNull(owner.selection.value?.subtitle)
+    }
+
+    @Test fun exhaustedRetryCannotCommitDenialDuringRendererSetup() = switched(priorRecoveries = 3) {
+        exhaustRenderer()
+        // A listener can run synchronously during prepare, before the
+        // renderer finishes applying the requested playWhenReady.
+        renderer.onAttach = { owner.mediaAnswer(SharedDeliveryAnswer(403, null)) }
+        val request = owner.launch { retry() }
+        await { request.isCompleted }
+        assertTrue(owner.revoked.value)
+        assertFalse(renderer.active)
+        assertEquals(f.session(4), owner.currentSession?.sessionId)
+        assertEquals(1, f.log.count { it == "delete ${f.session(5)}" })
+    }
+
+    @Test fun resumedAttachmentRejectsOldDenialAndStopsOnCurrentDenial() = switched(priorRecoveries = 3) {
+        exhaustRenderer()
+        val frames = SharedFrameEvidence()
+        val old = frames.attach(alreadyPresented = true)
+        renderer.onAttach = { frames.attach() }
+        owner.retry()
+        assertEquals(f.session(5), owner.currentSession?.sessionId)
+        // Same player, different media item. Mirror the listener's attachment
+        // check using the production evidence object on either side of Retry.
+        fun denied(generation: Long) {
+            if (frames.accepts(generation)) owner.mediaAnswer(SharedDeliveryAnswer(403, null))
+        }
+        denied(old)
+        assertFalse(owner.revoked.value)
+        assertTrue(renderer.active)
+        denied(frames.generation)
+        assertTrue(owner.revoked.value)
+        assertFalse(renderer.active)
+        assertNull(owner.rendererFailed(502, "late load failure"))
+        assertEquals(5, f.starts)
+    }
+
+    @Test fun exhaustedRetryIgnoresTransientMediaErrorsAndResumes() = switched(priorRecoveries = 3) {
+        exhaustRenderer()
+        interruptStart(5, { retry() }) {
+            owner.mediaAnswer(SharedDeliveryAnswer(503, "sharing_source_reconnecting", 8_000))
+            owner.mediaAnswer(SharedDeliveryAnswer(404, "title_removed"))
+            assertNull(owner.rendererFailed(502, "old load failed"))
+            assertFalse(owner.reconnecting.value)
+            assertFalse(renderer.active)
+        }
+        assertEquals(f.session(5), owner.currentSession?.sessionId)
+        assertTrue(renderer.active)
+        assertFalse(owner.exhausted.value)
+        assertFalse(owner.revoked.value)
+        assertNull(owner.selection.value?.subtitle)
+        assertFalse(f.log.contains("delete ${f.session(5)}"))
+    }
+
+    @Test fun spentBudgetStopsDeferredRendererAndRetryUsesRestoredTrack() = switched(priorRecoveries = 3) {
+        exhaustRenderer()
         owner.retry()
         assertEquals(5, f.starts)
         assertNull(owner.selection.value?.subtitle)
+        assertTrue(renderer.active)
+        assertFalse(owner.exhausted.value)
     }
 
     @Test fun newerViewerChoiceSupersedesQueuedReplayCleanup() = switched {
