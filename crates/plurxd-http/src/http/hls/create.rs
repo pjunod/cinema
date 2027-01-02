@@ -2228,15 +2228,18 @@ pub(super) struct ContinuousFamilyStart {
 
 impl CreateSession {
     pub(crate) fn automatic_shared_link(&self) -> Option<crate::sharing::decision_wire::LinkRate> {
-        self.shared_link.filter(|_| {
-            self.automatic()
-                && self
-                    .overrides
-                    .as_ref()
-                    .and_then(|o| o.force.as_deref())
-                    .is_none_or(|force| force == "auto")
-                && self.intent.is_none()
-        })
+        self.shared_link.filter(|_| self.shared_auto())
+    }
+
+    fn shared_auto(&self) -> bool {
+        (self.shared_link.is_some() || self.shared_max_kbps.is_some())
+            && self.automatic()
+            && self
+                .overrides
+                .as_ref()
+                .and_then(|o| o.force.as_deref())
+                .is_none_or(|force| force == "auto")
+            && self.intent.is_none()
     }
 
     /// Freeze only original service-reviewed video provenance. Audio depends on
@@ -4036,7 +4039,7 @@ async fn resolve_plan_for_principal_with_local_evidence(
     );
     // A peer rate and a local incumbent are disjoint evidence. C4 never
     // admits a local account, network identity, prior, or transfer receipt.
-    let shared_auto = sharing && body.automatic_shared_link().is_some();
+    let shared_auto = sharing && body.shared_auto();
     if !principal.valid_admission_shape()
         || (!sharing && (body.shared_link.is_some() || body.shared_max_kbps.is_some()))
         || sharing
@@ -10222,11 +10225,20 @@ async fn plan_source_playback(
         .await?
         .ok_or_else(|| source_preparation_refused("planning_snapshot"))?;
     let file = snapshot.file.clone();
+    let shared_auto = body.shared_auto();
+    // Only the negotiated relay can carry a bounded HLS copy. Ingress
+    // strips client-supplied relay tokens before admitting this recipe.
+    let bounded = caps
+        .transports
+        .iter()
+        .any(|token| token == crate::sharing::receiver_presentation::RELAY_TRANSPORT);
     let q = super::super::stream::Caps {
         caps_v2: Some(caps.clone()),
         audio: body.audio,
         shared_link: body.automatic_shared_link(),
-        shared_max_kbps: body.shared_max_kbps,
+        shared_max_kbps: body.shared_max_kbps.filter(|_| shared_auto),
+        shared_max_height: body.height.filter(|_| shared_auto),
+        shared_encode_only: shared_auto && (!bounded || body.copy == Some(false)),
         subtitle: body.subtitle_burn.or(body.subtitle),
         audio_offset_ms: body.audio_offset_ms,
         force: body.overrides.as_ref().and_then(|o| o.force.clone()),
@@ -10244,6 +10256,11 @@ async fn plan_source_playback(
         body.height = Some(rung.height);
         body.quality_auto = Some(true);
         body.split_audio = Some(false);
+    } else if shared_auto {
+        // Auto successors omit copy. Do not let into_request default an
+        // admitted original to the ordinary unbudgeted transcode.
+        body.copy = Some(true);
+        body.quality_auto = Some(true);
     }
     let node = super::super::stream::render_caps_from_snapshot(state, &snapshot);
     let review = review_client_plan(
@@ -10276,6 +10293,20 @@ async fn plan_source_playback(
         body,
     ))
     .await?;
+    if shared_auto {
+        // Reconciliation may refuse copy geometry. Never silently turn that
+        // into a different route or a transcode with no link budget.
+        let matches = match (decision.shared_rung, &resolved.request.kind) {
+            (None, crate::transcode::SessionKind::Copy { .. }) => true,
+            (Some(rung), crate::transcode::SessionKind::Transcode { height }) => {
+                *height == rung.height
+            }
+            _ => false,
+        };
+        if !matches {
+            return Err(source_preparation_refused("shared_auto_route"));
+        }
+    }
     // A shared copy has no Auto candidate context, so its ask is the one any
     // start without a candidate derives — except that a Source's local Auto
     // candidate, when it has one, still names the route it runs.

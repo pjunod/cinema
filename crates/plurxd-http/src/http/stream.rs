@@ -176,6 +176,10 @@ pub struct Caps {
     pub shared_link: Option<crate::sharing::decision_wire::LinkRate>,
     #[serde(skip)]
     pub shared_max_kbps: Option<u32>,
+    #[serde(skip)]
+    pub shared_max_height: Option<i64>,
+    #[serde(skip)]
+    pub shared_encode_only: bool,
 
     /// Client family and device label, used only to correlate capability and
     /// delivery diagnostics. They never influence the playback decision.
@@ -1644,6 +1648,14 @@ fn shared_auto_encode(
         shared_encode_rung_with_audio, shared_encode_rung_with_width, LADDER_HEIGHTS, MIN_HEIGHT,
     };
     let caps = q.caps_v2.as_ref()?;
+    let ceiling = ceiling.min(q.shared_max_height.unwrap_or(i64::MAX));
+    // resolve_height snaps non-native sizes to its height table. Snap
+    // downward here so an intermediate ceiling never rounds up on Start.
+    let ceiling = if Some(ceiling) != file.height && ceiling <= 1080 {
+        LADDER_HEIGHTS.into_iter().rev().find(|h| *h <= ceiling)?
+    } else {
+        ceiling
+    };
     let floor = shared_encode_rung_with_audio(MIN_HEIGHT, u32::MAX, audio)?;
     let codec = if hdr { "hevc" } else { "h264" };
     let choose = |available: u32| {
@@ -1799,6 +1811,9 @@ async fn decision_for_file(
     let source_link = q
         .shared_link
         .filter(|_| matches!(marker_policy, PlanningReadPolicy::StoredSourceEvidence));
+    let shared_auto = matches!(marker_policy, PlanningReadPolicy::StoredSourceEvidence)
+        && q.force() == playback::Force::Auto
+        && (source_link.is_some() || q.shared_max_height.is_some() || q.shared_max_kbps.is_some());
     let mut shared_peak_kbps = None;
     let mut shared_link_bound = false;
     let mut shared_indexed = None;
@@ -1825,25 +1840,35 @@ async fn decision_for_file(
                 )
             })
             .map(|peak| peak.max(shared_original_kbps(file.bitrate).unwrap_or_default()));
-        if q.force() == playback::Force::Auto
-            && decision.method != playback::PlaybackMethod::Transcode
-            && shared_peak_kbps
-                .is_none_or(|peak| peak > crate::transcode::shared_link_budget(link.down_kbps))
-        {
-            shared_link_bound = true;
-            decision = playback::decide_forced(
-                &file,
-                &q.profile(decision_now_ms),
-                playback::Force::Transcode,
-                &decision_render_caps(node, q.caps_v2.as_ref()),
-            );
-            decision.reasons[0] = if shared_peak_kbps.is_some() {
-                "original peak exceeds the measured shared link budget"
-            } else {
-                "original peak is unknown on the measured shared link"
-            }
-            .to_owned();
+    }
+    let step_down = q
+        .shared_max_height
+        .is_some_and(|limit| file.height.is_none_or(|h| h > limit));
+    let link_requires_encode = source_link.is_some_and(|link| {
+        shared_peak_kbps
+            .is_none_or(|peak| peak > crate::transcode::shared_link_budget(link.down_kbps))
+    });
+    if shared_auto
+        && decision.method != playback::PlaybackMethod::Transcode
+        && (q.shared_encode_only || step_down || link_requires_encode)
+    {
+        shared_link_bound = !q.shared_encode_only && !step_down;
+        decision = playback::decide_forced(
+            &file,
+            &q.profile(decision_now_ms),
+            playback::Force::Transcode,
+            &decision_render_caps(node, q.caps_v2.as_ref()),
+        );
+        decision.reasons[0] = if step_down {
+            "original exceeds the shared Auto height ceiling"
+        } else if q.shared_encode_only {
+            "shared Start requires an encoded presentation"
+        } else if shared_peak_kbps.is_some() {
+            "original peak exceeds the measured shared link budget"
+        } else {
+            "original peak is unknown on the measured shared link"
         }
+        .to_owned();
     }
 
     // The grade of the plan **with no subtitle burn**. Read here, before
@@ -2314,7 +2339,7 @@ async fn decision_for_file(
     let display_aspect = state.transcode.quality_display_aspect(&file).await;
     let quality_candidate_id = selection_candidates
         .as_ref()
-        .filter(|_| source_link.is_none() || q.force() != playback::Force::Auto)
+        .filter(|_| !shared_auto)
         .and_then(|catalog| {
             decision_quality_candidate_id(
                 catalog,
@@ -2328,9 +2353,7 @@ async fn decision_for_file(
                 fallback_height,
             )
         });
-    let shared_rung = if let Some(link) = source_link.filter(|_| {
-        q.force() == playback::Force::Auto && decision.method == playback::PlaybackMethod::Transcode
-    }) {
+    let shared_rung = if shared_auto && decision.method == playback::PlaybackMethod::Transcode {
         let audio = playback::audio::resolve_program_audio(
             &file.audio_streams,
             &file.audio_equivalence,
@@ -2342,7 +2365,9 @@ async fn decision_for_file(
             file.audio_offset_ms,
         )
         .budget_kbps();
-        let budget = crate::transcode::shared_link_budget(link.down_kbps);
+        let budget = source_link.map_or(u32::MAX, |link| {
+            crate::transcode::shared_link_budget(link.down_kbps)
+        });
         let (rung, constrained) = shared_auto_encode(
             &file,
             &q,
@@ -2969,6 +2994,8 @@ impl StreamQuery {
         Caps {
             shared_link: None,
             shared_max_kbps: None,
+            shared_max_height: None,
+            shared_encode_only: false,
             client: self.client.clone(),
             device: self.device.clone(),
             profile: self.profile.clone(),

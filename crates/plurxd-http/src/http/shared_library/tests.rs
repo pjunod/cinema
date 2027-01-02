@@ -3994,6 +3994,13 @@ async fn shared_link_fit_and_start(
         session.shared_link = input.link;
         session.height = None;
         session.quality_auto = Some(true);
+        if down.is_some() {
+            // Successor Auto removes copy and, without a step-down, height.
+            session.copy = None;
+            let transports = &mut session.caps.as_mut().unwrap().transports;
+            transports.push(crate::sharing::receiver_presentation::CLIENT_TRANSPORT.into());
+            transports.push(crate::sharing::receiver_presentation::RELAY_TRANSPORT.into());
+        }
         let response = source_decision(&fixture.state, &affirmed, input)
             .await
             .unwrap();
@@ -4030,6 +4037,34 @@ async fn shared_link_fit_and_start(
             assert!(rung.peak_kbps <= crate::transcode::shared_link_budget(down.unwrap()));
         } else {
             assert_eq!(fit.delivered_kbps, 1000);
+        }
+    }
+
+    // The same measurement admits the original, but an unbounded Receiver
+    // cannot carry it, and a staged Auto replacement asks for a lower rung.
+    for (bounded, height) in [(false, None), (true, Some(480))] {
+        let mut session = body();
+        session.copy = None;
+        session.height = height;
+        session.quality_auto = Some(true);
+        session.shared_link = Some(LinkRate {
+            down_kbps: 10_000,
+            age_ms: 100,
+        });
+        if bounded {
+            let transports = &mut session.caps.as_mut().unwrap().transports;
+            transports.push(crate::sharing::receiver_presentation::CLIENT_TRANSPORT.into());
+            transports.push(crate::sharing::receiver_presentation::RELAY_TRANSPORT.into());
+        }
+        let start = prepare_source_playback(&fixture.state, &affirmed, target.clone(), session)
+            .await
+            .unwrap();
+        assert!(!start.copies_video());
+        let rung = start.decision_for_test().shared_rung.unwrap();
+        assert_eq!(rung.height, start.resolved_height());
+        assert!(rung.peak_kbps <= 8_000);
+        if let Some(height) = height {
+            assert_eq!(rung.height, height);
         }
     }
 }
