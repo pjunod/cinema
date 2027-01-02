@@ -196,6 +196,84 @@ pub(super) struct AdaptiveOriginPrepared {
     _reply_permit: Option<plurx_core::adaptive_resources::runtime::attempt_root::ReplyPermit>,
 }
 
+#[cfg(all(test, target_os = "linux"))]
+impl AdaptiveOriginPrepared {
+    /// A worker's verified answer to a request no store holds, so its adoption
+    /// is refused only once the origin has accepted the answer itself.
+    pub(super) fn unclaimed_for_test(
+        preview: RemoteStartResponse,
+        principal: plurx_core::playback_principal::PlaybackPrincipal,
+        worker_node_id: &str,
+    ) -> Self {
+        use plurx_core::store::adaptive_resource_attempts::{
+            AttemptClaim, AttemptKey, MutationContext, RequestBinding, RequestKey, WorkerBinding,
+        };
+        let id = uuid::Uuid::new_v4;
+        let key = RequestKey {
+            request_id: format!("deferred-fel:{}", id()),
+            request_incarnation_id: id(),
+        };
+        let worker_instance_id = id();
+        Self {
+            prepared_window_ms: Some((0, 1)),
+            claim: AttemptClaim {
+                context: MutationContext {
+                    operation_id: id(),
+                    expected_request_sequence: 0,
+                    expected_attempt_sequence: 0,
+                    now_ms: unix_ms(),
+                },
+                binding: RequestBinding {
+                    version: 1,
+                    key: key.clone(),
+                    principal,
+                    request_fingerprint: "a".repeat(64),
+                    playback_id: id().to_string(),
+                    recovery_epoch: id(),
+                    planning_generation: 1,
+                    planning_source_digest: "b".repeat(64),
+                    source_scope: None,
+                    settings_digest: "c".repeat(64),
+                    intent_digest: "d".repeat(64),
+                    original_deadline_ms: unix_ms() + 60_000,
+                    expected_predecessor_incarnation_id: None,
+                    expected_predecessor_owner_epoch: None,
+                    expected_desired_revision: None,
+                },
+                key: AttemptKey {
+                    request: key,
+                    attempt_id: id(),
+                    route_incarnation_id: id(),
+                    session_id: id(),
+                    worker_node_id: worker_node_id.to_owned(),
+                    owner_epoch: 1,
+                    ordinal: 1,
+                },
+                worker_instance_id,
+                serving_generation: 1,
+                domains: vec![worker_node_id.to_owned()],
+            },
+            worker: WorkerBinding {
+                node_id: worker_node_id.to_owned(),
+                worker_instance_id,
+                serving_generation: 1,
+                planning_generation: 1,
+                planning_source_digest: "b".repeat(64),
+                selected_recipe_digest: "e".repeat(64),
+                prepared_handle_digest: "f".repeat(64),
+                held_source_version: None,
+                output_digest: "0".repeat(64),
+                prepared_expires_at_ms: unix_ms() + 60_000,
+            },
+            selected_recipe_json: String::new(),
+            preview_json: String::new(),
+            preview,
+            winner_sequences: None,
+            _reply_permit: None,
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn original_adopt_unproven(message: impl Into<String>) -> ApiError {
     ApiError::typed(
@@ -1849,6 +1927,10 @@ pub struct CreateSession {
     /// cannot render itself — a bitmap track (PGS/VobSub) has no text to send,
     /// so the only way to show it is to draw it into the frames.
     pub subtitle_burn: Option<i64>,
+    /// The viewer says image tracks are authored for HDR (BT.2020 and PQ).
+    /// Used by any PGS burn in this playback, this session's or a later one's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub subtitle_burn_pq: bool,
     /// Explicit acknowledgement that the already-selected playback plan
     /// delivers SDR. This distinguishes a forced bitmap subtitle added to an
     /// existing HDR-to-SDR transcode from a subtitle that would silently
@@ -2441,6 +2523,8 @@ impl CreateSession {
             audio_delivery: None,
             audio_claim: None,
             subtitle_burn: self.subtitle_burn.filter(|s| *s >= 0),
+            // Kept without a burn: a later switch to one has no other source.
+            subtitle_burn_pq: self.subtitle_burn_pq,
             audio_offset_ms: self.audio_offset_ms.unwrap_or(0).clamp(-15_000, 15_000),
             hdr10: self.hdr10 == Some(true),
             presentation: crate::transcode::Presentation::Vod,
@@ -10409,6 +10493,7 @@ mod funded_origin_response_tests {
             typeless_playlist: true,
             library_channel: None,
             request: crate::transcode::SessionRequest {
+                subtitle_burn_pq: false,
                 split_audio: false,
                 vod_copy_layout: None,
                 rolling_hls_layout: None,

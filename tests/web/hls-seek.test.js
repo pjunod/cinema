@@ -102,7 +102,7 @@ test('paused native seek preserves pre-seeked landing proof and fences canceled 
   v.paused=true;v.readyState=2;
   v.requestVideoFrameCallback=fn=>{callbacks.push(fn);return callbacks.length;};
   v.cancelVideoFrameCallback=id=>cancelled.push(id);
-  const c=vm.createContext({PLAYER:p});
+  const c=vm.createContext({PLAYER:p,performance});
   vm.runInContext(fs.readFileSync('crates/plurxd/src/web/player/video-frames.js','utf8'),c);
   vm.runInContext(source('queuePlaybackFrame'),c);
   c.queuePlaybackFrame(v,p,(_now,meta,epoch,identity)=>delivered.push({time:meta.mediaTime,epoch,identity}));
@@ -175,6 +175,7 @@ test('silent native callbacks with independent progress are unavailable observat
     endWait(){p.waitAt=null;},clearStall(){},finishStallRecovery(){},bufferRunway:()=>50,
     persistentWait(){recoveries++;return Promise.resolve();},notifyPlaybackControl(){}});
   for(const name of ['samplePlaybackPresentationClock','settlePlaybackControlSeek','playbackProgressTick'])vm.runInContext(source(name),c);
+  c.describePlaybackVideoFrameRequest=()=>'request=9000ms';
   for(let i=0;i<=22;i++){c.now=i*500;v.currentTime=i*.5;decoded=i*12;c.playbackProgressTick(v,p);}
   assert.equal(p.controlFrameObservation.unavailable,true);
   assert.equal(logs.filter(row=>row.detail==='observation_unavailable').length,1);

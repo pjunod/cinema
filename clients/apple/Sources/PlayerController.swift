@@ -4773,6 +4773,7 @@ final class PlayerController: ObservableObject {
             start: Double(startMs) / 1000.0,
             audio: chosenAudio,
             subtitleBurn: route.burn,
+            subtitleBurnPq: PGSAppearance.hdrColors() ? true : nil,
             nativeSubtitles: true,
             subtitle: route.native,
             copy: route.copy ? true : nil,
@@ -10844,7 +10845,7 @@ final class PlayerController: ObservableObject {
     /// Collapse the spellings used by settings, ffprobe, and AVFoundation's
     /// `extendedLanguageTag` into the same comparison key. Region subtags are
     /// dropped ("en-US" is English) before the alias lookup.
-    private static func languageCode(_ raw: String?) -> String? {
+    static func languageCode(_ raw: String?) -> String? {
         guard let raw else { return nil }
         let code = raw
             .lowercased()

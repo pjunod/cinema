@@ -2741,6 +2741,7 @@ fn staged_source_file() -> plurx_core::domain::MediaFile {
 
 fn staged_candidate_request() -> crate::transcode::SessionRequest {
     crate::transcode::SessionRequest {
+        subtitle_burn_pq: false,
         split_audio: false,
         vod_copy_layout: None,
         rolling_hls_layout: None,
@@ -2789,7 +2790,8 @@ async fn prepared_candidate_reuses_the_ordinary_plan_for_original_and_compound_c
             "00000000-0000-4000-8000-0000000000a1",
         )
     };
-    let predecessor = staged_predecessor_recipe(&route);
+    let mut predecessor = staged_predecessor_recipe(&route);
+    predecessor.request.subtitle_burn_pq = true;
     let source = staged_source_file();
     let caps = caps_v2(
         r#"{"v":2,"video":[{"codec":"h264","present":["sdr"],"max_height":2160}],"audio":["aac"],"containers":["mkv","mp4"]}"#,
@@ -2821,6 +2823,7 @@ async fn prepared_candidate_reuses_the_ordinary_plan_for_original_and_compound_c
         crate::transcode::SessionKind::Copy { .. }
     ));
     assert!(!original.automatic);
+    assert!(original.subtitle_burn_pq, "the viewer's palette choice");
 
     let compound_caps = caps_v2(
         r#"{"v":2,"video":[{"codec":"h264","present":["sdr"],"max_height":2160},{"codec":"hevc","present":["hdr10"],"max_height":2160}],"audio":["aac"],"containers":["mkv","mp4"]}"#,
@@ -3137,6 +3140,67 @@ fn prepared_full_encode_successor_of_a_copied_stereo_track_stages() {
     );
     candidate.finite_bitrate_limit_bps = Some(3_000_000);
     assert!(preserve_prepared_audio(&predecessor, &mut candidate, &source).is_err());
+}
+
+#[test]
+fn a_verified_peer_fel_may_change_the_incumbents_audio_and_an_unbuilt_fallback_may_not() {
+    use crate::transcode::VodCopyLayout;
+    use plurx_core::playback::audio::{AudioAction, AudioDelivery};
+    let mut source = staged_source_file();
+    source.audio_streams = vec![plurx_core::domain::AudioStream {
+        index: 0,
+        codec: "eac3".into(),
+        channels: Some(6),
+        sample_rate: Some(48_000),
+        ..Default::default()
+    }];
+    let mut incumbent = staged_candidate_request();
+    incumbent.presentation = crate::transcode::Presentation::Vod;
+    incumbent.audio_index = Some(0);
+    incumbent.audio_delivery = Some(AudioDelivery {
+        source_index: None,
+        action: AudioAction::Copy {
+            codec: "eac3".into(),
+            channels: 6,
+        },
+        downmix: None,
+        reason: "copied".into(),
+    });
+    let encoded = AudioDelivery {
+        source_index: None,
+        action: AudioAction::Encode {
+            codec: "aac".into(),
+            channels: 6,
+            layout: Some("5.1".into()),
+            bitrate_kbps: 320,
+            sample_rate: 48_000,
+        },
+        downmix: None,
+        reason: "encoded".into(),
+    };
+    let mut pending = incumbent.clone();
+    pending.kind = crate::transcode::SessionKind::Transcode { height: 2160 };
+    pending.split_audio = true;
+    pending.audio_delivery = Some(encoded.clone());
+    pending.prepare_vod_copy_layout();
+    assert_eq!(pending.vod_copy_layout, Some(VodCopyLayout::PendingEncodedV1));
+
+    let mut unbuilt = pending.clone();
+    assert_eq!(
+        super::preparation::settle_uncaptured_layout(&incumbent, &mut unbuilt, &source, false),
+        Err(super::preparation::PreparationStageRefusal::AudioConfigurationChanged)
+    );
+    assert_eq!(unbuilt.vod_copy_layout, Some(VodCopyLayout::PendingEncodedV1));
+
+    super::preparation::settle_uncaptured_layout(&incumbent, &mut pending, &source, true)
+        .expect("the peer rendered this soundtrack and the response names it");
+    assert_eq!(pending.vod_copy_layout, None);
+    assert!(!pending.split_audio);
+    assert_eq!(
+        pending.prepared_audio_delivery(&source),
+        Some(encoded),
+        "the response states the muxed soundtrack the peer verified"
+    );
 }
 
 #[test]

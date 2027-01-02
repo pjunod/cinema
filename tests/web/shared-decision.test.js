@@ -15,7 +15,7 @@ function harness(handler=null,diagnosticConsole=console,cryptoApi=undefined,page
  let BROWSER_OUTPUT_CHANNELS=null;
  function decodeLimits(){return [];}function measuredPresentationTarget(){return null;}
  const PLAYBACK_ID="http-browser-fixture";function vodClientContract(){return {session:{}};}function capsDocumentIsUsable(caps){return caps?.v===2;}
- `+fs.readFileSync(WEB+'core/file-context.js','utf8')+'\n'+functions+'\n'+fn('player/session.js','newRequestId')+'\n'+fn('player/directed-change.js','openSession')+'\n'+fs.readFileSync(WEB+'core/shared-decision.js','utf8')+`\nthis.h={openSession,newRequestId,details:SHARED_DECISION.details,decision:SHARED_DECISION.decision,start:SHARED_DECISION.start,progress:SHARED_DECISION.progress,successor:SHARED_DECISION.successor,status:sharedPlaybackStatusMetrics,retire:sharedDecisionRetire,caps:currentCapsDocument,factory:sharedPlaybackFileContextFromDetail,key:playbackFileKey,change(){TOKEN="next";AUTH_GENERATION++;sharedDecisionRetire();},leave(){PAGE_RENDER_GENERATION++;sharedDecisionRetire();},origin(){API="https://other.test/api/v1";},overflow(){PLAY_CAPS.acodec="a".repeat(128*1024);},};`,ctx);return {...ctx.h,requests,observed:()=>JSON.parse(JSON.stringify(ctx.OBSERVED)).map(({duration_ms,...event})=>event)};}
+ `+fs.readFileSync(WEB+'core/file-context.js','utf8')+'\n'+functions+'\n'+fn('player/session.js','newRequestId')+'\n'+fn('player/directed-change.js','openSession')+'\n'+fs.readFileSync(WEB+'core/shared-decision.js','utf8')+`\nthis.h={openSession,newRequestId,details:SHARED_DECISION.details,decision:SHARED_DECISION.decision,start:SHARED_DECISION.start,progress:SHARED_DECISION.progress,progressSettled:SHARED_DECISION.progressSettled,successor:SHARED_DECISION.successor,status:sharedPlaybackStatusMetrics,retire:sharedDecisionRetire,caps:currentCapsDocument,factory:sharedPlaybackFileContextFromDetail,key:playbackFileKey,change(){TOKEN="next";AUTH_GENERATION++;sharedDecisionRetire();},leave(){PAGE_RENDER_GENERATION++;sharedDecisionRetire();},origin(){API="https://other.test/api/v1";},overflow(){PLAY_CAPS.acodec="a".repeat(128*1024);},};`,ctx);return {...ctx.h,requests,observed:()=>JSON.parse(JSON.stringify(ctx.OBSERVED)).map(({duration_ms,...event})=>event)};}
 test("actual v2 builder preserves complete engine fields and exact Source identities",async()=>{
  for(const id of ['0','9007199254740993','9223372036854775807']){
   const h=harness((url,o)=>response(o.method==='GET'?detail(id):wire(id),url)),r=await h.details(ref),c=r.files[0].context,d=await h.decision(c,{force:'original',audio:4095,subtitle:-1,audio_offset_ms:-15000});
@@ -110,6 +110,22 @@ test("synthetic B Start binds a bounded view only for a bounded-range Start",asy
  const plain=harness((u,o)=>response(o.method==='GET'?detail():JSON.stringify(reply),u)),pc=(await plain.details(ref)).files[0].context;
  const unadvertised=startBody(plain);unadvertised.caps={...unadvertised.caps,transports:["hls","progressive"]};
  await assert.rejects(plain.start(pc,unadvertised));assert.equal(pc.session_id,null);
+});
+test("a Shared title is settled only when no beat of it is on its way",async()=>{
+ let answer;const h=harness((u,o)=>{
+  if(o.method==='GET')return response(detail(),u);
+  if(u.endsWith('/hls/sessions'))return response(JSON.stringify(startReply()),u);
+  return new Promise((resolve,reject)=>{answer=failed=>failed?reject(new Error('lost')):resolve(response('{}',u));});
+ });
+ const c=(await h.start((await h.details(ref)).files[0].context,startBody(h)))._sharedContext;
+ for(const failed of [false,true]){
+  let settled=false;const beat=h.progress(c,1000,90000,false).catch(()=>{});
+  const waiting=h.progressSettled(c).then(()=>{settled=true;});
+  assert.equal(await h.progress(c,2000,90000,false),false,"one beat at a time");
+  await new Promise(setImmediate);assert.equal(settled,false);
+  answer(failed);await beat;await waiting;assert.equal(settled,true);
+ }
+ await h.progressSettled(c);
 });
 test("ordered Shared beats retry identical payload then resync409 without replaying old position",async()=>{
  let posts=0,gets=0;const h=harness((u,o)=>{

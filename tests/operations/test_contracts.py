@@ -2199,10 +2199,10 @@ assert.equal(context.ACT_TIMER, null);
         ):
             compiler_header = compiler_job.split("    steps:", 1)[0]
             self.assertIn(compiler_pool, compiler_header)
-        self.assertRegex(
-            metadata_jobs["cluster_wal"].split("    steps:", 1)[0],
-            r'(?m)^      CARGO_BUILD_JOBS: "1"$',
-        )
+        # These two build machine code in 20 GiB, where the archive profile's two compilers fit.
+        for name in ("cluster_wal", "vod_web"):
+            self.assertNotIn("CARGO_BUILD_JOBS:", metadata_jobs[name])
+            self.assertIn('run: python3 scripts/ci-cargo-jobs --profile archive >> "$GITHUB_ENV"', metadata_jobs[name])
         # The Rust compiles size Cargo from their verified container instead
         # (docs/ci/RUST-GATE-IMAGE.md).
         for path in (".forgejo/workflows/ci.yml", ".forgejo/workflows/effort-ci.yml",
@@ -3814,6 +3814,17 @@ assert.equal(context.ACT_TIMER, null);
             header,
         )
         self.assertIn('    env:\n      CARGO_BUILD_JOBS: "1"\n      RUST_TEST_THREADS: "2"\n', header)
+        # Only Clippy gets more than one compiler, in its own step: the test build needs 17.8 GiB for two.
+        clippy = workflow_step_blocks(job)["Run Clippy with the Cargo jobs that fit it"]
+        self.assertIn('          sized="$(python3 scripts/ci-cargo-jobs --profile check)"\n'
+                      '          export "$sized"\n          make fmt-check lint\n', clippy)
+        self.assertIn(
+            "if: ${{ inputs.workspace_rust_evidence == '' && (!matrix.partition || matrix.partition == 'core') }}",
+            clippy,
+        )
+        self.assertNotIn("GITHUB_ENV", clippy)
+        self.assertLess(job.index("Run Clippy with the Cargo jobs that fit it"), job.index("run: make ci-rust-gate"))
+        self.assertEqual(job.count("scripts/ci-cargo-jobs --profile"), 1)
         self.assertIn('      RUST_MIN_STACK: "8388608"\n', header)
         self.assertRegex(header, r"(?m)^    timeout-minutes: 240$")
         official_partition = workflow_step_blocks(job)["Run an official Rust partition"]
@@ -4681,6 +4692,7 @@ assert.equal(context.ACT_TIMER, null);
         voter = jobs["cluster_transport_recovery_voter"]
         learner = jobs["cluster_transport_recovery_learner"]
         recovery = jobs["cluster_transport_recovery"]
+        self.assertRegex(recovery, r"(?m)^    timeout-minutes: 60$")
         contract_commands = make_dry_run_commands(
             "cluster-transport-recovery-contracts"
         )

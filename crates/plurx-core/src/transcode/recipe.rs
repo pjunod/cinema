@@ -367,6 +367,7 @@ mod tests {
             ("tone map", |_, _, o, _, _| o.tone_map = ToneMap::None),
             ("subtitle burn", |_, _, o, _, _| {
                 o.subtitle_burn = Some(SubtitleBurn {
+                    pq_palette: false,
                     subtitle_index: 0,
                     bitmap: true,
                 })
@@ -402,6 +403,7 @@ mod tests {
                 auto_quality_rate_profile: None,
                 normalized_geometry: false,
                 subtitle_burn: Some(SubtitleBurn {
+                    pq_palette: false,
                     subtitle_index: idx,
                     bitmap,
                 }),

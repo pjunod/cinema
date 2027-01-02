@@ -5386,3 +5386,36 @@ fn existing_hls_relay_reads_reach_the_committed_owner_during_placement_loss() {
         .expect("relay mutation peers");
     assert!(peers.find("node-2").is_none());
 }
+
+#[test]
+fn a_remote_owner_accepts_every_playlist_an_origin_offers_and_no_other() {
+    let session = "7f0f9a7c-9a54-4d5c-8a55-0d3c4f6b1a11";
+    // Web, Android and Apple successors, in that order. Each is the address
+    // the origin writes, so a fourth shape has to be added to the same type.
+    for playlist in [
+        PreparedVodPlaylist::Media,
+        PreparedVodPlaylist::SingleVariant,
+        PreparedVodPlaylist::Subtitles {
+            acquisition_start_ms: 4_213_337,
+        },
+    ] {
+        let url = playlist.url(session);
+        assert!(
+            PreparedVodPlaylist::offers(&url, session, 4_213_337_f64 / 1_000.0),
+            "{url}"
+        );
+    }
+    let base = format!("/api/v1/hls/{session}");
+    for url in [
+        format!("{base}/master.m3u8"),
+        format!("{base}/index.m3u8?native=1"),
+        format!("{base}/index.m3u8?native=2&acquisition_start_ms=4213338"),
+        format!("{base}/index.m3u8?native=2&acquisition_start_ms=4213337&subtitle=1"),
+        "/api/v1/hls/2a8c0c52-6b0e-4a57-9a0b-3c1f5f0e7d22/index.m3u8".to_owned(),
+    ] {
+        assert!(
+            !PreparedVodPlaylist::offers(&url, session, 4_213_337_f64 / 1_000.0),
+            "{url}"
+        );
+    }
+}

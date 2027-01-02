@@ -92,6 +92,33 @@ impl FileLocatorKey {
     pub(crate) fn art_context(&self) -> (Uuid, Uuid) {
         (self.receiver, self.epoch)
     }
+    /// Proof that this receiver stored a poster under `name` with this type
+    /// and content, after it checked the bytes against their Source.
+    pub fn stored_poster_proof(&self, name: &str, mime: &str, digest: &[u8; 32]) -> [u8; 32] {
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &self.key);
+        let mut context = ring::hmac::Context::with_key(&key);
+        context.update(b"plurx.sharing.receiver-stored-poster.v1\0");
+        for part in [name.as_bytes(), mime.as_bytes(), digest.as_slice()] {
+            context.update(&(part.len() as u64).to_be_bytes());
+            context.update(part);
+        }
+        let mut proof = [0; 32];
+        proof.copy_from_slice(context.sign().as_ref());
+        proof
+    }
+    /// Whether `proof` is this receiver's own [`Self::stored_poster_proof`].
+    pub fn stored_poster_is_proved(
+        &self,
+        name: &str,
+        mime: &str,
+        digest: &[u8; 32],
+        proof: &[u8],
+    ) -> bool {
+        use subtle::ConstantTimeEq;
+        self.stored_poster_proof(name, mime, digest)
+            .ct_eq(proof)
+            .into()
+    }
     pub(crate) fn art_signature(&self, bytes: &[u8]) -> ring::hmac::Tag {
         let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &self.key);
         let mut context = ring::hmac::Context::with_key(&key);

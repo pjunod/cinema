@@ -1888,6 +1888,13 @@ same form for the title's own artwork logo: a PNG with transparency, which every
 `size` keeps. The key is absent when there is none, on every other kind, and in
 every other listing.
 
+An episode has no backdrop of its own. In the rows of `GET /api/v1/hubs` and in
+`GET /api/v1/search` it may carry `show_backdrop`, a URL of the same form for
+its show's backdrop, for a page that features the episode full-width. The key
+is absent when the show has none, on every other kind, and in every other
+listing, including a search that names a tag (`tag:`); `backdrop` stays the
+item's own.
+
 `GET /api/v1/items/{id}/photo` serves the thumbnail for `?size=thumb` and the
 original bytes with range support otherwise. When enrichment has not produced
 a thumbnail yet it falls through to the original, because a real image beats a
@@ -2581,6 +2588,9 @@ rest, in the groups that matter:
   `preserve_dolby_vision`, `hdr10`.
 - **Tracks** — `audio`, `subtitle` (an initially selected native rendition,
   HLS metadata only), `native_subtitles`, `subtitle_burn`,
+  `subtitle_burn_pq` (the viewer says PGS tracks are authored in BT.2020/PQ;
+  applies to a burn in this session or one it is later switched to, and is
+  ignored for other tracks, SDR titles and offline downloads),
   `subtitle_burn_sdr` (**accepted and logged, never consulted** — the server
   decides the burn from the plan's own delivered range, so an old client's
   claim about the grade cannot authorize anything),
@@ -3413,6 +3423,12 @@ The overlay routes serve PGS subtitles as an application-drawn overlay rather
 than a burn: `overlay.json` answers `202 {"state":"preparing"}` while the
 build runs, and objects are immutable and addressed by content hash, so they
 cache indefinitely.
+
+`overlay.json?colors=pq` reads the palette as BT.2020/PQ and returns ordinary
+sRGB images with white at 203 nits. PGS has no field that says which one a disc
+used, so this is the viewer's choice and never detected. It has its own
+generation; the default is `sdr`, and an SDR title ignores it. The Shared routes
+do not take it.
 
 A preparation that fails is remembered for 120 s, and asking inside that
 window replays the failure rather than starting another. The answers a client

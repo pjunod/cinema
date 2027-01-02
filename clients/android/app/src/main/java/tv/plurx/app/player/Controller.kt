@@ -1851,6 +1851,7 @@ class Controller internal constructor(
         scope = scope,
         fileId = plan.fileId,
         fileContext = fileContext,
+        hdrColors = { vm.preferences.value.pgsHdrColors },
         sourcePositionMs = ::realPosition,
         isPlaying = { player.isPlaying },
         playbackSpeed = { player.playbackParameters.speed },
@@ -4562,7 +4563,7 @@ class Controller internal constructor(
         delivery: SubtitleDelivery = subtitleDelivery,
     ): CreateSessionReq {
         val bound = playbackIntent.bindSessionIntent(
-            body = body,
+            body = body.withSubtitleColors(vm.preferences.value.pgsHdrColors),
             caps = requestCaps,
             serverProtocol = Session.displayAwareAutoProtocol,
             planProtocol = requestPlan.displayAwareAutoProtocol,
@@ -9505,6 +9506,9 @@ internal class SharedPlayerController(
     val owner: SharedPlaybackOwner = SharedPlaybackOwner(scope, { tv.plurx.app.data.SharedDecisionClient.create() }, renderer,
         preparedHandoff = vm.preferences.value.preparedReplacement,
         deadlineClock = android.os.SystemClock::elapsedRealtime)
+
+    /** The viewer's subtitle language, which a subtitle replay prefers as the library player does. */
+    val subtitleLanguage: String get() = vm.subLang
 
     val sharedCaptions = SharedProgressiveCaptions(api = { vm.api() }, scope = scope,
         currentBinding = { owner.captionReadBinding.value }, player = { active }, mediaOriginMs = { activeOriginMs })

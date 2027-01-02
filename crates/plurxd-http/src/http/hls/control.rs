@@ -161,6 +161,7 @@ pub async fn start(
         // wire-presence inference it has always had.
         quality_auto: None,
         subtitle_burn: None, // the deprecated GET bridge never offered a burn
+        subtitle_burn_pq: false,
         subtitle_burn_sdr: None,
         native_subtitles: None,
         subtitle: None,

@@ -321,7 +321,9 @@ class PlaybackSurfaceFenceTest(unittest.TestCase):
             r"@Published\s+(?:private(?:\(set\))?\s+)?var\s+(\w+)", shared_source)))
         # Shared delivery delegates to the local renderer. Reconnecting is
         # informational: buffered playback stays visible while B retries.
-        self.assertEqual(shared, ["busy", "failure", "notice", "plan", "playback", "playing", "preparing", "reconnecting", "starting", "statusSummary"])
+        # Subtitle replay publishes its session and pending rewind position.
+        self.assertEqual(shared, ["busy", "failure", "notice", "plan", "playback", "playing", "preparing",
+                                  "reconnecting", "starting", "statusSummary", "subtitleReplay", "subtitleReplaySeekMs"])
         self.assertEqual(published, [
             # Caption placement refreshes the Level 5 diagnostic in Playback Info.
             "captionPlacement",

@@ -236,6 +236,70 @@ class SharedPlaybackOwnerTest {
         } finally { owner.stop() }
     }
 
+    @Test fun replayRestoreCannotRestartRetiredPlayback(): Unit = runBlocking {
+        val f = SharedFixture("425"); f.login()
+        val renderer = Renderer(f.log)
+        val owner = SharedPlaybackOwner(this, { SharedDecisionClient.forTest(f.transport()) }, renderer)
+        try {
+            owner.start(f.plan(f.context()))
+            owner.change(SharedSelection(PlaybackQuality.Auto, subtitle = 4))
+            assertEquals(4, owner.selection.value?.subtitle)
+            renderer.position = 42_000
+            val before = f.starts
+            f.control = { _, _ -> 410 to """{"code":"session_ended"}""" }
+            owner.restoreSubtitle(null).join()
+            assertEquals(before, f.starts)
+            assertTrue(owner.retiredWhilePlaying.value)
+            assertFalse(renderer.active)
+            owner.retry()
+            assertEquals(before + 1, f.starts)
+            assertEquals(42_000L, renderer.position)
+            assertTrue(renderer.active)
+            assertNull(owner.selection.value?.subtitle)
+        } finally { owner.stop() }
+    }
+
+    @Test fun replayRestoreQueuedBehindRetirementCannotStart(): Unit = runBlocking {
+        val f = SharedFixture("426"); f.login()
+        val renderer = Renderer(f.log)
+        val owner = SharedPlaybackOwner(this, { SharedDecisionClient.forTest(f.transport()) }, renderer)
+        val release = java.util.concurrent.CountDownLatch(1)
+        try {
+            owner.start(f.plan(f.context(), selection = SharedSelection(PlaybackQuality.Auto, subtitle = 4)))
+            f.control = { _, _ ->
+                release.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                410 to """{"code":"session_ended"}"""
+            }
+            val beat = owner.launch { tickNow(false) }
+            kotlinx.coroutines.withTimeout(2_000) { while (f.controls == 0) kotlinx.coroutines.yield() }
+            val restore = owner.restoreSubtitle(null)
+            kotlinx.coroutines.yield()
+            release.countDown()
+            beat.join(); restore.join()
+            assertEquals(1, f.starts)
+            assertEquals(1, f.controls)
+            assertTrue(owner.retiredWhilePlaying.value)
+            assertFalse(renderer.active)
+            owner.retry()
+            assertEquals(2, f.starts)
+            assertNull(owner.selection.value?.subtitle)
+        } finally { release.countDown(); owner.stop() }
+    }
+
+    @Test fun replayRestoreKeepsRecoveryBudget(): Unit = runBlocking {
+        val f = SharedFixture("427"); f.login()
+        val renderer = Renderer(f.log)
+        val owner = SharedPlaybackOwner(this, { SharedDecisionClient.forTest(f.transport()) }, renderer)
+        try {
+            owner.start(f.plan(f.context(), selection = SharedSelection(PlaybackQuality.Auto, subtitle = 4)))
+            repeat(2) { owner.rendererFailed(502, "fragment")?.join() }
+            owner.restoreSubtitle(null).join()
+            assertNull(owner.selection.value?.subtitle)
+            repeat(2) { owner.rendererFailed(502, "fragment")?.join() }
+            assertTrue(owner.exhausted.value)
+        } finally { owner.stop() }
+    }
+
     @Test fun retiredMediaWaitsForViewerAuthorization(): Unit = runBlocking {
         val f = SharedFixture("220"); f.login()
         val renderer = Renderer(f.log)

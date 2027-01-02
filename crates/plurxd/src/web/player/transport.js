@@ -389,7 +389,8 @@ function playbackProgressTick(v,p,frameSample=false){
         if(now-observer.since>=PERSISTENT_STALL_MS&&!observer.unavailable){
           observer.unavailable=true;
           clientLog(Object.assign({level:"warn",event:"native_frame_observation",detail:"observation_unavailable",
-            message:"Native clock and decode progressed without frame callbacks; presentation remains unproven."},playbackContext()));
+            message:"Native clock and decode progressed without frame callbacks; presentation remains unproven. "
+              +describePlaybackVideoFrameRequest(v)},playbackContext()));
         }
       }
       observer.clock=clock;observer.decoded=decoded;observer.frames=frames;
@@ -872,6 +873,7 @@ function handlePlaybackPlaying(v,p){
 // End even a page entering bfcache: restoring it restores the closed modal,
 // rather than a decoder whose server session was retired while it was frozen.
 function closeVodForPageHide(){
+  releaseWaitingSessions();
   const p=PLAYER;
   const preparation=/** @type {typeof beginPlaybackPreparation & {active?:unknown}} */ (beginPlaybackPreparation);
   if(!(document.getElementById("modal")?.classList.contains("open")

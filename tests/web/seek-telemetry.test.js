@@ -215,7 +215,7 @@ test('close abandons an unpresented dispatched seek exactly once',async()=>{
 });
 test('owner exhaustion abandons an unpresented seek before stopping timers',async()=>{
   const h=harness();await h.dispatch(30);Object.assign(h.c,{retireHlsTerminalAttempt:()=>{},
-    pausePlaybackInternally:()=>{},stopPlayerTimers:()=>{}});
+    pausePlaybackInternally:()=>{},stopPlayerTimers:()=>{},playbackSurfaceGeneration:()=>null,playbackSurfaceStep:()=>{}});
   vm.runInContext(source('stopPlayerForExhaustion'),h.c);
   h.c.stopPlayerForExhaustion();h.c.stopPlayerForExhaustion();
   assert.equal(h.posts.filter(x=>x.event==='seek_abandoned').length,1);

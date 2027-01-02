@@ -9,6 +9,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import tv.plurx.app.data.ClientInfo
+import tv.plurx.app.data.CreateSessionReq
 import tv.plurx.app.data.DeviceCaps
 import tv.plurx.app.data.DisplayCaps
 import tv.plurx.app.data.Delivery
@@ -504,6 +505,14 @@ class SubtitlePolicyTest {
         assertEquals(1080, height(PlaybackQuality.Q1080, hdr10 = true))
         assertNull(height(PlaybackQuality.Auto, hdr10 = true))
         assertEquals("an SDR burn keeps its promise", 2160, height(PlaybackQuality.Q1080, hdr10 = false))
+    }
+
+    @Test
+    fun everySessionCarriesTheSubtitleColourChoice() {
+        val burn = CreateSessionReq(playback_id = "pb", request_id = "r", subtitle_burn = 1)
+        assertEquals(true, burn.withSubtitleColors(true).subtitle_burn_pq)
+        assertNull(burn.withSubtitleColors(false).subtitle_burn_pq)
+        assertEquals(true, burn.copy(subtitle_burn = null).withSubtitleColors(true).subtitle_burn_pq)
     }
 
     @Test

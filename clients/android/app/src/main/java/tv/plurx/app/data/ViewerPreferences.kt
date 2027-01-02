@@ -167,6 +167,8 @@ data class ViewerPreferences(
     val playbackQuality: PlaybackQuality = PlaybackQuality.Auto,
     val hdrDisplayPeak: HdrDisplayPeak = HdrDisplayPeak.Auto,
     val subtitleReadiness: SubtitleReadiness = SubtitleReadiness.OnDemand,
+    /** The viewer says image subtitles were authored for HDR; PGS cannot. HDR titles only. */
+    val pgsHdrColors: Boolean = false,
     val autoSkip: Boolean = false,
     val autoplayNext: Boolean = true,
     val playbackInfoMode: String = "standard",

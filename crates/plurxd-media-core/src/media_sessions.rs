@@ -3597,6 +3597,50 @@ fn is_zero_i64(value: &i64) -> bool {
 /// Select the prepared scalar VOD envelope on the existing playlist path.
 pub const PREPARED_VOD_NATIVE_MODE: u8 = 2;
 
+/// The playlist a prepared VOD successor is offered under. The client's
+/// platform and the incumbent's playlist choose it, so the origin decides and
+/// a remote owner can only check that it is one of these.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreparedVodPlaylist {
+    /// The bare media playlist.
+    Media,
+    /// A one-variant master, for a player that reads the frame rate there.
+    SingleVariant,
+    /// A native master with subtitles, anchored where the successor begins.
+    Subtitles { acquisition_start_ms: i64 },
+}
+
+impl PreparedVodPlaylist {
+    pub fn url(self, session_id: &str) -> String {
+        let playlist = format!("/api/v1/hls/{session_id}/index.m3u8");
+        let mode = PREPARED_VOD_NATIVE_MODE;
+        match self {
+            Self::Media => playlist,
+            Self::SingleVariant => format!("{playlist}?native={mode}"),
+            Self::Subtitles {
+                acquisition_start_ms,
+            } => format!(
+                "{playlist}?native={mode}&acquisition_start_ms={}",
+                acquisition_start_ms.max(0)
+            ),
+        }
+    }
+
+    /// Whether `url` offers exactly this session, and starts nowhere but at
+    /// `start_seconds` when it names a start.
+    pub fn offers(url: &str, session_id: &str, start_seconds: f64) -> bool {
+        [
+            Self::Media,
+            Self::SingleVariant,
+            Self::Subtitles {
+                acquisition_start_ms: (start_seconds * 1_000.0).round() as i64,
+            },
+        ]
+        .into_iter()
+        .any(|playlist| playlist.url(session_id) == url)
+    }
+}
+
 pub const PREPARED_VIDEO_RELAY_PREFIX: &str = "prepared-video-";
 
 /// Canonical, nonnegative milliseconds carried by the existing segment

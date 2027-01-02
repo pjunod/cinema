@@ -17938,6 +17938,7 @@ async fn pgs_overlay_contract_is_authenticated_typed_and_immutable() {
         duration_ms: Some(10_000),
         container: Some("mkv".into()),
         video_codec: Some("hevc".into()),
+        hdr: Some("hdr10".into()),
         subtitle_streams: vec![
             SubtitleStream {
                 index: 0,
@@ -17969,8 +17970,14 @@ async fn pgs_overlay_contract_is_authenticated_typed_and_immutable() {
         .expect("read file")
         .expect("file exists");
 
-    let generation = crate::pgs_overlay::generation(&file, 0);
-    let generation_dir = crate::pgs_overlay::generation_dir(&state.subs_dir, &file, 0);
+    let generation =
+        crate::pgs_overlay::generation(&file, 0, crate::pgs_overlay::PaletteColors::Sdr);
+    let generation_dir = crate::pgs_overlay::generation_dir(
+        &state.subs_dir,
+        &file,
+        0,
+        crate::pgs_overlay::PaletteColors::Sdr,
+    );
     let objects_dir = generation_dir.join("objects");
     std::fs::create_dir_all(&objects_dir).expect("objects");
     let png = b"content-addressed-png-fixture";
@@ -18005,6 +18012,21 @@ async fn pgs_overlay_contract_is_authenticated_typed_and_immutable() {
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()["cache-control"], "private, no-cache");
     assert!(response.headers().get("etag").is_some());
+    // The other reading of the colours is another generation, not this one.
+    let (status, body) = call(
+        &app,
+        get(&format!("{manifest_uri}?colors=pq"), Some(&admin)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(
+        status_of(
+            &app,
+            get(&format!("{manifest_uri}?colors=hlg"), Some(&admin))
+        )
+        .await,
+        StatusCode::BAD_REQUEST
+    );
 
     let object_uri =
         format!("/api/v1/files/{file_id}/subs/0/overlay/{generation}/objects/{object_hash}.png");
@@ -21693,6 +21715,79 @@ async fn item_detail_carries_the_title_logo_when_there_is_one() {
             }
         }
     }
+}
+
+/// An episode has no backdrop of its own, so Home sends its show's beside it
+/// and leaves `backdrop`, which clients prefer on ordinary cards, alone.
+#[tokio::test]
+async fn home_and_search_send_an_episode_its_shows_backdrop() {
+    use plurx_core::domain::MetadataPatch;
+
+    let (app, state) = test_state();
+    let admin = setup_admin(&app).await;
+    let seeded = seed_content(&state).await;
+    let (status, _) = call(
+        &app,
+        post(
+            &format!("/api/v1/items/{}/progress", seeded.ep),
+            Some(&admin),
+            json!({ "position_ms": 600_000, "duration_ms": 6_000_000 }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let card = |body: &Value, row: &str, id: i64| {
+        body[row]
+            .as_array()
+            .expect("row")
+            .iter()
+            .find(|card| card["id"] == id)
+            .unwrap_or_else(|| panic!("item {id} is in {row}: {body}"))
+            .clone()
+    };
+    let (_, hubs) = call(&app, get("/api/v1/hubs", Some(&admin))).await;
+    let episode = card(&hubs, "continue_watching", seeded.ep);
+    assert!(episode.get("show_backdrop").is_none(), "{episode}");
+
+    for (id, file) in [
+        (seeded.show, "show-wide.jpg"),
+        (seeded.movie, "movie-wide.jpg"),
+    ] {
+        state
+            .store
+            .apply_metadata(
+                id,
+                &MetadataPatch {
+                    backdrop_path: Some(file.into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("backdrop");
+    }
+    let (_, hubs) = call(&app, get("/api/v1/hubs", Some(&admin))).await;
+    for row in ["continue_watching", "recently_added"] {
+        let episode = card(&hubs, row, seeded.ep);
+        assert_eq!(
+            episode["show_backdrop"],
+            format!("/api/v1/images/show-wide.jpg?v={}", episode["updated_at"]),
+            "{row}"
+        );
+        assert!(episode["backdrop"].is_null(), "{row}: {episode}");
+    }
+    let movie = card(&hubs, "recently_added", seeded.movie);
+    assert!(movie.get("show_backdrop").is_none(), "{movie}");
+
+    let (status, found) = call(&app, get("/api/v1/search?q=target", Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK, "{found}");
+    let episode = card(&found, "results", seeded.ep);
+    assert_eq!(
+        episode["show_backdrop"],
+        format!("/api/v1/images/show-wide.jpg?v={}", episode["updated_at"]),
+        "search"
+    );
+    assert!(episode["backdrop"].is_null(), "{episode}");
 }
 
 #[tokio::test]

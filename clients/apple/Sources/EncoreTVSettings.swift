@@ -76,7 +76,7 @@ struct EncoreTVSettingsView: View {
             if let lastSpot { focus = lastSpot }
             apply?()
         }) { open in
-            EncoreTVSettingChoices(panel: open) { chosen = $0; panel = nil }
+            EncoreTVSettingChoices(panel: open) { chosen = $0; panel = nil }.ownsCoverFocus()
         }
         .alert("Clear pending local reports and sign out?", isPresented: $confirmingSignOut) {
             Button("Clear local reports and sign out", role: .destructive) { model.logout() }

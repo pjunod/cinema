@@ -759,6 +759,18 @@ jobs:
         uses: ./.github/actions/cargo-cache
         with:
           lane: rust-gate
+      # Clippy writes no machine code, so two of its compilers fit this 14 GiB, as in the
+      # fast gate. Two compilers of the test build do not: plurx-core's library and test
+      # build alone take 17.8 GiB, so the job keeps CARGO_BUILD_JOBS=1. Clippy therefore
+      # runs here first, and the `lint` of the commands below finds its result.
+      - name: Run Clippy with the Cargo jobs that fit it
+        if: ${{ inputs.workspace_rust_evidence == '' && (!matrix.partition || matrix.partition == 'core') }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          sized="$(python3 scripts/ci-cargo-jobs --profile check)"
+          export "$sized"
+          make fmt-check lint
       - name: Authenticate historical workspace Rust outcomes
         id: workspace-continuation
         if: inputs.workspace_rust_evidence != ''
@@ -1232,7 +1244,8 @@ jobs:
       - cluster_transport_recovery_learner
     if: github.server_url != 'https://github.com' && (always() && needs.scope.outputs.cluster_auth == 'true')
     runs-on: [ci-nonvoter-store]
-    timeout-minutes: 30
+    # Building the validator alone took up to 27 minutes on a busy host.
+    timeout-minutes: 60
     steps:
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -1343,9 +1356,8 @@ jobs:
     runs-on: [ci-nonvoter-heavy-amd64]
     # On a cold target in 22661, compilation took over
     # 85 minutes. Leave time for serial recovery and cache cleanup.
+    # CARGO_BUILD_JOBS is derived from the limits the first step verifies.
     timeout-minutes: 120
-    env:
-      CARGO_BUILD_JOBS: "1"
     steps:
       - name: Verify effective nonvoter resource bounds
         shell: sh
@@ -1377,6 +1389,8 @@ jobs:
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      - name: Size Cargo parallelism from the container's limits
+        run: python3 scripts/ci-cargo-jobs --profile archive >> "$GITHUB_ENV"
       - uses: ./.github/actions/rust-toolchain
       - id: cargo-cache
         uses: ./.github/actions/cargo-cache
@@ -1400,6 +1414,10 @@ jobs:
           cache-root: ${{ steps.cargo-cache.outputs.cache-root }}
           budget-gb: ${{ steps.cargo-cache.outputs.budget-gb }}
           last-used: ${{ steps.cargo-cache.outputs.last-used }}
+      # This job has no container: the numbers are the runner service's since it started.
+      - name: Report the job's memory use
+        if: always()
+        run: python3 scripts/ci-cargo-jobs --report
 
   cluster_daemon:
     name: cluster daemon contracts
@@ -1784,9 +1802,8 @@ jobs:
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
     # A cold clustered server build can take the old 25-minute budget before
     # the custody and browser checks start (run 16492).
+    # CARGO_BUILD_JOBS is derived from the container limits the first step verifies.
     timeout-minutes: 60
-    env:
-      CARGO_BUILD_JOBS: "1"
     steps:
       - name: Verify effective nonvoter resource bounds
         shell: sh
@@ -1873,6 +1890,8 @@ jobs:
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      - name: Size Cargo parallelism from the container's limits
+        run: python3 scripts/ci-cargo-jobs --profile archive >> "$GITHUB_ENV"
       - uses: ./.github/actions/rust-toolchain
       - id: cargo-cache
         uses: ./.github/actions/cargo-cache
@@ -1947,6 +1966,9 @@ jobs:
           if [ "${PLURX_WORKSPACE_MODE:-}" = persistent-bind ] && [ -n "${HOST_WORKSPACE_OWNER:-}" ]; then
             chown -R "$HOST_WORKSPACE_OWNER" "$GITHUB_WORKSPACE"
           fi
+      - name: Report the job's memory use
+        if: always()
+        run: python3 scripts/ci-cargo-jobs --report
 
   android_jvm:
     name: Android JVM tests and lint

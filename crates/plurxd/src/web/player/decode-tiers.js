@@ -1035,6 +1035,9 @@ function beginPlayAttempt(fileId,title,resumeMs,knownDurMs,meta,reservedOpenAtte
     // and file identity, leaving its preparing surface and breaking Close.
     if(predecessor?.started){
       PLAYER=predecessor;
+      // A prompt the create owner already raised stays; it is about this refusal.
+      if(!error?.surfaceRaised)
+        returnToAttachedAttempt(predecessor,predecessor.mediaAttachment||predecessor.retainedCaptionAttachment);
       if(latest&&samePlaybackFile(predecessor,fileId,meta)){
         const audio=selectedAudioIndex(wanted);
         Object.assign(predecessor,{wantsPlayback:wanted.wantsPlayback,
@@ -1884,6 +1887,7 @@ async function executePlaybackMediaChange(p,change){
     return true;
   }catch(e){
     if(!live()) return false;
+    returnToAttachedAttempt(p);
     if(change.naturalBoundary){
       if(p.abr) p.abr.switching=false;
       return false;

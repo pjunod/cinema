@@ -782,7 +782,8 @@ class SelfHost:
                  ACTIVATION_FAILPOINT_ENV: "",
                  "PLURX_JELLYFIN_PORT": str(self.jellyfin_port)},
         )
-        deadline = time.time() + 60
+        # As `playback-lab`'s limit: a busy CI host has taken over 60 s.
+        deadline = time.time() + 180
         while time.time() < deadline:
             if self.proc.poll() is not None:
                 raise Fail(f"plurxd exited {self.proc.returncode}; {self.log_tail()}")

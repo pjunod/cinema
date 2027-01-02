@@ -104,6 +104,106 @@ class SharedPreparedHandoffTest {
         owner.stop()
     }
 
+    @Test fun replayRestoreCannotReopenAfterCommitReplaysRetire(): Unit = runBlocking {
+        val f = SharedFixture("431"); f.login()
+        val renderer = Renderer(f.log)
+        val owner = owner(this, f, renderer)
+        try {
+            owner.start(f.plan(f.context(), selection = SharedSelection(PlaybackQuality.Auto, subtitle = 4)))
+            var attempts = 0
+            f.control = { _, body ->
+                if (ack(body)?.get("state")?.jsonPrimitive?.content == "committed") {
+                    attempts++
+                    410 to """{"code":"session_ended"}"""
+                } else 200 to offer(f, body)
+            }
+            owner.restoreSubtitle(null).join()
+            until("commit replays finish") { f.log.contains("delete ${f.session(9)}") }
+            assertEquals(3, attempts)
+            assertEquals(1, f.starts)
+            assertTrue(owner.retiredWhilePlaying.value)
+            assertFalse(renderer.active)
+        } finally { owner.stop() }
+    }
+
+    @Test fun pausedReplayRestoreRetirementWaitsForExplicitPlay(): Unit = runBlocking {
+        val f = SharedFixture("429"); f.login()
+        val renderer = Renderer(f.log)
+        val owner = owner(this, f, renderer)
+        try {
+            owner.start(f.plan(f.context(), selection = SharedSelection(PlaybackQuality.Auto, subtitle = 4)))
+            owner.setPlaying(false)
+            f.control = { _, body -> 200 to f.accepted(body, "staging") }
+            owner.restoreSubtitle(null).join()
+            owner.mediaAnswer(tv.plurx.app.data.SharedDeliveryAnswer(410, "session_ended"))
+            assertEquals(1, f.starts)
+            assertFalse(renderer.active)
+            assertFalse(owner.retiredWhilePlaying.value)
+            owner.setPlaying(true)
+            assertEquals(2, f.starts)
+            assertTrue(renderer.active)
+            assertNull(owner.selection.value?.subtitle)
+        } finally { owner.stop() }
+    }
+
+    @Test fun pendingSelectionSurvivesPreparationFallbackUntilStart(): Unit = runBlocking {
+        val f = SharedFixture("430"); f.login()
+        val renderer = Renderer(f.log)
+        val owner = owner(this, f, renderer)
+        val deciding = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        try {
+            owner.start(f.plan(f.context()))
+            f.control = { index, body -> 200 to f.accepted(body, if (index == 1) "staging" else "none") }
+            f.decisionWire = {
+                deciding.countDown()
+                release.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                f.decision("transcode")
+            }
+            owner.change(manual720)
+            assertEquals(manual720, owner.standingSelection)
+            until("fallback is deciding") { deciding.count == 0L }
+            assertEquals(manual720, owner.standingSelection)
+            val tracks = requireNotNull(owner.standingSelection).copy(audio = 2)
+            release.countDown()
+            owner.change(tracks)
+            assertEquals(manual720.copy(audio = 2), owner.selection.value)
+        } finally { release.countDown(); owner.stop() }
+    }
+
+    @Test fun audioAfterRefusalKeepsAutoStepDown(): Unit = runBlocking {
+        val f = SharedFixture("428"); f.login()
+        val renderer = Renderer(f.log)
+        val owner = SharedPlaybackOwner(this, { SharedDecisionClient.forTest(f.transport()) }, renderer,
+            preparedHandoff = true, clock = { 0L })
+        try {
+            f.startReply = { index, _ ->
+                JsonObject(Json.parseToJsonElement(f.hlsReply(index)).jsonObject + ("height" to JsonPrimitive(1080))).toString()
+            }
+            owner.start(f.plan(f.context()))
+            f.decisionWire = { f.decision("transcode") }
+            f.control = { _, _ -> 409 to """{"code":"owner_changed"}""" }
+            val rejected = SharedSelection(PlaybackQuality.Q1080)
+            owner.change(rejected)
+            assertEquals(PlaybackQuality.Auto, owner.selection.value?.quality)
+            f.control = { _, body -> 200 to offer(f, body, expiresInMs = 60_000) }
+            renderer.successorReady = false
+            renderer.transfer = AutoCompletedTransfer(1_000_000, 4_000, 0L, "https://b.test", true, false, null,
+                "https://b.test/api/v1/hls/${f.session(1)}/seg01.m4s", 2_000)
+            owner.tickNow(false)
+            until("Auto stages a lower height") { renderer.successorAt != null }
+            f.control = { _, body -> 200 to f.accepted(body, "none") }
+            val standing = requireNotNull(owner.standingSelection)
+            assertEquals(PlaybackQuality.Auto, standing.quality)
+            owner.change(standing.copy(audio = 2))
+            val asked = f.body("control ${f.session(1)}", f.controls - 1).getValue("selection").jsonObject
+            assertEquals(2, asked.getValue("audio_track").jsonPrimitive.int)
+            assertEquals(720, asked.getValue("quality").jsonObject.getValue("height").jsonPrimitive.int)
+            assertEquals(SharedSelection(PlaybackQuality.Auto, audio = 2), owner.selection.value)
+            assertEquals(720, owner.currentPlan?.selection?.quality?.rungHeight)
+        } finally { owner.stop() }
+    }
+
     @Test fun slowFragmentStagesLowerHeightWithBufferAndUsesOfferedDeadline(): Unit = runBlocking {
         val f = SharedFixture("421"); f.login()
         val renderer = Renderer(f.log)

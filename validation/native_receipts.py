@@ -768,7 +768,10 @@ CASE_PRE_TIMEOUT_RUNNER_SHA256 = '834944f7ee9e7d235a921a604b4bb150e158b3ca4c169b
 # records alongside ordinary events using the pinned transcript parser.
 # This digest leaves out the runner's REQUIRED list (runner_digest): adding a
 # journey does not change how the others are selected, run or recorded.
-CASE_RUNNER_SHA256 = '92130caecb11fb20f8f2ded07e863b2cd501ddc6818320320524d196381c9b9c'
+# 2027-01-01: the runner also saves samples of a frozen app and its crash
+# reports. Selection, commands, outcomes and receipt checks are unchanged, but
+# passes of the runner before it are not carried over: no transition names it.
+CASE_RUNNER_SHA256 = '6243ce572b2f81e0790c84e8e057d11476005f86c94ab5d9cb4f85c9ed7a80c9'
 CASE_TIMEOUT_TRANSCRIPT_SHA256 = '9f7e17957a8f0166093a3a95b55c6007b527e165754effee92d93b20c52f6ef7'
 CASE_TRANSCRIPT_SHA256 = '31e86fd3fcf09375c4b49c7b9de0fed02ab63ec2b68e4516d8cf98e619bb5aff'
 # PR #2449 changes the tvOS journey target's help marker, without changing

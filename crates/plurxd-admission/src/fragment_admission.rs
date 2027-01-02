@@ -107,6 +107,9 @@ pub struct FragmentAdmission {
     // A parked admission keeps its heavy lane while lending the CPU bundle.
     _permit: std::sync::Mutex<Option<crate::admission::TranscodePermit>>,
     _heavy: Option<tokio::sync::OwnedSemaphorePermit>,
+    /// The place of pictures that have the heavy lane among all the pictures
+    /// a viewer waits for (`TranscodeManager::admit_wanted_artwork`).
+    _beside: Option<tokio::sync::OwnedSemaphorePermit>,
     // Last: release original physical permits before the admission barrier.
     _restart_admission: plurxd_cluster::serving_fence::RestartAdmission,
 }
@@ -152,8 +155,16 @@ impl FragmentAdmission {
             speech_gpu: std::sync::Mutex::new(None),
             _permit: Some(permit).into(),
             _heavy: Some(heavy),
+            _beside: None,
             _restart_admission: restart_admission,
         }
+    }
+
+    /// Also hold `beside` for as long as this admission runs.
+    #[must_use]
+    pub fn beside(mut self, beside: tokio::sync::OwnedSemaphorePermit) -> Self {
+        self._beside = Some(beside);
+        self
     }
 
     /// Bounded qualification for an active playback successor.
@@ -194,6 +205,7 @@ impl FragmentAdmission {
             speech_gpu: std::sync::Mutex::new(None),
             _permit: std::sync::Mutex::new(None),
             _heavy: None,
+            _beside: None,
             _restart_admission: restart_admission,
         }
     }

@@ -1659,6 +1659,7 @@ function playbackPanel(settings,readiness){
       ${setCardFoot("saveStreaming")}`);
   const local=setCard(`${cardHead("This browser only","Saved in this browser. Nothing here reaches the server or another viewer.",`<span class="pill acc">local</span>`)}
       ${togRow("autonext","Auto-play the next episode when one finishes","",autoNextOn(),'onchange="setAutoNext(this.checked)"')}
+      ${togRow("pgshdr","Image subtitles are made for HDR","For discs whose image subtitles look dim or grey on HDR titles. Leave it off otherwise: normal subtitles would look wrong.",imageSubtitlesForHdr(),'onchange="setImageSubtitlesForHdr(this.checked)"')}
       <div class="tog"><span>Measured playback limits<small>When an original stream loses visible frames, this browser remembers that exact media load — codec/profile, resolution, bit depth, dynamic range, and a 10 Mb/s bitrate band — and lets <b>Auto</b> transcode it next time instead of stuttering first. A measurement expires after 30 days; <b>Quality → Original</b> always bypasses it.</small></span></div>
       <div class="row" id="dlrow">${decodeLimitsSummary()}</div>`,{local:true});
   // Chapter thumbnails and both decoder controls graduated from Developer on

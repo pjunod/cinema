@@ -2402,6 +2402,7 @@ async fn the_blocked_get_cap_setting_is_read_and_bounded() {
         Pipeline::Cpu,
     ));
     let req = SessionRequest {
+        subtitle_burn_pq: false,
         split_audio: false,
         vod_copy_layout: None,
         rolling_hls_layout: None,
@@ -4177,6 +4178,7 @@ async fn the_hdr10_grade_is_refused_until_every_precondition_is_proved() {
 #[test]
 fn the_grade_is_part_of_a_request_identity() {
     let request = SessionRequest {
+        subtitle_burn_pq: false,
         split_audio: false,
         vod_copy_layout: None,
         rolling_hls_layout: None,
@@ -5085,6 +5087,7 @@ async fn local_vod_text_plan_uses_retained_engine_font_authority() {
         target_height: 1080,
         pipeline: Pipeline::Cpu,
         subtitle_burn: Some(SubtitleBurn {
+            pq_palette: false,
             subtitle_index: 0,
             bitmap: false,
         }),
