@@ -45,6 +45,36 @@ async fn brokered_packet_probe_launches_with_a_bound_descriptor_manifest() {
         (probe, Some(owned.as_path())),
         (PathBuf::from("tools/ffprobe"), None),
     ] {
+        let mut metadata = tokio::process::Command::new(&program);
+        metadata.args([
+            "-v",
+            "error",
+            "-threads",
+            "1",
+            "-print_format",
+            "json",
+            "-show_format",
+            "-show_streams",
+            "-show_chapters",
+            url,
+        ]);
+
+        let before = source_lifetime::launch_snapshot();
+        let output = super::brokered_metadata_probe_output(
+            metadata,
+            Duration::from_secs(5),
+            1024,
+            "index metadata probe",
+            None,
+            crate::process_control::ChildWork::background("fragment index metadata probe"),
+        )
+        .await
+        .expect("bounded brokered metadata probe");
+        assert_eq!(output.stdout, b"{\"packets\":[]}\n");
+        assert_eq!(
+            source_lifetime::launch_snapshot().unverified,
+            before.unverified + 1
+        );
         let mut command = tokio::process::Command::new(program);
         command.args([
             "-v",
@@ -88,6 +118,110 @@ async fn brokered_packet_probe_launches_with_a_bound_descriptor_manifest() {
         assert!(output.status.success() && output.stdout.is_empty());
         assert_eq!(*folded.lock().expect("fold"), b"{\"packets\":[]}\n");
     }
+}
+
+#[cfg(unix)]
+async fn run_index_metadata_fixture(
+    script: &str,
+    budget: std::time::Duration,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+) -> Result<super::BoundedOutput, super::HeldProbeError> {
+    let mut command = tokio::process::Command::new("/bin/sh");
+    command.args(["-c", script]);
+    super::brokered_metadata_probe_output(
+        command,
+        budget,
+        4,
+        "index metadata probe",
+        cancel,
+        crate::process_control::ChildWork::background("test"),
+    )
+    .await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn index_metadata_keeps_its_pipe_limits_and_failure_classes() {
+    use super::HeldProbeError;
+    use std::time::Duration;
+    let run = |script| run_index_metadata_fixture(script, Duration::from_secs(5), None);
+    assert_eq!(run("printf 1234").await.expect("exact cap").stdout, b"1234");
+    for script in ["printf 12345", "printf 12345 >&2", "exit 2"] {
+        assert!(matches!(run(script).await, Err(HeldProbeError::Failed(_))));
+    }
+    assert!(matches!(
+        run("kill -9 $$").await,
+        Err(HeldProbeError::Interrupted(_))
+    ));
+    assert!(matches!(
+        run_index_metadata_fixture("exec /bin/sleep 10", Duration::from_millis(100), None).await,
+        Err(HeldProbeError::Timeout(_))
+    ));
+    let cancel = tokio_util::sync::CancellationToken::new();
+    cancel.cancel();
+    assert!(matches!(
+        run_index_metadata_fixture("exit 0", Duration::from_secs(5), Some(&cancel)).await,
+        Err(HeldProbeError::Interrupted(_))
+    ));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn index_metadata_stops_with_the_source_and_keeps_its_active_deadline() {
+    use plurx_core::process::bounded::{pausable, SourcePauseController, SourcePausePhase};
+    use std::time::Duration;
+    let dir = crate::test_tempdir().expect("source pause fixture");
+    let ready = dir.path().join("started");
+    let release = dir.path().join("release");
+    let mut command = tokio::process::Command::new("/bin/sh");
+    command
+        .args([
+            "-c",
+            r#"echo ready > "$1"; while [ ! -f "$2" ]; do /bin/sleep 0.04; done; printf '{}'"#,
+            "probe",
+        ])
+        .arg(&ready)
+        .arg(&release);
+    let owner = SourcePauseController::new_slot_gated(Duration::from_secs(20));
+    let budget = Duration::from_secs(3);
+    let probe = pausable(
+        owner.clone(),
+        super::brokered_metadata_probe_output(
+            command,
+            budget,
+            1024,
+            "index metadata probe",
+            None,
+            crate::process_control::ChildWork::background("test"),
+        ),
+    );
+    let hold = async {
+        while !ready.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let revision = owner.request_pause();
+        // A standalone wall timer would run out, and an unenlisted child
+        // would let the owner acknowledge before it had stopped.
+        assert_eq!(owner.observation().phase, SourcePausePhase::Stopping);
+        while owner.observation().phase != SourcePausePhase::Paused {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(owner.confirm_capacity_hold(revision));
+        std::fs::write(&release, b"").expect("permit the probe to exit on resume");
+        tokio::time::sleep(budget + Duration::from_millis(250)).await;
+        owner.end_capacity_hold();
+        assert!(owner.resume(revision));
+    };
+    tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::pin!(probe);
+        tokio::select! {
+            result = &mut probe => panic!("probe returned before resume: {:?}", result.err()),
+            () = hold => {}
+        }
+        assert_eq!(probe.await.expect("resumed probe").stdout, b"{}");
+    })
+    .await
+    .expect("bounded pause and resume");
 }
 
 #[cfg(unix)]
