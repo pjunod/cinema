@@ -1787,7 +1787,7 @@ async fn decision_for_file(
 
     // Only the grant-authorized Source may supply C4 evidence. Derive the
     // index identity from the compatible copy *before* choosing an encode.
-    // Reuse this read below; a measured decision adds no catalogue reads.
+    // Reuse the lookup below only if the final video pipeline still matches.
     let source_link = q
         .shared_link
         .filter(|_| matches!(marker_policy, PlanningReadPolicy::StoredSourceEvidence));
@@ -1805,7 +1805,7 @@ async fn decision_for_file(
         .with_dolby_vision_conversion(decision.convert_dolby_vision);
         let identity = crate::fragindex::identity_for(&file, video);
         let index = state.store.fragment_index(id, &identity).await?;
-        shared_indexed = Some(index.is_some());
+        shared_indexed = Some((identity, index.is_some()));
         shared_probe = Some(probe);
         shared_peak_kbps = index
             .as_ref()
@@ -1985,8 +1985,8 @@ async fn decision_for_file(
     .with_dolby_vision_conversion(decision.convert_dolby_vision);
     let vod_identity = crate::fragindex::identity_for(&file, vod_video);
     let vod_indexed = match shared_indexed {
-        Some(indexed) => indexed,
-        None => state
+        Some((identity, indexed)) if identity.matches(&vod_identity) => indexed,
+        _ => state
             .store
             .fragment_index(id, &vod_identity)
             .await?
