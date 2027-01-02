@@ -60,6 +60,10 @@ pub(crate) struct SourceStartRegistry {
     #[cfg(test)]
     member_handler_calls: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
+    fail_reference_read: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    expire_direct_open: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
     discovery_pause: crate::seam_hooks::PauseSlot,
     #[cfg(test)]
     preparation_finished_pause: crate::seam_hooks::PauseSlot,
@@ -1387,10 +1391,9 @@ async fn status(
         // ending one cannot be kept by a retry, whatever the Store says later.
         .map_err(|_| { let retiring = owned.actor.is_retiring(); tracing::warn!(target: "plurx::sharing", stage = "source_status.ledger_read", error_class = "store", retiring, "Source status refused"); if retiring { unavailable() } else { live_refusal_retry() } })?
         .ok_or_else(|| { tracing::warn!(target: "plurx::sharing", stage = "source_status.ledger_read", error_class = "absent", "Source status refused"); unavailable() })?;
-    let cleanup_only = headers.cleanup_only()
-        || current.is_err()
-        || ledger.state.is_sealed()
-        || entry.ending.lock().expect("Source ending owner").is_some();
+    let ending =
+        ledger.state.is_sealed() || entry.ending.lock().expect("Source ending owner").is_some();
+    let cleanup_only = headers.cleanup_only() || current.is_err() || ending;
     if !cleanup_only {
         receiver_presentation::require_current_receiver(&entry, &headers)?;
         if !headers.arrived_forwarded()
@@ -1490,10 +1493,24 @@ async fn status(
         owned.assignment.binding().incarnation_id(),
         owned.actor.settlement_status() == Some(Ok(())),
     );
-    Ok(status_projection(
-        facts,
-        crate::sharing_client::persistence::Terminal::Ended,
-    ))
+    // The ingress may have lost a reference read even though this owner
+    // is live. Only the owner's own evidence can make cleanup terminal.
+    let ended = ending
+        || owned.actor.is_retiring()
+        || facts["state"] == "settled"
+        || (!cleanup_only && !owned.actor.is_direct());
+    if ended {
+        Ok(status_projection(
+            facts,
+            crate::sharing_client::persistence::Terminal::Ended,
+        ))
+    } else {
+        let mut response = axum::Json(facts).into_response();
+        response
+            .extensions_mut()
+            .insert(super::sharing::answer::UnresolvedStatus);
+        Ok(response)
+    }
 }
 
 // Preserve the exact cleanup payload for older callers. Only an affirmed
@@ -2984,12 +3001,27 @@ async fn current_reference<H: AuthenticationHeaders + Send + Sync + ?Sized>(
             unavailable()
         }
     };
-    let witness = match state
+    let witness = state
         .store
         .source_item_file_witness(&hash, grant, target.item_id.clone(), target.file_id.clone())
-        .await
-        .map_err(|_| unavailable())?
-    {
+        .await;
+    #[cfg(test)]
+    let witness = {
+        use std::sync::atomic::Ordering;
+        if state.source_http_starts.fail_reference_read.fetch_update(
+            Ordering::AcqRel,
+            Ordering::Acquire,
+            |n| n.checked_sub(1),
+        ) == Ok(1)
+        {
+            Err(plurx_core::error::StoreError::Identity(
+                "fixture reference read".into(),
+            ))
+        } else {
+            witness
+        }
+    };
+    let witness = match witness.map_err(|_| unavailable())? {
         SourceDetailsRead::Authorized(witness) => witness,
         SourceDetailsRead::Capacity => return Err(unavailable()),
         SourceDetailsRead::Unavailable => return Err(removed()),

@@ -2196,7 +2196,12 @@ impl SourceViewerActor {
                     .ok_or(ended)?;
                 (
                     SourceResourcePayload::File(
-                        publication.result.map_err(vod_wait_refusal)?.ok_or(ended)?,
+                        // A live publication with no such object says nothing
+                        // about the session. Decline only this resource.
+                        publication
+                            .result
+                            .map_err(vod_wait_refusal)?
+                            .ok_or(unsupported)?,
                     ),
                     publication.owner,
                 )

@@ -18,8 +18,8 @@ use plurx_core::{
 };
 use serde::{de::DeserializeOwned, Deserialize};
 pub use source_channel::{
-    ChannelRequest, ChannelResource, SourceChannel, SourceChannels, PERSISTENT_CHANNEL_FEATURE,
-    REQUEST_BUDGET_FEATURE, REQUEST_BUDGET_HEADER,
+    ChannelRequest, ChannelResource, ResourceFailure, SourceChannel, SourceChannels,
+    PERSISTENT_CHANNEL_FEATURE, REQUEST_BUDGET_FEATURE, REQUEST_BUDGET_HEADER,
 };
 use source_channel::{Driver, PeerSender, Wire};
 use std::{net::SocketAddr, sync::Arc, time::Duration};

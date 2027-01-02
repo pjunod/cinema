@@ -1033,8 +1033,8 @@ async fn actual_pinned_playback(
         );
         assert_eq!(
             source_resource_status.load(Ordering::Relaxed),
-            422,
-            "the actual pinned Source rejected the unsupported caption track"
+            503,
+            "the negotiated Source kept the session retryable for an unsupported track"
         );
         assert_eq!(source_starts.load(Ordering::Relaxed), 1);
         assert_eq!(
@@ -2457,7 +2457,7 @@ async fn actual_pinned_prepared_handoff(
     pair.finish().await;
 }
 
-async fn b_request(
+pub(super) async fn b_request(
     address: std::net::SocketAddr,
     h2: bool,
     method: &str,

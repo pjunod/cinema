@@ -56,10 +56,22 @@ impl LiveRetry {
 
 // Only the closed terminal envelope is affirmative. Missing, truncated,
 // over-budget and future answers all leave the session intact.
-fn refusal(_status: StatusCode, retry: Option<&HeaderValue>, bytes: &[u8]) -> PeerError {
+fn refusal(
+    resource: bool,
+    status: StatusCode,
+    retry: Option<&HeaderValue>,
+    bytes: &[u8],
+) -> PeerError {
     let fallback = (peer_retry_after_secs(retry).max(1) * 1000) as u32;
     match serde_json::from_slice::<Answer>(bytes) {
         Ok(Answer::Terminal { code }) => PeerError::LiveTerminal(code),
+        Ok(Answer::Transient { code, .. })
+            if resource
+                && status == StatusCode::SERVICE_UNAVAILABLE
+                && code == "sharing_start_unsupported" =>
+        {
+            PeerError::Rejected(StatusCode::UNPROCESSABLE_ENTITY)
+        }
         Ok(Answer::Transient {
             code,
             retry_after_ms,
@@ -134,6 +146,7 @@ impl PeerConnection {
                 .headers_mut()
                 .insert(HEADER, HeaderValue::from_static("v1"));
         }
+        let resource = request.uri().path().ends_with("/resources");
         let response = self
             .sender
             .send_request(request)
@@ -158,7 +171,7 @@ impl PeerConnection {
         let bytes = axum::body::to_bytes(Body::new(response.into_body()), 4096)
             .await
             .unwrap_or_default();
-        Err(refusal(status, retry.as_ref(), &bytes))
+        Err(refusal(resource, status, retry.as_ref(), &bytes))
     }
 }
 
@@ -184,7 +197,7 @@ mod tests {
                 r#"{"code":"ended","persistence":"terminal""#,
             ] {
                 assert!(matches!(
-                    refusal(status, None, bytes.as_bytes()),
+                    refusal(true, status, None, bytes.as_bytes()),
                     PeerError::LiveRetry(_)
                 ));
             }
@@ -197,11 +210,12 @@ mod tests {
                 serde_json::to_vec(&serde_json::json!({"persistence":"terminal","code":code}))
                     .unwrap();
             assert!(
-                matches!(refusal(StatusCode::GONE,None,&bytes), PeerError::LiveTerminal(name) if name.code() == code.as_str().unwrap())
+                matches!(refusal(true, StatusCode::GONE,None,&bytes), PeerError::LiveTerminal(name) if name.code() == code.as_str().unwrap())
             );
         }
         assert!(matches!(
             refusal(
+                true,
                 StatusCode::SERVICE_UNAVAILABLE,
                 None,
                 br#"{"code":"segment_pending","persistence":"transient","retry_after_ms":750}"#

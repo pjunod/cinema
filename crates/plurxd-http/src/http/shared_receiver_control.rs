@@ -129,8 +129,11 @@ impl ReceiverStartActor {
                 &self.0.peer_session,
                 &known,
             ))
-            .await
-            .map_err(|error| live_failure(peer.answer_persistence(), error));
+            .await;
+        if let Err(error) = &receipt {
+            self.observe_terminal(state, error)?;
+        }
+        let receipt = receipt.map_err(|error| live_failure(peer.answer_persistence(), error));
         // Source IO can park; the original login and exact binding must still
         // hold before any observation reaches the client.
         self.current_delivery_attachment(state).await?;
@@ -217,6 +220,9 @@ impl ReceiverStartActor {
                 &forwarded,
             ))
             .await;
+        if let Err(error) = &receipt {
+            self.observe_terminal(state, error)?;
+        }
         self.current_delivery_attachment(state)
             .await
             .inspect_err(refused("attachment_recheck"))?;

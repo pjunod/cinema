@@ -554,6 +554,16 @@ pub(super) async fn direct_bytes(
     if !owned.actor.is_direct() {
         return Err(SourceStartFailure::Unsupported.response());
     }
+    #[cfg(test)]
+    let deadline = if state
+        .source_http_starts
+        .expire_direct_open
+        .swap(false, std::sync::atomic::Ordering::AcqRel)
+    {
+        std::time::Instant::now()
+    } else {
+        deadline
+    };
     let opened = owned
         .actor
         .open_direct(deadline)

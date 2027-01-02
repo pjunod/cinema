@@ -420,6 +420,14 @@ impl SourceChannel {
             .map(|(peer, _)| peer)
     }
 }
+/// Only a failed acquisition lacks a responding stream. An authenticated
+/// response belongs to its own stream, even across a rolling upgrade.
+#[derive(Debug)]
+pub enum ResourceFailure {
+    Acquisition(PeerError),
+    Response { negotiated: bool, error: PeerError },
+}
+
 #[derive(Clone)]
 pub struct ChannelResource<'a> {
     pub request: ChannelRequest<'a>,
@@ -438,21 +446,42 @@ impl SourceChannel {
         &self,
         input: ChannelResource<'_>,
     ) -> Result<(playback::SourceResourceHead, Body), PeerError> {
-        let (peer, identity) = self.media(input.request.clone()).await?;
-        // Classify each response using that stream's verified capability,
-        // including the one-shot status preflight and range reopens.
-        let classify = |negotiated: bool, error: PeerError| match error {
-            PeerError::LiveRetry(_) | PeerError::LiveTerminal(_) => error,
-            _ if negotiated => PeerError::Unavailable,
-            _ => error,
-        };
+        self.resource_with_origin(input)
+            .await
+            .map_err(|failure| match failure {
+                ResourceFailure::Acquisition(error)
+                | ResourceFailure::Response {
+                    negotiated: false,
+                    error,
+                }
+                | ResourceFailure::Response {
+                    error: error @ (PeerError::LiveRetry(_) | PeerError::LiveTerminal(_)),
+                    ..
+                } => error,
+                ResourceFailure::Response { .. } => PeerError::Unavailable,
+            })
+    }
+
+    /// Retain the answering stream's negotiation for the Receiver. Only
+    /// acquisition failures may use the owner's previous negotiation.
+    pub async fn resource_with_origin(
+        &self,
+        input: ChannelResource<'_>,
+    ) -> Result<(playback::SourceResourceHead, Body), ResourceFailure> {
+        let (peer, identity) = self
+            .media(input.request.clone())
+            .await
+            .map_err(ResourceFailure::Acquisition)?;
         if !identity.supports(PERSISTENT_CHANNEL_FEATURE) {
-            let mut status = self.status(input.request).await?;
+            let mut status = self
+                .status(input.request)
+                .await
+                .map_err(ResourceFailure::Acquisition)?;
             let negotiated = status.answer_persistence();
             status
                 .file_status(input.credential, input.viewer, input.session, input.known)
                 .await
-                .map_err(|error| classify(negotiated, error))?;
+                .map_err(|error| ResourceFailure::Response { negotiated, error })?;
         }
         let supports_range =
             identity.supports(RESOURCE_RANGE_FEATURE) && ResourceRange::allowed(input.resource);
@@ -467,7 +496,7 @@ impl SourceChannel {
                 input.range.filter(|_| supports_range),
             )
             .await
-            .map_err(|error| classify(negotiated, error))?;
+            .map_err(|error| ResourceFailure::Response { negotiated, error })?;
         head.supports_range = supports_range;
         Ok((head, body))
     }
@@ -566,6 +595,20 @@ mod tests {
                             Response::new(Body::from(identity))
                         } else {
                             assert!(request.uri().path().ends_with("/resources"));
+                            if headers.contains_key("fixture-refusal") {
+                                let affirmed = request.headers().contains_key(persistence::HEADER);
+                                let bytes = request.into_body().collect().await.unwrap().to_bytes();
+                                let input: serde_json::Value =
+                                    serde_json::from_slice(&bytes).unwrap();
+                                assert_eq!(
+                                    input.get("range").is_some(),
+                                    headers["fixture-refusal"] == "range"
+                                );
+                                let mut response = Response::new(Body::from("plain failure"));
+                                *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+                                assert_eq!(affirmed, headers.contains_key("fixture-persistence"));
+                                return Ok(response);
+                            }
                             assert_eq!(request.headers()[persistence::HEADER], "v1");
                             let budget = request.headers()[REQUEST_BUDGET_HEADER]
                                 .to_str()
@@ -616,6 +659,86 @@ mod tests {
             identity,
             rtt: started.elapsed(),
         })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shared_review_resource_uses_responding_slot_including_reopens() {
+        for negotiated in [false, true] {
+            for reopen in [false, true] {
+                let channel = route();
+                let calls = Arc::new(AtomicUsize::new(0));
+                let stop = CancellationToken::new();
+                let req = || ChannelRequest {
+                    guard: Arc::new(()),
+                    stop: &stop,
+                    deadline: Instant::now() + Duration::from_secs(8),
+                };
+                let features = |v1| {
+                    let mut list = vec![PERSISTENT_CHANNEL_FEATURE, RESOURCE_RANGE_FEATURE];
+                    if v1 {
+                        list.push(persistence::FEATURE);
+                    }
+                    list
+                };
+                let mut headers = HeaderMap::new();
+                headers.insert(
+                    "fixture-refusal",
+                    if reopen { "range" } else { "full" }.parse().unwrap(),
+                );
+                if negotiated {
+                    headers.insert("fixture-persistence", "v1".parse().unwrap());
+                }
+                let media = features(negotiated);
+                let control = features(!negotiated);
+                channel
+                    .acquire(&channel.media, req(), |g| {
+                        fixture(&channel, g, headers, calls.clone(), &media)
+                    })
+                    .await
+                    .unwrap();
+                let (other, _) = channel
+                    .acquire(&channel.control, req(), |g| {
+                        fixture(&channel, g, HeaderMap::new(), calls.clone(), &control)
+                    })
+                    .await
+                    .unwrap();
+                assert_ne!(other.answer_persistence(), negotiated);
+                let (session, known, _, _) = playback::resource_tests::fixture();
+                let resource =
+                    plurx_core::sharing_resources::SharingHlsResource::parse("seg00001.m4s")
+                        .unwrap();
+                let result = channel
+                    .resource_with_origin(ChannelResource {
+                        request: req(),
+                        credential: &Secret::from_cleartext("fixture"),
+                        viewer: &"b".repeat(64),
+                        session: &session,
+                        known: &known,
+                        resource: &resource,
+                        range: reopen.then_some(ResourceRange {
+                            start: 8192,
+                            end: Some(16383),
+                        }),
+                    })
+                    .await;
+                let Err(ResourceFailure::Response {
+                    negotiated: actual,
+                    error,
+                }) = result
+                else {
+                    panic!("expected response failure")
+                };
+                assert_eq!(actual, negotiated);
+                if negotiated {
+                    assert!(matches!(error, PeerError::LiveRetry(_)));
+                } else {
+                    assert!(matches!(
+                        error,
+                        PeerError::Rejected(StatusCode::SERVICE_UNAVAILABLE)
+                    ));
+                }
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]

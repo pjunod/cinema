@@ -2501,6 +2501,7 @@ paths = [
   "crates/plurxd-http/src/http/shared_receiver_assets.rs",
   "crates/plurxd-http/src/http/shared_source_assets.rs",
   "crates/plurxd-http/src/http/shared_receiver_fixture.rs",
+  "crates/plurxd-http/src/http/shared_receiver_outage_tests.rs",
   "crates/plurxd-http/src/http/shared_receiver_shaped_link.rs",
   "crates/plurxd-http/src/sharing_protocol_fixture.rs",
   "crates/plurxd-http/src/http/shared_source_playback.rs",

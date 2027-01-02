@@ -1101,6 +1101,24 @@ impl ReceiverStartActor {
         negotiated
     }
 
+    // Record authenticated terminal evidence on the exact owner before
+    // another await. Dropping a waiter cannot retract it. No content or
+    // delivery proof is released here.
+    fn observe_terminal(
+        &self,
+        state: &AppState,
+        error: &crate::sharing_client::PeerError,
+    ) -> Result<(), ReceiverStartError> {
+        if let crate::sharing_client::PeerError::LiveTerminal(code) = error {
+            self.begin_retirement(
+                Arc::new(state.clone()),
+                plurx_core::sharing_receiver_retirement::ReceiverRetirementReason::Revoked,
+            );
+            return Err(ReceiverStartError::LiveTerminal(*code));
+        }
+        Ok(())
+    }
+
     fn source_ended(&self, state: Arc<AppState>) -> axum::response::Response {
         use axum::response::IntoResponse;
         self.begin_retirement(
@@ -1861,7 +1879,7 @@ impl ReceiverStartActor {
             .map_err(|_| ReceiverStartError::Unresolved)?;
         let channel = self.channel(state, &received);
         let opened = wait
-            .during(channel.resource(ChannelResource {
+            .during(channel.resource_with_origin(ChannelResource {
                 request: self.channel_request(lifetime, deadline),
                 credential: &received.credential,
                 viewer: &received.viewer_hash,
@@ -1871,6 +1889,9 @@ impl ReceiverStartActor {
                 range,
             }))
             .await;
+        if let Err(plurxd_app::sharing_client::ResourceFailure::Response { error, .. }) = &opened {
+            self.observe_terminal(state, error)?;
+        }
         if let Some(at) = channel.last_authenticated_at() {
             // Other sessions can use this channel. Transport contact alone
             // must never extend this session's progress window.
@@ -1879,30 +1900,35 @@ impl ReceiverStartActor {
         // Source IO can park. Reobserve the original B login, exact route,
         // current binding and delivery grant before returning bytes or retry.
         self.current_delivery_attachment(state).await?;
-        opened.map_err(|error| match error {
-            crate::sharing_client::PeerError::Busy { retry_after_secs } => {
-                ReceiverStartError::ResourceBusy { retry_after_secs }
-            }
-            crate::sharing_client::PeerError::Rejected(
-                axum::http::StatusCode::UNPROCESSABLE_ENTITY,
-            ) if matches!(
-                resource.kind(),
-                plurx_core::sharing_resources::SharingHlsResourceKind::SubtitlePlaylist { .. }
-                    | plurx_core::sharing_resources::SharingHlsResourceKind::SubtitleSegment { .. }
-            ) =>
+        opened.map_err(|error| self.resource_failure(resource.kind(), error))
+    }
+
+    fn resource_failure(
+        &self,
+        kind: plurx_core::sharing_resources::SharingHlsResourceKind,
+        failure: plurxd_app::sharing_client::ResourceFailure,
+    ) -> ReceiverStartError {
+        use plurxd_app::sharing_client::{PeerError, ResourceFailure};
+        match failure {
+            ResourceFailure::Acquisition(error) => self.dial_failure(error),
+            ResourceFailure::Response {
+                error: PeerError::Busy { retry_after_secs },
+                ..
+            } => ReceiverStartError::ResourceBusy { retry_after_secs },
+            ResourceFailure::Response {
+                error: PeerError::Rejected(axum::http::StatusCode::UNPROCESSABLE_ENTITY),
+                negotiated,
+            } if negotiated
+                || matches!(
+                    kind,
+                    plurx_core::sharing_resources::SharingHlsResourceKind::SubtitlePlaylist { .. }
+                        | plurx_core::sharing_resources::SharingHlsResourceKind::SubtitleSegment { .. }
+                ) =>
             {
                 ReceiverStartError::Unsupported
             }
-            // A failed channel acquisition may never produce an identity.
-            // Fall back to this session's last verified negotiation while
-            // preserving explicit terminal and retry answers from the wire.
-            other => live_failure(
-                self.0
-                    .persistence
-                    .load(std::sync::atomic::Ordering::Relaxed),
-                other,
-            ),
-        })
+            ResourceFailure::Response { negotiated, error } => live_failure(negotiated, error),
+        }
     }
     async fn current_source_status(
         &self,
@@ -1974,6 +2000,9 @@ impl ReceiverStartActor {
         .map_err(|_| ReceiverStartError::PeerUnavailable)?
         .inspect(|_| self.0.contact.session_progress())
         .map_err(|error| {
+            if let Err(terminal) = self.observe_terminal(state, &error) {
+                return terminal;
+            }
             log_source_status_peer_failure("status_exchange", error);
             #[cfg(test)]
             eprintln!("B real Source status exchange error={error:?}");
@@ -3263,18 +3292,12 @@ pub(super) async fn receiver_media_actor(
         Err(ReceiverStartError::ResourceBusy { retry_after_secs }) => {
             return resource_busy_response(retry_after_secs).into_response();
         }
-        Err(ReceiverStartError::Unsupported)
-            if matches!(
-                resource.kind(),
-                plurx_core::sharing_resources::SharingHlsResourceKind::SubtitlePlaylist { .. }
-                    | plurx_core::sharing_resources::SharingHlsResourceKind::SubtitleSegment { .. }
-            ) =>
-        {
+        Err(ReceiverStartError::Unsupported) => {
             return unsupported_resource(
                 &actor.0.intent.recipe.source_request_id.to_string(),
                 suffix,
                 request.uri().query(),
-                "subtitle_unsupported",
+                "resource_unsupported",
             );
         }
         // Local authority failure, or the legacy peer refusal classification.
@@ -3304,14 +3327,6 @@ pub(super) async fn receiver_media_actor(
                         Instant::now() + budget::MEDIA,
                     )
                     .await
-                    .inspect_err(|error| {
-                        if matches!(error, ReceiverStartError::LiveTerminal(_)) {
-                            actor.begin_retirement(
-                                state.clone(),
-                                plurx_core::sharing_receiver_retirement::ReceiverRetirementReason::Revoked,
-                            );
-                        }
-                    })
                     .map(|(opened, _)| opened)
             }
         })
@@ -3652,6 +3667,66 @@ mod tests {
         let before = tokio::time::Instant::now();
         assert_eq!(next_renewal(&mut renewal, &mut probes).await, Err(terminal));
         assert!(before.elapsed().is_zero());
+    }
+
+    #[test]
+    fn shared_review_receiver_uses_last_negotiation_only_for_acquisition() {
+        use axum::http::StatusCode;
+        use plurx_core::sharing_resources::SharingHlsResource;
+        use plurxd_app::sharing_client::{PeerError, ResourceFailure};
+        let registry = ReceiverStartRegistry::default();
+        let request = intent("attempt");
+        let (entry, _) = registry
+            .register(
+                request.clone(),
+                "attempt".into(),
+                "player",
+                &wrapper(&request),
+            )
+            .unwrap();
+        let owner = ReceiverStartActor(entry);
+        let media = SharingHlsResource::parse("seg00001.m4s").unwrap();
+        let subtitle = SharingHlsResource::parse("subs/2/seg00000.vtt").unwrap();
+        for negotiated in [true, false] {
+            owner
+                .0
+                .persistence
+                .store(!negotiated, std::sync::atomic::Ordering::Relaxed);
+            let classify = |resource: &SharingHlsResource, status| {
+                owner.resource_failure(
+                    resource.kind(),
+                    ResourceFailure::Response {
+                        negotiated,
+                        error: PeerError::Rejected(status),
+                    },
+                )
+            };
+            let refused = StatusCode::SERVICE_UNAVAILABLE;
+            let unsupported = StatusCode::UNPROCESSABLE_ENTITY;
+            assert_eq!(
+                classify(&media, refused),
+                live_failure(negotiated, PeerError::Rejected(refused))
+            );
+            assert_eq!(
+                owner.resource_failure(
+                    media.kind(),
+                    ResourceFailure::Acquisition(PeerError::Rejected(refused))
+                ),
+                live_failure(!negotiated, PeerError::Rejected(refused))
+            );
+            assert_eq!(
+                classify(&subtitle, unsupported),
+                ReceiverStartError::Unsupported
+            );
+            assert_eq!(
+                classify(&media, unsupported),
+                if negotiated {
+                    ReceiverStartError::Unsupported
+                } else {
+                    peer_failure(PeerError::Rejected(unsupported))
+                }
+            );
+        }
     }
 
     #[tokio::test]
@@ -4747,6 +4822,10 @@ pub(super) async fn test_actual_lease_commit_read_overlap(state: &AppState, sess
         "the beat is saved under the renewed lease"
     );
 }
+
+#[cfg(all(test, unix))]
+#[path = "shared_receiver_outage_tests.rs"]
+mod owner_outage_tests;
 
 #[cfg(test)]
 mod outage_policy_tests {

@@ -3048,6 +3048,189 @@ async fn set_ledger_unreadable(fixture: &RealSourceStartFixture, unreadable: boo
         .expect("ledger fixture");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shared_review_routed_object_miss_and_subtitle_leave_live_owner() {
+    use crate::sharing_client::persistence::HEADER;
+    let mut fixture = real_source_start_fixture_with(SourceFixtureMode::Encoded, None).await;
+    let live = LiveSourceSession::start(&fixture, false).await;
+    let url = format!("{}/resources", live.operation);
+    let mut recipe: Value = serde_json::from_slice(&live.status_body).unwrap();
+    for object in ["seg99999.m4s", "subs/2/seg00000.vtt"] {
+        recipe["resource"] = json!(object);
+        let mut headers = fixture.headers.clone();
+        headers.insert(HEADER, "v1".parse().unwrap());
+        let reply = actual_resource_request(
+            live.address,
+            true,
+            &url,
+            headers,
+            serde_json::to_vec(&recipe).unwrap(),
+        )
+        .await;
+        assert_eq!(reply.status(), StatusCode::SERVICE_UNAVAILABLE, "{object}");
+        assert_eq!(reply.headers()["retry-after"], "1");
+        let bytes = axum::body::to_bytes(reply.into_body(), 4096).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["persistence"], "transient", "{object}");
+        assert_eq!(body["code"], "sharing_start_unsupported", "{object}");
+        let legacy = actual_resource_request(
+            live.address,
+            true,
+            &url,
+            fixture.headers.clone(),
+            serde_json::to_vec(&recipe).unwrap(),
+        )
+        .await;
+        assert_eq!(
+            legacy.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{object}"
+        );
+        recipe["resource"] = json!("init.mp4");
+        let reply = actual_resource_request(
+            live.address,
+            true,
+            &url,
+            fixture.headers.clone(),
+            serde_json::to_vec(&recipe).unwrap(),
+        )
+        .await;
+        assert_eq!(reply.status(), StatusCode::OK);
+        assert!(!axum::body::to_bytes(reply.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+    fixture.headers.insert(HEADER, "v1".parse().unwrap());
+    set_ledger_unreadable(&fixture, true).await;
+    let reply = live.status(&fixture).await;
+    set_ledger_unreadable(&fixture, false).await;
+    assert!(LiveSourceSession::is_retry(reply).await);
+    live.assert_live(&fixture, "restored authority").await;
+    live.stop().await;
+    fixture.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shared_review_routed_reference_registration_custody_and_direct_deadline() {
+    use std::{
+        sync::atomic::Ordering,
+        time::{Duration, Instant},
+    };
+    let mut fixture = real_source_start_fixture_with(SourceFixtureMode::Direct, None).await;
+    let live = LiveSourceSession::start(&fixture, true).await;
+    let starts = &fixture.state.source_http_starts;
+    let entry = starts.entries.lock().unwrap()[0].clone();
+    let mut recipe: Value = serde_json::from_slice(&live.status_body).unwrap();
+    recipe["direct"] = json!(
+        crate::http::sharing_direct_wire::DirectByteRequest::from_request(
+            &axum::http::Method::HEAD,
+            &HeaderMap::new()
+        )
+        .unwrap()
+    );
+    fixture.headers.insert(
+        crate::sharing_client::persistence::HEADER,
+        "v1".parse().unwrap(),
+    );
+    let url = format!("{}/direct", live.operation);
+    let ask = |headers| {
+        actual_resource_request(
+            live.address,
+            true,
+            &url,
+            headers,
+            serde_json::to_vec(&recipe).unwrap(),
+        )
+    };
+    async fn transient(reply: axum::response::Response) {
+        assert_eq!(reply.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(reply.headers()["retry-after"], "1");
+        let bytes = axum::body::to_bytes(reply.into_body(), 4096).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap()["persistence"],
+            "transient"
+        );
+    }
+    starts.fail_reference_read.store(1, Ordering::Release);
+    transient(ask(fixture.headers.clone()).await).await;
+    assert_eq!(starts.fail_reference_read.load(Ordering::Acquire), 0);
+    set_ledger_unreadable(&fixture, true).await;
+    let failed = ask(fixture.headers.clone()).await;
+    set_ledger_unreadable(&fixture, false).await;
+    transient(failed).await;
+    let held = entry
+        .registration_gate
+        .acquire(Instant::now() + Duration::from_secs(2))
+        .await
+        .unwrap();
+    let mut short = fixture.headers.clone();
+    short.insert("x-plurx-budget-ms", 500u32.into());
+    transient(ask(short).await).await;
+    drop(held);
+    starts.expire_direct_open.store(true, Ordering::Release);
+    transient(ask(fixture.headers.clone()).await).await;
+    assert!(!starts.expire_direct_open.load(Ordering::Acquire));
+    // Fill this node's actual custody slots with distinct H1 drivers.
+    // The ledger must refuse the next registration as a retry.
+    use plurx_core::sharing_ingress_custody::INGRESS_CONNECTIONS_PER_NODE;
+    let mut drivers = Vec::new();
+    for _ in 0..INGRESS_CONNECTIONS_PER_NODE {
+        let client = reqwest::Client::builder()
+            .http1_only()
+            .no_proxy()
+            .build()
+            .unwrap();
+        let answer = client
+            .post(format!("{}/status", live.operation))
+            .headers(fixture.headers.clone())
+            .body(live.status_body.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(answer.status(), StatusCode::OK);
+        let _ = answer.bytes().await.unwrap();
+        drivers.push(client);
+        if drivers.len() + 1 == INGRESS_CONNECTIONS_PER_NODE {
+            // One node cannot fill the 32-entry local queue before the
+            // eight-driver ledger limit. Hold duplicate references to an
+            // open driver to exercise the earlier local admission check.
+            use plurx_core::sharing_ingress_custody::INGRESS_CONNECTIONS_PER_SESSION;
+            {
+                let mut queue = entry.local_custody.lock().unwrap();
+                assert_eq!(queue.len(), drivers.len());
+                let held = queue[0].clone();
+                queue.resize(INGRESS_CONNECTIONS_PER_SESSION, held);
+            }
+            let before = entry.registration_gate.1.load(Ordering::Relaxed);
+            transient(ask(fixture.headers.clone()).await).await;
+            assert_eq!(
+                entry.registration_gate.1.load(Ordering::Relaxed),
+                before,
+                "local cap precedes a ledger registration"
+            );
+            entry.local_custody.lock().unwrap().truncate(drivers.len());
+        }
+    }
+    assert_eq!(
+        entry.local_custody.lock().unwrap().len(),
+        INGRESS_CONNECTIONS_PER_NODE
+    );
+    transient(ask(fixture.headers.clone()).await).await;
+    drop(drivers);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while live.status(&fixture).await.status() == StatusCode::SERVICE_UNAVAILABLE {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    live.assert_live(&fixture, "custody capacity recovered")
+        .await;
+    live.stop().await;
+    fixture.shutdown().await;
+}
+
 /// A Store that cannot answer just now is not the session's end: Status
 /// answers it as a retry and the owner's renewal tick keeps the session.
 /// Nothing renews the lease meanwhile, so the lease the Store last confirmed

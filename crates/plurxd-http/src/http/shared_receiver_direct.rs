@@ -104,8 +104,11 @@ impl ReceiverStartActor {
                 demand,
                 &direct,
             ))
-            .await
-            .map_err(|error| live_failure(negotiated, error));
+            .await;
+        if let Err(error) = &opened {
+            self.observe_terminal(state, error)?;
+        }
+        let opened = opened.map_err(|error| live_failure(negotiated, error));
         // Source IO can park. Reobserve the original B login, exact route,
         // current binding and delivery grant before returning any bytes.
         self.current_delivery_attachment(state).await?;

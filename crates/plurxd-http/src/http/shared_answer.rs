@@ -30,7 +30,15 @@ fn terminal(code: Terminal) -> Response {
     (StatusCode::GONE, Json(Answer::Terminal { code })).into_response()
 }
 
+#[derive(Clone, Copy)]
+pub(in crate::http) struct UnresolvedStatus;
+
 pub(in crate::http) async fn project(response: Response) -> Response {
+    let response = if response.extensions().get::<UnresolvedStatus>().is_some() {
+        StatusCode::SERVICE_UNAVAILABLE.into_response()
+    } else {
+        response
+    };
     let status = response.status();
     if let Some(code) = response.extensions().get::<Terminal>() {
         return terminal(*code);
@@ -70,6 +78,11 @@ pub(in crate::http) async fn project(response: Response) -> Response {
         }
         (StatusCode::GONE, "session_ended") => return terminal(Terminal::Ended),
         (StatusCode::GONE, "source_changed") => return terminal(Terminal::TitleRemoved),
+        // Persistence describes the session. Keep the permanent object
+        // refusal so the Receiver can answer this request with its own 422.
+        (StatusCode::UNPROCESSABLE_ENTITY, "sharing_start_unsupported") => {
+            "sharing_start_unsupported"
+        }
         (_, "segment_pending") => "segment_pending",
         (_, "sharing_resource_busy") => "sharing_resource_busy",
         _ => crate::sharing_client::SOURCE_LIVE_RETRY_CODE,

@@ -637,6 +637,59 @@ async fn member_budget_retries(
     assert_eq!(json!(confirmed.response().session_id), status["session_id"]);
     assert_eq!(calls(), before + 2);
     assert_eq!(retries(), signed_before + 1);
+
+    // A late failed ingress reference read permits cleanup only. Observe
+    // the same unsealed owner with and without explicit End evidence over
+    // the real signed hop. Preserve the old cleanup shape for legacy peers.
+    for (affirmed, ending) in [(false, false), (true, false), (true, true)] {
+        if ending {
+            let mut owner = entry.ending.lock().unwrap();
+            assert!(owner.is_none());
+            *owner = Some(Arc::new(SourceEndOwner {
+                task: Default::default(),
+                changed: Default::default(),
+                result: Default::default(),
+            }));
+        }
+        // Recipe selection and the route fingerprint each read first.
+        // Fail only the final read that selects cleanup-only forwarding.
+        registry.fail_reference_read.store(3, Ordering::Release);
+        let mut request = renewal();
+        if affirmed {
+            request.headers_mut().insert(
+                crate::sharing_client::persistence::HEADER,
+                "v1".parse().unwrap(),
+            );
+        }
+        let reply = sender.send_request(request).await.expect("signed cleanup");
+        assert_eq!(registry.fail_reference_read.load(Ordering::Acquire), 0);
+        if ending {
+            entry.ending.lock().unwrap().take();
+        }
+        let status = reply.status();
+        assert!(!reply
+            .headers()
+            .contains_key("x-plurx-member-status-terminal"));
+        assert_eq!(
+            reply.headers().contains_key("retry-after"),
+            affirmed && !ending
+        );
+        let bytes = axum::body::to_bytes(axum::body::Body::new(reply.into_body()), 4096)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        if !affirmed {
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body["state"], "unresolved");
+        } else if ending {
+            assert_eq!(status, StatusCode::GONE);
+            assert_eq!(body["code"], "ended");
+            assert_eq!(body["persistence"], "terminal");
+        } else {
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(body["persistence"], "transient");
+        }
+    }
 }
 
 async fn actual_nonowner_forwarding(

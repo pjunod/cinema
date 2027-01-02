@@ -1359,6 +1359,10 @@ fn is_unassigned_retarget(body: &[u8]) -> bool {
         })
 }
 
+// This field travels inside the authenticated member reply only. It never
+// comes from an inbound request or crosses the external peer boundary.
+const OWNER_TERMINAL: &str = "x-plurx-member-status-terminal";
+
 fn decode_control(body: &[u8]) -> Result<Response, ApiError> {
     let reply: ControlReply = serde_json::from_slice(body).map_err(|_| unavailable())?;
     let status = StatusCode::from_u16(reply.status).map_err(|_| unavailable())?;
@@ -1399,23 +1403,35 @@ fn decode_control(body: &[u8]) -> Result<Response, ApiError> {
     } else {
         None
     };
-    // The signed control hop preserves bytes, not response extensions.
-    // Restore the terminal marker only from a settled Status projection.
-    // An unresolved cleanup answer is never proof of settlement.
-    let settled = status == StatusCode::OK
-        && serde_json::from_slice::<serde_json::Value>(&bytes)
-            .ok()
-            .is_some_and(|v| {
-                v["state"] == "settled"
-                    && v.get("incarnation_id").is_some()
-                    && v.get("confirmation_id").is_none()
-            });
+    // Older members have no marker. Their settled receipt is positive
+    // evidence, while an unresolved cleanup body alone proves nothing.
+    let cleanup = (status == StatusCode::OK)
+        .then(|| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .flatten()
+        .filter(|v| v.get("incarnation_id").is_some() && v.get("confirmation_id").is_none());
     let mut response = Response::new(Body::from(bytes));
     *response.status_mut() = status;
-    if settled {
-        response
-            .extensions_mut()
-            .insert(crate::sharing_client::persistence::Terminal::Ended);
+    if let Some(facts) = cleanup {
+        use crate::sharing_client::persistence::Terminal;
+        let marker = reply
+            .headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(OWNER_TERMINAL))
+            .map(|(_, v)| v.as_str());
+        match (facts["state"].as_str(), marker) {
+            (Some("settled" | "unresolved"), Some("superseded")) => {
+                response.extensions_mut().insert(Terminal::Superseded);
+            }
+            (Some("settled"), _) | (Some("unresolved"), Some("ended")) => {
+                response.extensions_mut().insert(Terminal::Ended);
+            }
+            (Some("unresolved"), _) => {
+                response
+                    .extensions_mut()
+                    .insert(crate::http::sharing::answer::UnresolvedStatus);
+            }
+            _ => {}
+        }
     }
     if let Some(code) = code {
         response
@@ -1423,6 +1439,9 @@ fn decode_control(body: &[u8]) -> Result<Response, ApiError> {
             .insert(crate::http::error::ApiErrorCode::new(code));
     }
     for (name, value) in reply.headers {
+        if name.eq_ignore_ascii_case(OWNER_TERMINAL) {
+            continue;
+        }
         let name = axum::http::HeaderName::try_from(name).map_err(|_| unavailable())?;
         let value = axum::http::HeaderValue::try_from(value).map_err(|_| unavailable())?;
         response.headers_mut().append(name, value);
@@ -2090,8 +2109,9 @@ async fn pack_control(response: Response, deadline: Instant) -> Result<Vec<u8>, 
 }
 
 fn encode_control(parts: axum::http::response::Parts, bytes: Bytes) -> Result<Vec<u8>, ApiError> {
-    let headers: Vec<_> = end_to_end(&parts.headers)
+    let mut headers: Vec<_> = end_to_end(&parts.headers)
         .iter()
+        .filter(|(name, _)| name.as_str() != OWNER_TERMINAL)
         .map(|(name, value)| {
             Ok((
                 name.to_string(),
@@ -2099,6 +2119,12 @@ fn encode_control(parts: axum::http::response::Parts, bytes: Bytes) -> Result<Ve
             ))
         })
         .collect::<Result<_, ApiError>>()?;
+    if let Some(code) = parts
+        .extensions
+        .get::<crate::sharing_client::persistence::Terminal>()
+    {
+        headers.push((OWNER_TERMINAL.to_owned(), code.code().to_owned()));
+    }
     if headers.len() > 64 {
         return Err(unavailable());
     }
