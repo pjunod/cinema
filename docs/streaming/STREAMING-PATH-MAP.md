@@ -400,7 +400,7 @@ change deployed; older rolling rows read `not recorded`.
 
 | Still missing | Consequence |
 |---|---|
-| Engine facts for a session another node owns | the row has a route but no engine or rolling reason |
+| Session served by another node | A newly published session records the owner's chosen copy or encode engine on the ingress attempt. An earlier build or a replay without a local session event can still say only `session`. The encoder label, rolling reason and first playlist still need the local events. |
 | Client milestones before create and after first playlist | the paired remainder includes client and network work without timing each phase |
 | First-frame reports from the Linux player | all 15 Linux starts in the initial reading were unobserved |
 | Reports for every Apple start | 13 of 47 native starts with a recorded publication had a pair in the latest reading |

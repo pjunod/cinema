@@ -72,11 +72,9 @@ pub(crate) struct StartRow {
     pub outcome: String,
     /// The client event that reported the failure, when one did.
     pub failure: Option<String>,
-    /// `copy` or `transcode`: what the session that answered this create
-    /// does to the video. With `route` it names the engine (indexed copy,
-    /// rolling copy, indexed encode, rolling encode). Absent for a refusal,
-    /// a direct or progressive start, a session another node owns, and a row
-    /// from a node that predates the field.
+    /// `copy` or `transcode` from session_start or the published video
+    /// method recorded at ingress, including a remote owner. Direct and
+    /// progressive starts, refusals and older unmatched rows have no engine.
     #[serde(default)]
     pub engine: Option<String>,
     /// The session's encoder label as its `session_start` recorded it.
@@ -210,7 +208,19 @@ fn row_from_attempt(
         ttff_ms: presented,
         outcome: outcome.to_owned(),
         failure,
-        engine: session.and_then(|s| s.engine.clone()),
+        // Only the owner logs session_start. A remote create can still name
+        // the actual engine without joining clocks or asking a peer for logs.
+        engine: session.and_then(|s| s.engine.clone()).or_else(|| {
+            let method = extra.get("engine")?.as_str()?;
+            match (event.method.as_deref(), method) {
+                (Some("vod" | "rolling"), "copy" | "transcode")
+                    if event.reason.is_none() && event.session_id.is_some() =>
+                {
+                    Some(method.to_owned())
+                }
+                _ => None,
+            }
+        }),
         encoder: session.and_then(|s| s.encoder.clone()),
         rolling_reason: session.and_then(|s| s.rolling_reason.clone()),
         rolling_detail: session.and_then(|s| s.rolling_detail.clone()),
@@ -233,8 +243,8 @@ struct Settling {
 
 /// What the engine recorded about the session a create answered with: its
 /// `session_start` row and, on the rolling engine, its `rolling_start` row.
-/// Both are written by the node that owns the session, so a create this node
-/// handed to another owner has none here.
+/// Both live on the owner. A remote publication can supply the engine
+/// from its create, but these owner-side observations stay local.
 #[derive(Default)]
 struct SessionFacts {
     engine: Option<String>,

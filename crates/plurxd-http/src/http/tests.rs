@@ -14217,6 +14217,10 @@ async fn each_create_is_one_start_attempt_and_two_devices_on_a_title_are_two() {
         let extra: serde_json::Value =
             serde_json::from_str(row.extra.as_deref().expect("extra")).expect("extra JSON");
         assert_eq!(extra["owner_node"], "test-node");
+        assert_eq!(
+            extra["engine"], "copy",
+            "the create carries its published method before the session join"
+        );
         assert!(extra["client_build"]
             .as_str()
             .expect("client_build")
