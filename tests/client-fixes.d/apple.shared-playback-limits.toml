@@ -23,3 +23,11 @@ source = "clients/apple/Sources/SharedPlaybackPreview.swift"
 source_anchor = "admission: admission, activate: prepare"
 test = "clients/apple/Tests/EncoreSharedTitleTests.swift"
 test_anchor = "func testRemoteOriginalOnlyPreparesUntilExplicitPlay("
+
+[[fixes]]
+id = "apple.shared-original-presentation"
+commits = ["3348bba23818b2825eafa8030faa7a97ae22ecef"]
+source = "clients/apple/Sources/SharedLibrariesView.swift"
+source_anchor = "case .prepared(let plan): SharedPlayerView(plan: plan, requiresExplicitPlay: true)"
+test = "clients/apple/Tests/SharedPlaybackModelsTests.swift"
+test_anchor = "testDismissingCompanionOriginalDoesNotGatePhysicalOriginal("
