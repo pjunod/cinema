@@ -6,12 +6,17 @@ import Foundation
 struct PGSAppearance: Sendable {
     static let brightnessKey = "plurx.pgsBrightnessPercent"
     static let saturationKey = "plurx.pgsSaturationPercent"
+    static let hdrColorsKey = "plurx.pgsHdrColors"
     static let sizeKey = "plurx.pgsSizePercent"
     static let liftKey = "plurx.pgsLiftPercent"
     static let sizeOptions = [75, 90, 100, 110, 125, 150]
     static let liftOptions = [-5, 0, 5, 10, 15]
     static let brightnessOptions = [50, 75, 100, 125, 150]
     static let saturationOptions = [0, 50, 75, 100, 125, 150]
+
+    /// PGS has no field that says its colors were authored for HDR, so the
+    /// viewer does. The server converts them; it applies to HDR titles only.
+    static func hdrColors(defaults: UserDefaults = .standard) -> Bool { defaults.bool(forKey: hdrColorsKey) }
 
     let brightness: Int
     let saturation: Int

@@ -212,7 +212,7 @@ impl VodServe {
                 && binding.file_id == request.file_id
                 && binding.audio_index == request.audio_index
                 && binding.audio_offset_ms == request.audio_offset_ms
-                && binding.subtitle_burn == request.subtitle_burn
+                && binding.subtitle_burn == request.burn_identity()
                 && artifact.source_version == source.object_version()
                 && actual_audio.valid_snapshot())
             {
@@ -405,6 +405,7 @@ pub(crate) async fn test_reorder_candidate_cost_isolation(
         .expect("init");
     serve.shared.retained_artifacts.collect(temp.path()).await;
     let mut request = SessionRequest {
+        subtitle_burn_pq: false,
         split_audio: false,
         vod_copy_layout: None,
         rolling_hls_layout: None,
@@ -1697,7 +1698,7 @@ impl RetainedArtifactRegistry {
                     "binding_audio_index": binding.audio_index == request.audio_index,
                     "binding_request_audio_offset": binding.audio_offset_ms == request.audio_offset_ms,
                     "binding_incoming_audio_offset": binding.audio_offset_ms == incoming_file.audio_offset_ms,
-                    "binding_subtitle": binding.subtitle_burn == request.subtitle_burn,
+                    "binding_subtitle": binding.subtitle_burn == request.burn_identity(),
                 });
                 tracing::debug!(target: "plurxd::vodserve", request_binding_fields = %matches,
                     "Prepared candidate acquisition request comparisons");
@@ -1725,7 +1726,7 @@ impl RetainedArtifactRegistry {
             || binding.audio_index != request.audio_index
             || binding.audio_offset_ms != request.audio_offset_ms
             || binding.audio_offset_ms != incoming_file.audio_offset_ms
-            || binding.subtitle_burn != request.subtitle_burn
+            || binding.subtitle_burn != request.burn_identity()
         {
             return None;
         }
@@ -2963,6 +2964,7 @@ mod attachment_fixture {
             }];
         }
         let mut request = SessionRequest {
+            subtitle_burn_pq: false,
             split_audio: false,
             vod_copy_layout: None,
             rolling_hls_layout: None,
@@ -3052,7 +3054,7 @@ mod attachment_fixture {
                 file_id: file.id,
                 audio_index: request.audio_index,
                 audio_offset_ms: request.audio_offset_ms,
-                subtitle_burn: request.subtitle_burn,
+                subtitle_burn: request.burn_identity(),
                 grade: context.grade,
                 route: context.selected_candidate.route,
             });
@@ -4509,6 +4511,7 @@ mod tests {
             sustainable: true,
         };
         let request = SessionRequest {
+            subtitle_burn_pq: false,
             split_audio: false,
             vod_copy_layout: None,
             rolling_hls_layout: None,

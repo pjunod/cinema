@@ -2741,6 +2741,7 @@ fn staged_source_file() -> plurx_core::domain::MediaFile {
 
 fn staged_candidate_request() -> crate::transcode::SessionRequest {
     crate::transcode::SessionRequest {
+        subtitle_burn_pq: false,
         split_audio: false,
         vod_copy_layout: None,
         rolling_hls_layout: None,
@@ -2789,7 +2790,8 @@ async fn prepared_candidate_reuses_the_ordinary_plan_for_original_and_compound_c
             "00000000-0000-4000-8000-0000000000a1",
         )
     };
-    let predecessor = staged_predecessor_recipe(&route);
+    let mut predecessor = staged_predecessor_recipe(&route);
+    predecessor.request.subtitle_burn_pq = true;
     let source = staged_source_file();
     let caps = caps_v2(
         r#"{"v":2,"video":[{"codec":"h264","present":["sdr"],"max_height":2160}],"audio":["aac"],"containers":["mkv","mp4"]}"#,
@@ -2821,6 +2823,7 @@ async fn prepared_candidate_reuses_the_ordinary_plan_for_original_and_compound_c
         crate::transcode::SessionKind::Copy { .. }
     ));
     assert!(!original.automatic);
+    assert!(original.subtitle_burn_pq, "the viewer's palette choice");
 
     let compound_caps = caps_v2(
         r#"{"v":2,"video":[{"codec":"h264","present":["sdr"],"max_height":2160},{"codec":"hevc","present":["hdr10"],"max_height":2160}],"audio":["aac"],"containers":["mkv","mp4"]}"#,

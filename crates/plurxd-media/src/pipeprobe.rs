@@ -450,6 +450,8 @@ pub struct BurnFilters {
     /// `zscale`, `alphaextract` and `alphamerge` — with the above, what an
     /// HDR10 picture needs to carry a subtitle at its own brightness.
     pub hdr10: bool,
+    /// The filters that read a PGS palette authored for HDR.
+    pub pq_palette: bool,
     /// Whether the listing was read at all. A build that could not be asked
     /// is *not* treated as a build that answered "no": refusing a session on
     /// no evidence would be a new outage, so an unreadable listing lets the
@@ -496,6 +498,10 @@ pub fn burn_filters_from_listing(listing: &str) -> BurnFilters {
                     "alphamerge",
                 ],
             ),
+        pq_palette: declares_filters(
+            listing,
+            &["zscale", "setparams", "alphaextract", "alphamerge"],
+        ),
         probed: true,
     };
     if !caps.overlay && !caps.scale && !caps.subtitles {

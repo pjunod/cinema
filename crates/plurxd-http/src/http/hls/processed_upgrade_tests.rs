@@ -74,6 +74,7 @@ fn browser_hdr10_split_splice_requires_both_capability_and_confirmed_fel() {
 
 pub(in crate::http) fn ordinary_request(playback_id: &str) -> crate::transcode::SessionRequest {
     crate::transcode::SessionRequest {
+        subtitle_burn_pq: false,
         split_audio: false,
         vod_copy_layout: None,
         rolling_hls_layout: None,

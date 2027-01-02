@@ -587,6 +587,10 @@ pub struct SessionRequest {
     /// PGS tracks a UHD Blu-ray remux carries and which plurx simply had no
     /// answer for before.
     pub subtitle_burn: Option<i64>,
+    /// The viewer says PGS tracks are authored for HDR. Stated without a burn
+    /// too, so a successor that starts one inherits it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub subtitle_burn_pq: bool,
     /// Manual A/V correction for this playback only (positive delays audio).
     pub audio_offset_ms: i64,
     /// The client attaches copy video and selects a soundtrack itself: serve
@@ -1009,6 +1013,13 @@ pub fn split_copy_eligible(req: &SessionRequest, file: &plurx_core::domain::Medi
 }
 
 impl SessionRequest {
+    /// What tells one burn's pixels from another's: the track, and whether
+    /// its palette is read as HDR. Without a burn the choice changes nothing.
+    pub(crate) fn burn_identity(&self) -> Option<(i64, bool)> {
+        self.subtitle_burn
+            .map(|track| (track, self.subtitle_burn_pq))
+    }
+
     pub(crate) fn can_project_encoded_copy(&self) -> bool {
         self.finite_bitrate_limit_bps.is_none()
             && self.split_audio
@@ -1476,6 +1487,12 @@ impl SessionRequest {
             self.reopen_reason.map(ReopenReason::as_str),
         ])
         .to_string();
+        // Added only when set, so every earlier fingerprint stays the same.
+        let legacy = if self.subtitle_burn_pq {
+            serde_json::json!([legacy, "subtitle_burn_pq"]).to_string()
+        } else {
+            legacy
+        };
         match &self.audio_claim {
             Some(claim) => serde_json::json!([legacy, claim]).to_string(),
             None => legacy,
@@ -2001,6 +2018,7 @@ impl SessionRequest {
             audio_delivery,
             audio_claim,
             subtitle_burn: _,
+            subtitle_burn_pq: _,
             audio_offset_ms: _,
             split_audio: _,
             vod_copy_layout,
@@ -2476,6 +2494,31 @@ mod requested_heap_tests {
         .expect("bare request");
         request.playback_id.shrink_to_fit();
         request
+    }
+
+    #[test]
+    fn a_replay_with_other_subtitle_colours_is_another_request() {
+        let plain = bare_request();
+        let mut pq = plain.clone();
+        pq.subtitle_burn_pq = true;
+        assert_ne!(plain.intent_fingerprint("v"), pq.intent_fingerprint("v"));
+        let wire = serde_json::to_value(&plain).expect("wire");
+        assert!(
+            wire.get("subtitle_burn_pq").is_none(),
+            "older nodes refuse it"
+        );
+    }
+
+    /// Kept output is matched on this, so neither palette is offered the other.
+    #[test]
+    fn a_burn_is_identified_by_its_palette_and_no_burn_ignores_it() {
+        let mut request = bare_request();
+        request.subtitle_burn_pq = true;
+        assert_eq!(request.burn_identity(), None);
+        request.subtitle_burn = Some(2);
+        let pq = request.burn_identity();
+        request.subtitle_burn_pq = false;
+        assert_ne!(request.burn_identity(), pq);
     }
 
     /// A parked child's retained request is charged for every boxed and

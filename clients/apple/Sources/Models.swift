@@ -2141,6 +2141,9 @@ struct CreateSessionRequest: Codable {
     var audio: Int?
     /// A bitmap or styled-text subtitle the server must draw into the video.
     var subtitleBurn: Int?
+    /// The viewer says picture subtitles are authored for HDR. Sent without a
+    /// burn too: the server can switch this playback to one later.
+    var subtitleBurnPq: Bool?
     /// True only when the selected plan already delivers SDR. This lets an
     /// HDR source keep a forced bitmap subtitle on an existing tone-map
     /// without authorizing an HDR delivery to be silently downgraded.
